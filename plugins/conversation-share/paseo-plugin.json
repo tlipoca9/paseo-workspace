@@ -1,0 +1,9 @@
+{
+  "id": "conversation-share",
+  "name": "Conversation Share",
+  "description": "将会话、代码块和工具执行结果发布为独立的只读分享链接。",
+  "build": [["npm", "ci", "--include=dev"]],
+  "requirements": {
+    "paseo": ">=0.15.0"
+  }
+}

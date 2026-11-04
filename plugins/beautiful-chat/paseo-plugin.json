@@ -1,0 +1,9 @@
+{
+  "id": "beautiful-chat",
+  "name": "Beautiful Chat",
+  "description": "Themed chat cards with collapsible groups of tool calls.",
+  "requirements": {
+    "paseo": ">=0.15.0"
+  },
+  "build": [["npm", "ci", "--include=dev"]]
+}
