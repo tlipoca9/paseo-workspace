@@ -68,21 +68,19 @@ A policy is an owner-configured `{ id, name, provider, options }` record. Suppor
 
 ## Host compatibility and installation
 
-Agent Teams requires Paseo 0.15.0 at `tlipoca9/paseo` commit `e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c` with the [host extension patch](../../patches/paseo-agent-teams-host.patch) applied. The patch adds execution control and delivery scopes. Stock Paseo 0.15.0 and its published `@getpaseo/plugin` SDK are insufficient.
+Agent Teams requires the Paseo 0.15.0 fork `tlipoca9/paseo` at commit [26b5c1902](https://github.com/tlipoca9/paseo/commit/26b5c190286f97df3e4e26b9595c2d1afc591fa9) on the `personal` branch. This commit includes execution control and delivery scopes. Stock Paseo 0.15.0 and its published `@getpaseo/plugin` SDK are insufficient.
 
 The manifest's `>=0.15.0` is a version floor. Runtime negotiation also requires `agentExecutionControl`, `agentMessageReceipts`, `deliveryScopes` and `deliveryScopeRecovery`. These provide exact execution stopping, peer-delivery receipts, revocation and persisted recovery ownership. Missing capabilities produce an update error before the affected operation proceeds. The host extensions keep ordinary messages and plugins that do not request them on their existing paths. Existing Paseo providers remain in use; real provider acceptance covers Codex, while capability differences use controlled-provider tests.
 
-For local development, set `PASEO_FORK` to a new checkout directory and `TEAM_PLUGIN` to this plugin. Apply the patch and build the fork so all three SDK packages expose matching declarations. The final install command replaces only development dependencies in `node_modules`; it keeps this plugin's manifest and lockfile unchanged. The matching zod instance avoids incompatible schema types between linked packages.
+For local development, set `PASEO_FORK` to a new checkout directory and `TEAM_PLUGIN` to this plugin. Clone and build the fork so all three SDK packages expose matching declarations. The final install command replaces only development dependencies in `node_modules`; it keeps this plugin's manifest and lockfile unchanged. The matching zod instance avoids incompatible schema types between linked packages.
 
 ```sh
 PASEO_FORK=/absolute/path/to/paseo
 TEAM_PLUGIN=/absolute/path/to/paseo-workspace/plugins/agent-teams
 
-git clone https://github.com/tlipoca9/paseo.git "$PASEO_FORK"
+git clone --branch personal https://github.com/tlipoca9/paseo.git "$PASEO_FORK"
 cd "$PASEO_FORK"
-git switch --detach e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c
-git apply --check "$TEAM_PLUGIN/../../patches/paseo-agent-teams-host.patch"
-git apply "$TEAM_PLUGIN/../../patches/paseo-agent-teams-host.patch"
+git switch --detach 26b5c190286f97df3e4e26b9595c2d1afc591fa9
 npm ci
 npm run build:server
 npm run build:daemon-web-ui

@@ -68,21 +68,19 @@
 
 ## 宿主兼容与安装
 
-Agent Teams 需要在 `tlipoca9/paseo` 0.15.0 的 `e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c` commit 上应用[宿主扩展补丁](../../patches/paseo-agent-teams-host.patch)，获得执行控制和投递范围能力。发布版 Paseo 0.15.0 及其 `@getpaseo/plugin` SDK 尚不能满足要求。
+Agent Teams 需要 Paseo 0.15.0 fork `tlipoca9/paseo` 的 `personal` 分支提交 [26b5c1902](https://github.com/tlipoca9/paseo/commit/26b5c190286f97df3e4e26b9595c2d1afc591fa9)，其中包含执行控制和投递范围能力。发布版 Paseo 0.15.0 及其 `@getpaseo/plugin` SDK 尚不能满足要求。
 
 manifest 中的 `>=0.15.0` 是版本下限。运行时还会协商 `agentExecutionControl`、`agentMessageReceipts`、`deliveryScopes` 和 `deliveryScopeRecovery`，分别提供精确执行停止、同伴消息回执、投递撤销和持久化恢复归属。缺少能力时，相关操作会返回更新宿主的错误。宿主扩展保留普通消息和未使用这些能力的插件原有行为，继续使用 Paseo 现有 providers。真实 provider 验收使用 Codex，能力差异通过可控 provider 测试覆盖。
 
-本地开发时，将 `PASEO_FORK` 设置为新 checkout 的目录，`TEAM_PLUGIN` 设置为插件目录。应用补丁后构建 fork，使三个 SDK 包提供匹配的类型声明。最后一条安装命令只替换 `node_modules` 中的开发依赖，保留插件 manifest 和锁文件；使用相同的 zod 实例可避免链接包之间的 schema 类型冲突。
+本地开发时，将 `PASEO_FORK` 设置为新 checkout 的目录，`TEAM_PLUGIN` 设置为插件目录。克隆并构建 fork，使三个 SDK 包提供匹配的类型声明。最后一条安装命令只替换 `node_modules` 中的开发依赖，保留插件 manifest 和锁文件；使用相同的 zod 实例可避免链接包之间的 schema 类型冲突。
 
 ```sh
 PASEO_FORK=/absolute/path/to/paseo
 TEAM_PLUGIN=/absolute/path/to/paseo-workspace/plugins/agent-teams
 
-git clone https://github.com/tlipoca9/paseo.git "$PASEO_FORK"
+git clone --branch personal https://github.com/tlipoca9/paseo.git "$PASEO_FORK"
 cd "$PASEO_FORK"
-git switch --detach e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c
-git apply --check "$TEAM_PLUGIN/../../patches/paseo-agent-teams-host.patch"
-git apply "$TEAM_PLUGIN/../../patches/paseo-agent-teams-host.patch"
+git switch --detach 26b5c190286f97df3e4e26b9595c2d1afc591fa9
 npm ci
 npm run build:server
 npm run build:daemon-web-ui

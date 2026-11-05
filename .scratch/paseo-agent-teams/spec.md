@@ -253,7 +253,7 @@ Paseo 已能通过原生 providers 运行多个 agent，但用户仍需手动安
 ## Further Notes
 
 - 产品基线：[dsh-agent-teams 0.1.28](https://github.com/NanmiCoder/dsh-agent-teams/tree/3331b903f0e954d59ac69be1a75fd4fd7e1de20e)。采用正常产品流程与业务约束，内部兼容分支不作为新的默认用户行为。
-- 宿主核查基线：[tlipoca9/paseo personal](https://github.com/tlipoca9/paseo/tree/e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c)，包版本 0.15.0。当前 SDK 的普通取消与原生投递队列尚不足以满足本 spec 的停止交接合同。
+- 宿主实现：`tlipoca9/paseo` 的 `personal` 分支提交 [26b5c1902](https://github.com/tlipoca9/paseo/commit/26b5c190286f97df3e4e26b9595c2d1afc591fa9)，包版本 0.15.0，包含本 spec 所需的执行控制、消息回执、投递范围和恢复归属。
 - 领域定义见 [GLOSSARY](../../GLOSSARY.md)；架构与行为遵循 [原生插件方案](../../docs/adr/0001-native-paseo-team-plugin.md)、[provider 消息适配](../../docs/adr/0002-provider-native-team-messages.md)和[停止与交接](../../docs/adr/0003-team-stop-and-handoff.md)。
 - 自动化合同测试与真实 Codex 验收的范围及结果见[完整插件验收](issues/14-codex-acceptance.md)。
 
@@ -263,4 +263,4 @@ Agent Teams 已在 `feat/paseo-agent-teams` 实现，15 个实现票均已完成
 
 插件 194 项回归、宿主定向测试及最终构建和类型检查通过；Standards 与 Spec 复核无剩余发现。真实 Codex 验收覆盖审批、依赖调度、运行中指导、Stop、交接、质量修复、恢复、归档及归档后新建，界面已检查宽窄布局与浅深主题。
 
-宿主扩展通过[补丁](../../patches/paseo-agent-teams-host.patch)分发，可应用于 `e7e124a92f6de3fd4f4aa7a5a874f077fdd51b2c`。安装和开发步骤见[插件说明](../../plugins/agent-teams/OVERVIEW.zh-CN.md)。
+宿主扩展位于 `tlipoca9/paseo` 的 `personal` 分支提交 [26b5c1902](https://github.com/tlipoca9/paseo/commit/26b5c190286f97df3e4e26b9595c2d1afc591fa9)。安装和开发步骤见[插件说明](../../plugins/agent-teams/OVERVIEW.zh-CN.md)。
