@@ -1,3 +1,4 @@
+import { resolveTaskWorkspace, taskWorkspaceBinding } from "./task-workspace.ts";
 import { memberUnavailable } from "./handoff.ts";
 import { WorkScopes } from "./work-scopes.ts";
 import { randomUUID } from "node:crypto";
@@ -43,6 +44,7 @@ export class Scheduler {
       false
     );
     const available = new Set<string>();
+    const archived = new Set<string>();
     if (
       this.closed ||
       snapshot.recovery?.status === "pending" ||
@@ -69,17 +71,18 @@ export class Scheduler {
           if (
             native &&
             !configurationChanged(member, native) &&
-            native.workspaceId === snapshot.workspaceId &&
-            !native.archivedAt &&
-            native.status === "idle" &&
+            native.workspaceId === (member.workspaceId ?? snapshot.workspaceId) &&
+            (native.status === "idle" || (native.archivedAt && native.status === "closed")) &&
             !native.activeTurn &&
             native.pendingPermissions.length === 0
-          )
+          ) {
             available.add(member.id);
+            if (native.archivedAt) archived.add(member.id);
+          }
         })
       );
     }
-    const jobs = await this.store.transaction((teams) => {
+    const jobs = await this.store.transaction(async (teams) => {
       const team = teams.find((item) => item.id === teamId)!;
       if (
         this.closed ||
@@ -115,6 +118,7 @@ export class Scheduler {
           continue;
         const ready = team.tasks.filter(
           (task) =>
+            (!archived.has(member.id) || Boolean(taskWorkspaceBinding(team, task))) &&
             task.status === "pending" &&
             !task.attempt &&
             !(team.handoffs ?? []).some((handoff) => handoff.status !== "completed" && handoff.taskIds.includes(task.id)) &&
@@ -128,13 +132,18 @@ export class Scheduler {
         const task =
           ready.find((task) => task.memberId === member.id) ?? ready.find((task) => !task.memberId);
         if (!task) continue;
-        const create = member.agentId === null;
-        member.agentId ??= randomUUID();
+        const workspace = await resolveTaskWorkspace(team, task, paseo);
+        const isolated = Boolean(taskWorkspaceBinding(team, task));
+        const create = member.agentId === null || isolated || (member.workspaceId !== undefined && member.workspaceId !== workspace.workspaceId);
+        if (create) member.agentId = randomUUID();
+        member.workspaceId = workspace.workspaceId;
+
         task.status = "claimed";
         task.attempt = {
           id: randomUUID(),
           memberId: member.id,
-          agentId: member.agentId,
+          agentId: member.agentId!,
+          ...workspace,
           assignmentMessageId: randomUUID(),
         };
         jobs.push({ team, task, member, create });
@@ -146,16 +155,16 @@ export class Scheduler {
         try {
           task.attempt!.deliveryScopeId = await new WorkScopes(this.store).ensure(team.id, paseo, { attemptId: task.attempt!.id });
           const session = create
-            ? await createMemberSession(team, member, paseo)
+            ? await createMemberSession(team, member, paseo, task)
             : paseo.agents.ref(member.agentId!);
           const actual = (await session.refresh())?.agent;
-          if (!actual || configurationChanged(member, actual))
+          if (!actual || actual.workspaceId !== task.attempt!.workspaceId || actual.cwd !== task.attempt!.cwd || configurationChanged(member, actual))
             throw new Error(
               `Member ${member.id} native configuration changed from the approved snapshot. Restore the approved model, mode and reasoning setting before continuing.`
             );
           if (this.closed) return;
           await session.send(
-            `Team goal: ${team.goal}\nTask: ${task.title}\n${task.description}\nTask ID: ${
+            `Team goal: ${team.goal}\nWorkspace: ${task.attempt!.workspaceId}\nWorking directory: ${task.attempt!.cwd}\nTask: ${task.title}\n${task.description}\nTask ID: ${
               task.id
             }\nAttempt ID: ${
               task.attempt!.id

@@ -3,7 +3,7 @@ import { archiveBlocker, archiveCleanupComplete } from "../shared/archive.ts";
 import { auditDelivery } from "./artifacts.ts";
 import type { Team } from "../shared/contracts.ts";
 import type { TeamStore } from "./store.ts";
-import { findCaptainTeam } from "./team-context.ts";
+import { findCaptainTeam, teamAgentSessions } from "./team-context.ts";
 import { prepareTeamStop, TeamStop } from "./team-stop.ts";
 
 type PaseoApi = AgentToolContext["paseo"];
@@ -48,7 +48,7 @@ export class TeamArchive {
   }
 
   private async confirmMemberWorkEnded(team: Team, paseo: PaseoApi) {
-    for (const member of team.members) {
+    for (const member of teamAgentSessions(team)) {
       const messages = team.messages.filter((message) =>
         message.recipientAgentId === member.agentId && message.status === "delivered");
       const unconfirmedAssignment = team.tasks.some((task) =>

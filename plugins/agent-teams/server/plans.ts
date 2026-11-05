@@ -1,3 +1,4 @@
+import { validateTaskWorkspaces } from "./task-workspace.ts";
 import { withCaptainExecution } from "./work-scopes.ts";
 import { randomUUID } from "node:crypto";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
@@ -246,6 +247,7 @@ export class Plans {
       if (team.planningStop && team.planningStop.status !== "stopped")
         throw new Error("The planning execution has not stopped. Retry its stop before approval.");
       validatePlan(team, team.profile?.maxMembers);
+      await validateTaskWorkspaces(team, paseo);
       if (!team.tasks.length) throw new Error("tasks: The captain must add tasks before approval.");
       const confirmation = latest?.item.type === "user_message" ? latest.item.text.trim() : "";
       if (authorization === "immediate") {

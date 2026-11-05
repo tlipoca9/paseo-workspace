@@ -35,6 +35,7 @@ import {
 import { palette, styles } from "./theme";
 import { QualityDetails } from "./quality-details";
 import { getConfiguration } from "../shared/settings";
+import { captainPlanningInstructions } from "../shared/captain";
 import { MemberConfiguration, TemplatePicker } from "./profiles";
 import { ReviewLoopDetails, ReviewPolicySummary } from "./review-loop-details";
 import { DeliveryDetails } from "./artifact-details";
@@ -105,13 +106,14 @@ function Panel({ params, theme, host, navigation, layout }: PluginAgentPanelProp
             ? t("immediatePrompt", { goal: goal.trim() })
             : mode === "new"
               ? t("newTeamPrompt", { goal: goal.trim() })
-              : `Propose a team plan for this goal using team_plan: ${goal.trim()}\nShow the plan for user approval before any member work.`) +
+              : `Work toward this team goal: ${goal.trim()}`) +
+            `\n${captainPlanningInstructions}` +
             `\n${
               profileId
                 ? `Use profileId ${JSON.stringify(
                     profileId,
-                  )}. Call team_profiles to inspect its mode; expand it once. For captain mode, add tasks to the returned draft using expectedVersion.`
-                : "Plan members and tasks for this goal."
+                  )} when starting a new team.`
+                : "For a new team, use no template and plan members and tasks directly."
             }`,
         ),
   });
@@ -722,7 +724,7 @@ function Panel({ params, theme, host, navigation, layout }: PluginAgentPanelProp
                         t("openSession"),
                         () =>
                           navigation.openAgent({
-                            agentId: member.agentId!,
+                            agentId: task.attempt?.agentId ?? member.agentId!,
                             serverId: team.serverId,
                           }),
                         false,

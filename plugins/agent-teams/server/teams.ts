@@ -1,3 +1,4 @@
+import { validateTaskWorkspaces } from "./task-workspace.ts";
 import { Recovery } from "./recovery.ts";
 import { TeamArchive } from "./team-archive.ts";
 import { Handoffs, assertAdmittedExecution } from "./handoff.ts";
@@ -28,7 +29,7 @@ import type { TaskRevision } from "../shared/quality.ts";
 import { configurationChanged, resolveMembers } from "./profiles.ts";
 import type { TeamSettings } from "../shared/settings.ts";
 import { Plans } from "./plans.ts";
-import { findAgentTeam, findCaptainTeam, findMemberTeam } from "./team-context.ts";
+import { findAgentTeam, findCaptainTeam, findMemberTeam, teamAgentSessions, agentWorkspaceId } from "./team-context.ts";
 import { advanceQualityLoop, qualityWorkCompleted } from "./review-loop.ts";
 import { auditDelivery } from "./artifacts.ts";
 
@@ -94,7 +95,7 @@ export class Teams {
       if (signal.aborted) throw new Error("The tool execution was cancelled.");
       for (const prior of teams)
         if (prior.serverId === handle.address.serverId &&
-          (prior.captainAgentId === agent.id || prior.members.some((member) => member.agentId === agent.id)))
+          (prior.captainAgentId === agent.id || teamAgentSessions(prior).some((member) => member.agentId === agent.id)))
           assertAdmittedExecution(prior, context);
       const team = findCaptainTeam(teams, handle.address.serverId, agent.id);
       if (!team || !["running", "completed"].includes(team.status)) return;
@@ -124,7 +125,7 @@ export class Teams {
     const address = paseo.agents.ref(agentId).address;
     const visibleTeams = await this.store.transaction(
       (teams) => teams.filter((team) => team.serverId === address.serverId &&
-        (team.captainAgentId === agentId || team.members.some((member) => member.agentId === agentId))),
+        (team.captainAgentId === agentId || teamAgentSessions(team).some((member) => member.agentId === agentId))),
       false
     );
     let team = (teamId ? visibleTeams.find((team) => team.id === teamId) : findAgentTeam(visibleTeams, address.serverId, agentId)) ?? null;
@@ -143,6 +144,7 @@ export class Teams {
       try {
         if (!team.tasks.length)
           configurationIssues.push("tasks: The captain must add tasks before approval.");
+        await validateTaskWorkspaces(team, paseo);
         configurationPreview = (await resolveMembers(team, paseo, await this.readSettings())).map(
           (member) => ({
             memberId: member.id,
@@ -268,7 +270,7 @@ export class Teams {
       }
       const member = team.members.find((member) => member.id === task.attempt!.memberId);
       const native = (await paseo.agents.ref(task.attempt.agentId).refresh())?.agent;
-      if ((!member && task.attempt.memberId !== "captain") || !native || native.archivedAt || native.workspaceId !== team.workspaceId)
+      if ((!member && task.attempt.memberId !== "captain") || !native || native.archivedAt || native.workspaceId !== agentWorkspaceId(team, task.attempt.agentId))
         throw new Error("The member session is unavailable for guidance.");
       if (member && configurationChanged(member, native))
         throw new Error(
@@ -304,7 +306,7 @@ export class Teams {
 
   async claim(context: AgentToolContext) {
     const { team } = await this.get({ agentId: context.agent.id, paseo: context.paseo });
-    if (!team || team.workspaceId !== context.agent.workspaceId)
+    if (!team || agentWorkspaceId(team, context.agent.id) !== context.agent.workspaceId)
       throw new Error("This agent is not a member of an active team.");
     assertAdmittedExecution(team, context);
     const task = team.tasks.find(
@@ -354,6 +356,7 @@ export class Teams {
         ...input.tasks.map((task) => ({ ...task, status: "pending" as const, contractVersion: 1 })),
       ];
       validatePlan({ members, tasks }, team.profile?.maxMembers);
+      await validateTaskWorkspaces({ ...team, members, tasks }, context.paseo);
       team.members = await resolveMembers(
         { ...team, members },
         context.paseo,
@@ -372,7 +375,7 @@ export class Teams {
     const native = (await handle.refresh())?.agent;
     const updated = await this.store.transaction(async (teams) => {
       const team = findAgentTeam(teams, handle.address.serverId, context.agent.id);
-      if (!team || team.workspaceId !== native?.workspaceId || native.archivedAt)
+      if (!team || !native || agentWorkspaceId(team, context.agent.id) !== native.workspaceId || native.archivedAt)
         throw new Error("This agent is not an available team member.");
       assertAdmittedExecution(team, context);
       const task = team.tasks.find((task) => task.id === input.taskId);
@@ -451,7 +454,7 @@ export class Teams {
     await this.scheduler.waitForDispatch();
     const attemptId = await this.store.transaction((teams) => {
       const team = findAgentTeam(teams, serverId, agent.id);
-      if (team?.workspaceId !== agent.workspaceId) return;
+      if (!team || agentWorkspaceId(team, agent.id) !== agent.workspaceId) return;
       return team.tasks.find((task) => task.attempt?.agentId === agent.id &&
         ["claimed", "in_progress"].includes(task.status))?.attempt?.id;
     }, false);
@@ -460,7 +463,7 @@ export class Teams {
     if (!outcome && native?.activeTurn?.turnId !== turnId) return;
     const teamId = await this.store.transaction((teams) => {
       const team = findAgentTeam(teams, serverId, agent.id);
-      if (team?.workspaceId !== agent.workspaceId) return;
+      if (!team || agentWorkspaceId(team, agent.id) !== agent.workspaceId) return;
       if (team?.status === "archived") return;
       const task = team?.tasks.find(
         (task) =>

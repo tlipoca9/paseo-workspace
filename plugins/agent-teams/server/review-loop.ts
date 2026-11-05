@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Team } from "../shared/contracts.ts";
 import { taskContractSchema } from "../shared/quality.ts";
 import { reviewPolicySchema } from "../shared/review-policy.ts";
-import { sourceAuthors, pathFailure } from "./quality.ts";
+import { sourceAuthors, pathFailure, independentReviewer } from "./quality.ts";
 
 type Task = Team["tasks"][number];
 
@@ -12,14 +12,14 @@ function activeMember(member: Team["members"][number]) {
 }
 
 function contract(task: Task) {
-  return taskContractSchema.parse(
+  return { workspaceId: task.workspaceId, ...taskContractSchema.parse(
     Object.fromEntries(
       Object.keys(taskContractSchema.shape).map((key) => [
         key,
         task[key as keyof Task],
       ])
     )
-  );
+  ) };
 }
 
 function appendFollowUp(
@@ -201,8 +201,7 @@ export function advanceQualityLoop(team: Team, gate: Task) {
   const authors = sourceAuthors(team, source);
   const independent = (member: Team["members"][number]) =>
     activeMember(member) &&
-    member.id !== source.attempt?.memberId &&
-    (!member.agentId || !authors.includes(member.agentId));
+    independentReviewer(team, source, member.id, member.agentId);
   if (gate.status === "completed") {
     const approvals = new Set(
       team.tasks

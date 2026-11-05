@@ -5,7 +5,7 @@ import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { Team, TeamMessage, TeamMessageInput } from "../shared/contracts.ts";
 import { createMemberSession } from "./member-session.ts";
 import { configurationChanged } from "./profiles.ts";
-import { findAgentTeam } from "./team-context.ts";
+import { findAgentTeam, agentWorkspaceId, teamAgentSessions } from "./team-context.ts";
 import type { TeamStore } from "./store.ts";
 
 type PaseoApi = AgentToolContext["paseo"];
@@ -40,7 +40,7 @@ export class Mailbox {
       const team = findAgentTeam(teams, handle.address.serverId, agentId);
       if (
         !team ||
-        team.workspaceId !== native.workspaceId ||
+        agentWorkspaceId(team, agentId) !== native.workspaceId ||
         !["running", "completed"].includes(team.status)
       )
         throw new Error("Messaging requires an approved team and an available member.");
@@ -125,7 +125,7 @@ export class Mailbox {
         !message ||
         !native ||
         native.archivedAt ||
-        native.workspaceId !== team.workspaceId ||
+        native.workspaceId !== agentWorkspaceId(team, agentId) ||
         (agentId !== team.captainAgentId && agentId !== message.senderAgentId)
       )
         throw new Error("Only the sender or captain can retry this team's message.");
@@ -171,7 +171,7 @@ export class Mailbox {
       throw new Error("The team is not accepting messages.");
     if (
       message.senderAgentId !== team.captainAgentId &&
-      !team.members.some((member) => member.agentId === message.senderAgentId)
+      !(message.senderKind === "system" ? teamAgentSessions(team) : team.members).some((member) => member.agentId === message.senderAgentId)
     )
       throw new Error("The message sender is no longer a team member.");
     if (
@@ -182,7 +182,7 @@ export class Mailbox {
     if (team.stop?.members.some((entry) => entry.status !== "stopped" &&
       [message.senderAgentId, message.recipientAgentId].includes(entry.agentId)))
       throw new Error("This member is still awaiting stop confirmation.");
-    if (team.members.some((member) => [message.senderAgentId, message.recipientAgentId].includes(member.agentId ?? "") && memberUnavailable(team, member.id)))
+    if (teamAgentSessions(team).some((member) => [message.senderAgentId, message.recipientAgentId].includes(member.agentId) && memberUnavailable(team, member.id)))
       throw new Error("The message member is removed or awaiting handoff confirmation.");
     const source = team.tasks.find((task) => task.attempt && task.attempt.id === message.sourceAttemptId && !task.attempt.revokedAt);
     const active = team.tasks.find(
@@ -299,10 +299,10 @@ export class Mailbox {
       (message.senderKind !== "system" &&
         (!source?.agent ||
           source.agent.archivedAt ||
-          source.agent.workspaceId !== team.workspaceId)) ||
+          source.agent.workspaceId !== agentWorkspaceId(team, message.senderAgentId))) ||
       !target?.agent ||
       target.agent.archivedAt ||
-      target.agent.workspaceId !== team.workspaceId
+      target.agent.workspaceId !== agentWorkspaceId(team, message.recipientAgentId)
     )
       return this.record(teamId, messageId, {
         status: "failed",

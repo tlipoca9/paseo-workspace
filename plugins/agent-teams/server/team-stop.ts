@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { Team } from "../shared/contracts.ts";
 import type { TeamStore } from "./store.ts";
-import { findCaptainTeam } from "./team-context.ts";
+import { findCaptainTeam, teamAgentSessions } from "./team-context.ts";
 import { requireDeliveryScopes, withCaptainExecution } from "./work-scopes.ts";
 
 type PaseoApi = AgentToolContext["paseo"];
@@ -12,7 +12,7 @@ type Source = Team["resumes"][number]["source"];
 
 export function prepareTeamStop(team: Team, reason: string, source: Stop["source"]) {
   const previous = team.stop;
-  const members = [{ id: "captain", agentId: team.captainAgentId }, ...team.members];
+  const members = [{ id: "captain", agentId: team.captainAgentId }, ...teamAgentSessions(team)];
   team.stop = {
     id: randomUUID(),
     reason: reason.trim(),

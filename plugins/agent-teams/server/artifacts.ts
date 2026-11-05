@@ -1,3 +1,4 @@
+import { taskCwd } from "./task-workspace.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
@@ -61,7 +62,8 @@ function scopesFor(team: Team, task: Task) {
 async function capture(
   team: Team,
   task: Task,
-  workspace = false
+  workspace = false,
+  cwd = taskCwd(team, task)
 ): Promise<ArtifactSnapshot> {
   const scopes = scopesFor(team, task);
   const entries: ArtifactSnapshot["entries"] = [];
@@ -72,9 +74,9 @@ async function capture(
   };
   let root: string;
   try {
-    root = await realpath(team.cwd);
+    root = await realpath(cwd);
   } catch {
-    root = team.cwd;
+    root = cwd;
     gap(".", "Workspace cannot be resolved");
   }
   let source: ArtifactSnapshot["source"] = "filesystem";
@@ -352,18 +354,21 @@ export async function prepareArtifactEvidence(
           "; "
         )}. Run a new task against the current content.`
       );
-    if (task.kind === "review") {
-      const target = team.tasks.find(
-        (item) => item.id === task.reviewedTaskId
-      )!;
+    const sources = task.kind === "review"
+      ? [team.tasks.find((item) => item.id === task.reviewedTaskId)!]
+      : task.kind === "verification"
+        ? related(team, task).filter((item) => item.id !== task.id && writes(item))
+        : [];
+    const targets = sources.filter((source) => !sources.some((other) => other.id !== source.id && descended(team, other, source.id)));
+    for (const target of targets) {
       const targetState = freshness(
         target,
         target.artifactSnapshot,
-        await capture(team, target)
+        await capture(team, target, false, taskCwd(team, task))
       );
       if (targetState.status !== "current")
         throw new Error(
-          `Review target content is not current: ${targetState.reasons.join(
+          `Verification or review target content is not current: ${targetState.reasons.join(
             "; "
           )}. Complete a repair task before reviewing changed content.`
         );
@@ -383,6 +388,7 @@ export async function prepareArtifactEvidence(
         team.tasks.some(
           (other) =>
             other.id !== task.id &&
+              taskCwd(team, other) === taskCwd(team, task) &&
             writes(other) &&
             ["claimed", "in_progress"].includes(other.status) &&
             other.inScope?.some((s) => matches(path, s))
@@ -407,6 +413,7 @@ export async function prepareArtifactEvidence(
           !team.tasks.some(
             (other) =>
               other.id !== task.id &&
+              taskCwd(team, other) === taskCwd(team, task) &&
               writes(other) &&
               other.attempt &&
               other.inScope?.some((scope) => matches(path, scope)) &&
@@ -537,11 +544,13 @@ export async function auditDelivery(
   team: Team,
   integrationId?: string
 ): Promise<Delivery> {
+  const integrationTarget = team.tasks.find((t) => t.id === integrationId) ?? team.tasks.findLast((t) => t.kind === "integration" && t.status === "completed");
+  const deliveryCwd = integrationTarget ? taskCwd(team, integrationTarget) : undefined;
   for (const task of team.tasks.filter((t) => t.kind !== "work" && t.attempt)) {
     task.artifactFreshness = freshness(
       task,
       task.artifactSnapshot,
-      await capture(team, task)
+      await capture(team, task, false, deliveryCwd)
     );
   }
   const integration =

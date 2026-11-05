@@ -39,7 +39,7 @@ export default function contribute(server: PluginServerContext) {
   const profiles = defineAgentTool({
     name: "team_profiles",
     description:
-      "List configured team templates and native tool policy IDs. Seed templates contain members and tasks. Captain templates supply roles; stage those roles once, then add planned tasks by editing the returned version. A member can select only an existing tool policy ID.",
+      "Read team templates before planning a new team. Follow the selected template's captainInstructions, including prerequisite stages and user confirmations, before creating its execution plan. Seed templates contain members and tasks. Captain templates supply roles; stage those roles once when ready, then add planned tasks by editing the returned version. A member can select only an existing native tool policy ID.",
     input: z.object({}).strict(),
     async execute() {
       const configuration = await readSettings();
@@ -52,7 +52,7 @@ export default function contribute(server: PluginServerContext) {
   const plan = defineAgentTool({
     name: "team_plan",
     description:
-      "As captain, propose a team plan for the user's goal. Use team_profiles to discover templates; select profileId without members (and without tasks for seed templates). Captain templates supply roles; edit the returned expectedVersion to add tasks before approval. Member config can choose a native provider, model, modeId and thinkingOptionId; omitted values inherit applicable captain settings. Present the returned members, tasks and version for user approval. Staging does not start members. An explicit human request beginning “立即执行团队任务:” or “Plan and execute now:” authorizes immediate execution; the handler verifies its native source. Reuse the active team for follow-up requests. Ordinary tasks use kind=work. Quality kinds require objective and acceptance; implementation/repair also need inScope and verify. Review names reviewedTaskId and depends on it; repair names sourceTaskId and sourceFindingIds. Paths and commands must come from the project.",
+      "As captain, propose a team plan for the user's goal. Read team_profiles and complete the selected template's captainInstructions prerequisites first; select profileId without members (and without tasks for seed templates). Captain templates supply roles; edit the returned expectedVersion to add tasks before approval. Member config can choose a native provider, model, modeId and thinkingOptionId; omitted values inherit applicable captain settings. Present the returned members, tasks and version for user approval. Staging does not start members. An explicit human request beginning “立即执行团队任务:” or “Plan and execute now:” authorizes immediate execution; the handler verifies its native source. Reuse the active team for follow-up requests. Ordinary tasks use kind=work. Quality kinds require objective and acceptance; implementation/repair also need inScope and verify. Review names reviewedTaskId and depends on it; repair names sourceTaskId and sourceFindingIds. Paths and commands must come from the project. For isolated execution, create a native Paseo worktree workspace first and set task.workspaceId to its ID (same Git repository). Each explicitly bound task attempt gets a fresh member session. Review, repair and verification tasks inherit their referenced source workspace unless explicitly overridden. Complete Git merges in a work task before the integration quality gate; integration checks actual merged content. Stop/archive retain worktrees and branches for explicit native cleanup.",
     input: planSchema,
     async execute(input, context) {
       const team = await teams.plan(input, context);
@@ -72,7 +72,7 @@ export default function contribute(server: PluginServerContext) {
   const extend = defineAgentTool({
     name: "team_extend",
     description:
-      "As captain, add members and follow-up tasks to the current approved team, or replace never-started pending task plans. Supply the current expectedVersion. Existing task IDs and completed results are preserved. Dependencies must form a valid graph. Active task ownership requires reassignment instead of editing.",
+      "As captain, add members and follow-up tasks to the current approved team, or replace never-started pending task plans. Supply the current expectedVersion. Existing task IDs and completed results are preserved. Dependencies must form a valid graph. Active task ownership requires reassignment instead of editing. Set task.workspaceId to an existing native worktree workspace for a fresh session there; review/repair/verification inherit their source workspace.",
     input: extendTeamSchema,
     async execute(input, context) {
       const team = await teams.extend(input, context);

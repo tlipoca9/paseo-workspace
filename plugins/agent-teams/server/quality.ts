@@ -1,3 +1,4 @@
+import { teamAgentSessions } from "./team-context.ts";
 import type { Plan, Team, TaskUpdate } from "../shared/contracts.ts";
 import { prepareArtifactEvidence } from "./artifacts.ts";
 import {
@@ -125,6 +126,13 @@ export function sourceAuthors(
   ];
 }
 
+export function independentReviewer(team: Team, target: Task, memberId: string | undefined, agentId?: string | null) {
+  const authors = sourceAuthors(team, target);
+  return target.attempt?.memberId !== memberId &&
+    !authors.includes(agentId ?? "") &&
+    !teamAgentSessions(team).some((session) => session.id === memberId && authors.includes(session.agentId));
+}
+
 function freezeReviewedContracts(
   team: Team,
   review: Task,
@@ -179,7 +187,7 @@ export async function applyQualityUpdate(
       throw new Error(
         "Review requires a completed implementation, repair or integration target."
       );
-    if (sourceAuthors(team, target).includes(agentId))
+    if (!independentReviewer(team, target, task.attempt?.memberId, agentId))
       throw new Error(
         "An implementation author cannot approve or review their own work; use an independent reviewer."
       );

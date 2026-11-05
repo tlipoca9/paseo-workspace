@@ -5,10 +5,11 @@ export function createMemberSession(
   team: Team,
   member: Team["members"][number],
   paseo: AgentToolContext["paseo"],
+  task?: Team["tasks"][number],
 ) {
-  return paseo.workspaces.ref(team.workspaceId).agents.create({
+  return paseo.workspaces.ref(member.workspaceId ?? team.workspaceId).agents.create({
     agentId: member.agentId!,
-    idempotencyKey: `${team.id}:${member.id}`,
+    idempotencyKey: `${team.id}:${task?.attempt?.id ?? member.id}`,
     parent: team.captainAgentId,
     title: member.name,
     config: {

@@ -1,10 +1,11 @@
+import { taskWorkspaceId } from "./task-workspace.ts";
 import { sameExecution, stopEvidence, confirmMemberStopped } from "./stop-executions.ts";
 import { randomUUID } from "node:crypto";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { Team, TaskReassignment } from "../shared/contracts.ts";
 import { qualityStateShape } from "../shared/quality.ts";
 import type { TeamStore } from "./store.ts";
-import { findCaptainTeam } from "./team-context.ts";
+import { findCaptainTeam, agentWorkspaceId, teamAgentSessions } from "./team-context.ts";
 import { requireDeliveryScopes } from "./work-scopes.ts";
 import { configurationChanged } from "./profiles.ts";
 
@@ -102,7 +103,11 @@ export class Handoffs {
       )
     )
       throw new Error("The recipient is busy with another task.");
-    if (memberId === "captain") return;
+    if (memberId === "captain") {
+      if (taskIds.some((id) => { const task = team.tasks.find((t) => t.id === id); return task && taskWorkspaceId(team, task) !== team.workspaceId; }))
+        throw new Error("This task runs in another workspace. Reassign it to a member in that workspace; the captain session cannot move.");
+      return;
+    }
     const member = team.members.find((member) => member.id === memberId && !member.removedAt);
     if (!member) throw new Error("The recipient is not an active member.");
     if (!member.agentId) return;
@@ -113,7 +118,7 @@ export class Handoffs {
     if (
       !native ||
       native.archivedAt ||
-      native.workspaceId !== team.workspaceId ||
+      native.workspaceId !== agentWorkspaceId(team, member.agentId) ||
       configurationChanged(member, native) ||
       native.pendingPermissions.length ||
       ((!ownsPrevious || handoffId) && (native.status !== "idle" || native.activeTurn))
@@ -236,11 +241,13 @@ export class Handoffs {
     const oldAgentId = removingMemberId
       ? team.members.find((member) => member.id === removingMemberId)?.agentId
       : tasks[0]?.attempt?.agentId;
-    const attempts = (
-      input.kind === "remove"
-        ? team.tasks.filter((task) => task.attempt?.agentId === oldAgentId)
-        : tasks
-    ).flatMap((task) => (task.attempt ? [task.attempt] : []));
+    const removedSessions = input.kind === "remove"
+      ? teamAgentSessions(team).filter((session) => session.id === removingMemberId).map((session) => session.agentId)
+      : [];
+    const attempts = input.kind === "remove"
+      ? team.tasks.map((task) => task.attempt)
+          .filter((attempt): attempt is NonNullable<Task["attempt"]> => Boolean(attempt && removedSessions.includes(attempt.agentId)))
+      : tasks.flatMap((task) => task.attempt ? [task.attempt] : []);
     const messages = team.messages.filter(
       (message) =>
         attempts.some(
@@ -251,10 +258,10 @@ export class Handoffs {
               sameExecution(message.execution, attempt.execution)),
         ) ||
         (input.kind === "remove" &&
-          [message.senderAgentId, message.recipientAgentId].includes(oldAgentId ?? "")),
+          removedSessions.some((id) => [message.senderAgentId, message.recipientAgentId].includes(id))),
     );
     const recipients = new Set(
-      [oldAgentId, ...attempts.map((attempt) => attempt.agentId)]
+      [oldAgentId, ...removedSessions, ...attempts.map((attempt) => attempt.agentId)]
         .filter((id): id is string => Boolean(id)),
     );
     const handoff: Handoff = {
@@ -276,7 +283,7 @@ export class Handoffs {
         memberId:
           agentId === team.captainAgentId
             ? "captain"
-            : team.members.find((member) => member.agentId === agentId)!.id,
+            : teamAgentSessions(team).find((member) => member.agentId === agentId)!.id,
         messageIds: [
           ...attempts
             .filter((attempt) => attempt.agentId === agentId)
@@ -387,10 +394,10 @@ export class Handoffs {
         throw new Error("Resume the team before removing a member.");
       if (memberUnavailable(current, member.id))
         throw new Error("Finish the existing handoff before removing this member.");
+      const sessions = new Set(teamAgentSessions(current).filter((session) => session.id === member.id).map((session) => session.agentId));
       const tasks = current.tasks.filter(
-        (task) =>
-          task.status !== "completed" &&
-          (task.attempt ? task.attempt.agentId === member.agentId : task.memberId === member.id),
+        (task) => task.status !== "completed" &&
+          (task.attempt ? sessions.has(task.attempt.agentId) : task.memberId === member.id),
       );
       member.removalHandoffId = input.requestId;
       const handoff = this.prepare(

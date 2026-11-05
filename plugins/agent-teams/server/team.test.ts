@@ -43,6 +43,7 @@ async function host() {
   const hooks = new Map<string, Function>();
   const rpcs = new Map<string, { contract: any; handler: Function }>();
   const agents = new Map<string, PaseoAgent>();
+  const workspaces = new Map([["workspace-1", { id: "workspace-1", directory: workspace, status: "active", archivedAt: null }]]);
   const histories = new Map<string, any[]>();
   const creations: PaseoAgentCreateOptions[] = [];
   const prompts: { agentId: string; text: string; options?: any }[] = [];
@@ -323,6 +324,8 @@ async function host() {
         const [provider, ...model] = options.config.provider.split("/");
         agents.set(id, {
           ...snapshot(id),
+          cwd: options.cwd,
+          workspaceId: [...workspaces.values()].find((w) => w.directory === options.cwd)?.id ?? undefined,
           provider,
           model: model.join("/"),
           currentModeId: options.config.modeId ?? null,
@@ -335,12 +338,13 @@ async function host() {
     },
     workspaces: {
       ref: (workspaceId: string) => ({
+        refresh: async () => { const w = workspaces.get(workspaceId); return w && !w.archivedAt ? { ...w, workspaceDirectory: w.directory } : null; },
         agents: {
           create: async (options: Omit<PaseoAgentCreateOptions, "cwd">) => {
-            assert.equal(workspaceId, "workspace-1");
+            assert.ok(workspaces.has(workspaceId));
             return paseo.agents.create({
               ...options,
-              cwd: workspace,
+              cwd: workspaces.get(workspaceId)!.directory,
             });
           },
         },
@@ -389,6 +393,7 @@ async function host() {
   return {
     directory,
     workspace,
+    workspaces,
     bindings,
     setBindingError(value: string | null) {
       bindingError = value;
@@ -1440,6 +1445,7 @@ test("seed and captain templates expand once and retain their reviewed configura
           {
             id: "research",
             name: "Research team",
+            captainInstructions: "Check project setup, clarify the goal, then prepare the spec and tickets before planning execution.",
             mode,
             maxMembers: 2,
             members: plan.members,
@@ -1454,6 +1460,7 @@ test("seed and captain templates expand once and retain their reviewed configura
       assert.equal(staged.members[0].role, "Read the project");
       assert.equal(staged.tasks.length, mode === "seed" ? 1 : 0);
       assert.equal(staged.profile.id, "research");
+      assert.equal(staged.profile.captainInstructions, "Check project setup, clarify the goal, then prepare the spec and tickets before planning execution.");
       app.setSettings({ profiles: [] });
       await app.restart();
       const retried = await app.call("captain", "team_plan", {
@@ -1653,6 +1660,7 @@ test("the captain and panel discover configured templates and the selected defau
           id: "research",
           name: "Research",
           mode: "captain",
+          captainInstructions: "Read the configured workflow before creating the team plan.",
           members: plan.members,
         },
       ],
@@ -1660,12 +1668,15 @@ test("the captain and panel discover configured templates and the selected defau
     const available = await app.rpc("team.configuration", {});
     assert.equal(available.defaultProfileId, "research");
     assert.equal(available.profiles[0].members[0].role, "Read the project");
+    assert.equal(available.profiles[0].captainInstructions, "Read the configured workflow before creating the team plan.");
     const advertised = await app.call("captain", "team_profiles", {});
     assert.equal(advertised.profiles[0].id, "research");
+    assert.equal(advertised.profiles[0].captainInstructions, available.profiles[0].captainInstructions);
     const staged = await app.call("captain", "team_plan", {
       goal: "Use default roles",
     });
     assert.equal(staged.profile.id, "research");
+    assert.equal(staged.profile.captainInstructions, available.profiles[0].captainInstructions);
     assert.equal(staged.tasks.length, 0);
   } finally {
     await app.close();
@@ -6860,5 +6871,232 @@ test("an old member stop confirmation cannot cover a new assignment with missing
     assert.equal(member.status, "unknown");
     assert.match(member.reason, /execution.*confirm/i);
     assert.deepEqual(member.confirmedExecutions, [original.attempt!.execution]);
+  } finally { await app.close(); }
+});
+
+async function taskWorktree(app: TestHost, id: string) {
+  if (!app.workspaces.has("ticket-a")) {
+    execFileSync("git", ["init", app.workspace]);
+    execFileSync("git", ["-C", app.workspace, "add", "docs"]);
+    execFileSync("git", ["-C", app.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "Initial"]);
+  }
+  const directory = join(app.directory, id);
+  execFileSync("git", ["-C", app.workspace, "worktree", "add", "-b", id, directory]);
+  app.workspaces.set(id, { id, directory, status: "active", archivedAt: null });
+  return directory;
+}
+
+test("tasks use native worktree sessions and a fresh context for each assignment", async () => {
+  const app = await host();
+  try {
+    const first = await taskWorktree(app, "ticket-a");
+    const second = await taskWorktree(app, "ticket-b");
+    await app.call("captain", "team_plan", { ...plan, tasks: [
+      { ...plan.tasks[0], workspaceId: "ticket-a" },
+      { ...plan.tasks[0], id: "next", workspaceId: "ticket-b", dependencies: ["overview"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    const task = await passTask(app, "overview");
+    const team = await currentTeam(app);
+    const next = team.tasks.find((t) => t.id === "next")!;
+    assert.equal(app.agents.get(task.attempt!.agentId)!.cwd, first);
+    assert.equal(app.agents.get(next.attempt!.agentId)!.cwd, second);
+    assert.notEqual(next.attempt!.agentId, task.attempt!.agentId);
+    assert.equal(next.attempt!.workspaceId, "ticket-b");
+    assert.equal(next.attempt!.cwd, second);
+    await app.call(next.attempt!.agentId, "team_send", { recipient: "captain", text: "Working in ticket-b", sourceAttemptId: next.attempt!.id });
+    assert.equal((await currentTeam(app)).messages.at(-1)!.status, "queued");
+    assert.equal(app.peerMessages.at(-1)!.text, "Working in ticket-b");
+    await assert.rejects(app.call(task.attempt!.agentId, "team_claim", {}), /No assigned task/);
+    await passTask(app, "next");
+    assert.equal((await currentTeam(app)).status, "completed");
+  } finally { await app.close(); }
+});
+
+test("quality evidence follows the task worktree and integration rejects unmerged content", async () => {
+  const app = await host();
+  try {
+    const directory = await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, members: [...plan.members, { id: "reviewer", name: "Reviewer", role: "Review" }], tasks: [
+      { ...implementationTask, workspaceId: "ticket-a" },
+      { ...implementationTask, id: "review", kind: "review", reviewedTaskId: "overview", memberId: "reviewer", dependencies: ["overview"] },
+      { ...implementationTask, id: "integrate", kind: "integration", dependencies: ["review"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    await passTask(app, "overview", () => writeFile(join(directory, "docs/entry.md"), "Worktree implementation\n"));
+    const team = await currentTeam(app);
+    assert.equal(team.tasks[0]!.scopeAudit!.paths[0], "docs/entry.md");
+    assert.equal(team.tasks[1]!.attempt!.workspaceId, "ticket-a");
+    await passTask(app, "review");
+    await assert.rejects(passTask(app, "integrate"), /Current delivery evidence is incomplete/);
+    assert.equal((await currentTeam(app)).tasks.find((t) => t.id === "integrate")!.status, "in_progress");
+  } finally { await app.close(); }
+});
+
+test("worktree recovery retains changes, creates a fresh attempt, and Stop covers previous sessions", async () => {
+  const app = await host();
+  try {
+    const directory = await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, tasks: [{ ...plan.tasks[0], workspaceId: "ticket-a" }] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    const previous = await beginTask(app, "overview");
+    await writeFile(join(directory, "unfinished.txt"), "Keep this work\n");
+    app.agents.get(previous.attempt!.agentId)!.status = "idle";
+    app.agents.get(previous.attempt!.agentId)!.activeTurn = null;
+    await app.restart();
+    const team = await currentTeam(app);
+    const attempt = team.tasks[0]!.attempt!;
+    assert.notEqual(attempt.agentId, previous.attempt!.agentId);
+    assert.equal(attempt.workspaceId, "ticket-a");
+    assert.equal(attempt.cwd, directory);
+    assert.equal(team.tasks[0]!.attemptHistory!.at(-1)!.cwd, directory);
+    assert.equal(await readFile(join(directory, "unfinished.txt"), "utf8"), "Keep this work\n");
+    await assert.rejects(app.call(previous.attempt!.agentId, "team_update", { taskId: "overview", attemptId: previous.attempt!.id, status: "completed", result: "Late" }), /stale/);
+    const stopped = await app.rpc("team.stop", { agentId: "captain", reason: "Stop all work" });
+    assert.ok(stopped.team.stop.members.some((member: any) => member.agentId === previous.attempt!.agentId));
+    assert.ok(stopped.team.stop.members.some((member: any) => member.agentId === attempt.agentId));
+    assert.equal(stopped.team.stop.revocation, "revoked");
+    assert.equal(await readFile(join(directory, "unfinished.txt"), "utf8"), "Keep this work\n");
+  } finally { await app.close(); }
+});
+
+test("worktree approval rejects unavailable workspaces and other Git repositories", async () => {
+  for (const kind of ["missing", "unrelated"]) {
+    const app = await host();
+    try {
+      await taskWorktree(app, "ticket-a");
+      if (kind === "unrelated") {
+        const directory = join(app.directory, "unrelated");
+        execFileSync("git", ["init", directory]);
+        app.workspaces.set(kind, { id: kind, directory, status: "active", archivedAt: null });
+      }
+      await app.call("captain", "team_plan", { ...plan, tasks: [{ ...plan.tasks[0], workspaceId: kind }] });
+      await assert.rejects(app.rpc("team.approve", { agentId: "captain", version: 1 }), /unavailable|captain's Git repository/);
+      assert.equal(app.creations.length, 0);
+      assert.equal((await currentTeam(app)).status, "staged");
+    } finally { await app.close(); }
+  }
+});
+
+test("parallel worktrees can change the same path without shared ownership ambiguity", async () => {
+  const app = await host();
+  try {
+    const first = await taskWorktree(app, "ticket-a");
+    const second = await taskWorktree(app, "ticket-b");
+    await app.call("captain", "team_plan", { ...plan, members: [...plan.members, { id: "second", name: "Second", role: "Implement" }], tasks: [
+      { ...implementationTask, workspaceId: "ticket-a" },
+      { ...implementationTask, id: "second", workspaceId: "ticket-b", memberId: "second" },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    await beginTask(app, "second");
+    await writeFile(join(second, "docs/entry.md"), "Second implementation\n");
+    await passTask(app, "overview", () => writeFile(join(first, "docs/entry.md"), "First implementation\n"));
+    assert.deepEqual((await currentTeam(app)).tasks[0]!.scopeAudit!.paths, ["docs/entry.md"]);
+    assert.equal(await readFile(join(app.workspace, "docs/entry.md"), "utf8"), "Entrypoint documentation\n");
+  } finally { await app.close(); }
+});
+
+test("independent review and final integration verify the merged worktree content", async () => {
+  const app = await host();
+  try {
+    const directory = await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, members: [...plan.members, { id: "reviewer", name: "Reviewer", role: "Review" }], tasks: [
+      { ...implementationTask, workspaceId: "ticket-a" },
+      { ...implementationTask, id: "review", kind: "review", reviewedTaskId: "overview", memberId: "reviewer", dependencies: ["overview"] },
+      { ...plan.tasks[0], id: "merge", dependencies: ["review"] },
+      { ...implementationTask, id: "integrate", kind: "integration", dependencies: ["merge"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    await passTask(app, "overview", () => writeFile(join(directory, "docs/entry.md"), "Merged implementation\n"));
+    await passTask(app, "review");
+    await passTask(app, "merge", async () => {
+      execFileSync("git", ["-C", directory, "add", "docs/entry.md"]);
+      execFileSync("git", ["-C", directory, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "Implementation"]);
+      execFileSync("git", ["-C", app.workspace, "merge", "--ff-only", "ticket-a"]);
+    });
+    await passTask(app, "integrate");
+    assert.equal((await currentTeam(app)).delivery!.status, "passed");
+    await writeFile(join(app.workspace, "docs/entry.md"), "Later regression\n");
+    assert.equal((await currentTeam(app)).delivery!.status, "blocked");
+  } finally { await app.close(); }
+});
+
+test("a new worktree session does not make the implementation member an independent reviewer", async () => {
+  const app = await host();
+  try {
+    await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, tasks: [
+      { ...implementationTask, workspaceId: "ticket-a" },
+      { ...implementationTask, id: "review", kind: "review", reviewedTaskId: "overview", dependencies: ["overview"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    const author = await passTask(app, "overview");
+    assert.notEqual((await currentTeam(app)).tasks[1]!.attempt!.agentId, author.attempt!.agentId);
+    await assert.rejects(passTask(app, "review"), /independent reviewer/);
+  } finally { await app.close(); }
+});
+
+test("removing a worktree member revokes notifications from all of its earlier sessions", async () => {
+  const app = await host();
+  try {
+    await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, tasks: [
+      { ...plan.tasks[0], workspaceId: "ticket-a" },
+      { ...plan.tasks[0], id: "next", workspaceId: "ticket-a", dependencies: ["overview"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    const first = await passTask(app, "overview");
+    const removed = await app.rpc("team.remove-member", { agentId: "captain", memberId: "researcher", requestId: "remove-worktree-member", reason: "Remove member" });
+    const notification = removed.team.messages.find((m: any) => m.id === "result:" + first.attempt!.id);
+    assert.equal(notification.status, "revoked");
+    assert.ok(removed.team.handoffs.at(-1).members.some((m: any) => m.agentId === first.attempt!.agentId));
+    assert.equal(removed.team.tasks[0].status, "completed");
+  } finally { await app.close(); }
+});
+
+test("Stop retains a member's earlier coordination-only session after worktree assignment", async () => {
+  const app = await host();
+  try {
+    await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, members: [...plan.members, { id: "later", name: "Later", role: "Implement later" }] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    await passTask(app, "overview");
+    const sent = await app.call("captain", "team_send", { recipient: "later", messageId: "early-coordination", text: "Prepare for work" });
+    const oldAgentId = sent.members.find((m: any) => m.id === "later").agentId;
+    app.receipts.set(`${oldAgentId}:early-coordination`, { status: "delivered" });
+    await currentTeam(app);
+    await app.call("captain", "team_extend", { expectedVersion: 1, tasks: [{ ...plan.tasks[0], id: "later", memberId: "later", workspaceId: "ticket-a" }] });
+    assert.notEqual((await currentTeam(app)).members.find((m) => m.id === "later")!.agentId, oldAgentId);
+    const stopped = await app.rpc("team.stop", { agentId: "captain", reason: "Stop coordination too" });
+    assert.ok(stopped.team.stop.members.some((m: any) => m.agentId === oldAgentId));
+  } finally { await app.close(); }
+});
+
+test("verification cannot pass against an unmerged source in another workspace", async () => {
+  const app = await host();
+  try {
+    const directory = await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, tasks: [
+      { ...implementationTask, workspaceId: "ticket-a" },
+      { ...implementationTask, id: "verify", kind: "verification", sourceTaskId: "overview", workspaceId: "workspace-1", dependencies: ["overview"] },
+    ] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    await passTask(app, "overview", () => writeFile(join(directory, "docs/entry.md"), "Only in source worktree\n"));
+    await assert.rejects(passTask(app, "verify"), /source content|target content/);
+  } finally { await app.close(); }
+});
+
+test("an archived finished worktree session does not block the member's next isolated task", async () => {
+  const app = await host();
+  try {
+    await taskWorktree(app, "ticket-a");
+    await app.call("captain", "team_plan", { ...plan, tasks: [{ ...plan.tasks[0], workspaceId: "ticket-a" }] });
+    await app.rpc("team.approve", { agentId: "captain", version: 1 });
+    const first = await passTask(app, "overview");
+    app.agents.get(first.attempt!.agentId)!.archivedAt = "2026-11-05T00:00:00Z";
+    app.agents.get(first.attempt!.agentId)!.status = "closed";
+    const team = await app.call("captain", "team_extend", { expectedVersion: 1, tasks: [{ ...plan.tasks[0], id: "next", workspaceId: "ticket-a" }] });
+    assert.equal(team.tasks[1].status, "claimed");
+    assert.notEqual(team.tasks[1].attempt.agentId, first.attempt!.agentId);
   } finally { await app.close(); }
 });

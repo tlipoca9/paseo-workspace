@@ -33,6 +33,7 @@ export const memberPlanSchema = z
 export const taskPlanSchema = z
   .object({
     ...qualityTaskShape,
+    workspaceId: z.string().trim().min(1).optional(),
     id,
     title: z.string().trim().min(1),
     description: z.string().trim().min(1),
@@ -55,6 +56,7 @@ export const profileSchema = z
   .object({
     id,
     name: z.string().trim().min(1),
+    captainInstructions: z.string().trim().min(1).optional(),
     mode: z.enum(["seed", "captain"]),
     maxMembers: z.number().int().min(1).max(8).default(8),
     members: z.array(memberPlanSchema).min(1).max(8),
@@ -152,6 +154,7 @@ export const teamStopSchema = z.object({
 });
 export const taskAttemptSchema = z.object({
   id: z.string(), memberId: z.string(), agentId: z.string(),
+  workspaceId: z.string().optional(), cwd: z.string().optional(),
   assignmentMessageId: z.string().optional(), deliveryScopeId: z.string().optional(),
   turnId: z.string().nullable().optional(), turnEnded: z.boolean().optional(),
   execution: executionSchema.optional(), revokedAt: z.string().optional(),
@@ -253,6 +256,7 @@ export const teamSchema = z.object({
   members: z.array(
     memberPlanSchema.extend({
       agentId: z.string().nullable(),
+      workspaceId: z.string().optional(),
       removalHandoffId: z.string().optional(),
       removedAt: z.string().optional(),
       resolvedConfig: resolvedConfigSchema.optional(),

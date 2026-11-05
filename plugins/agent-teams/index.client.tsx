@@ -4,6 +4,7 @@ import { messages } from "./client/messages";
 import { getTeam } from "./shared/contracts";
 import { TeamSettingsScreen } from "./client/settings";
 import { addTeamComposerPills } from "./client/composer-pill";
+import { captainPlanningInstructions } from "./shared/captain";
 
 export default function contribute(client: PluginClientContext) {
   const settings = client.addSettingsScreen({
@@ -40,11 +41,12 @@ export default function contribute(client: PluginClientContext) {
         await paseo.agents
           .ref(agent.id)
           .send(
-            /^(?:立即执行(?:团队任务)?|(?:plan and )?execute (?:the team )?now|start (?:the )?team immediately|重新创建团队|新建团队|create a new team|start a new team)\s*[:：]/iu.test(
+            (/^(?:立即执行(?:团队任务)?|(?:plan and )?execute (?:the team )?now|start (?:the )?team immediately|重新创建团队|新建团队|create a new team|start a new team)\s*[:：]/iu.test(
               args.trim()
             )
               ? args.trim()
-              : `Use the existing team if present; otherwise propose a team plan with team_plan for this goal: ${args}\nShow members and tasks for user approval before any member work.`
+              : `Work toward this team goal: ${args}`) +
+              `\n${captainPlanningInstructions}`
           );
       }
     },

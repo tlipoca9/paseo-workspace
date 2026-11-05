@@ -62,6 +62,8 @@
 
 配置包含 `profiles`、可选的 `defaultProfileId` 和 `toolPolicies`。模板包含 `id`、`name`、`mode`、`members`、可选的 `tasks` 和 `maxMembers`（1–8，默认 8）。`seed` 同时提供成员和任务；`captain` 提供成员角色，由负责人规划任务。模板只展开一次，重试和重开面板复用快照。负责人通过 `expectedVersion` 为已有草稿补充或修改任务。
 
+模板可通过 `captainInstructions` 定义负责人的流程，包括项目配置检查、需求讨论、规格、任务拆分和阶段完成条件。面板与 `/team` 入口要求负责人先读取 `team_profiles`，按所选模板完成前置阶段和用户确认，再创建执行计划。已有团队沿用创建时保存的流程指令。该字段提供模型指令，流程推进仍由负责人执行；计划审批、任务依赖和质量门禁由插件检查。
+
 成员支持 `config: { provider, model, modeId, thinkingOptionId }` 和 `toolPolicyId`，填写 Paseo 原生 ID。选择其他 provider 且省略 model 时，使用该 provider 公布的默认模型；推理设置仅在所选模型支持时继承。面板显示配置错误，任一成员配置无效时都不会启动。模板也可设置默认 `toolPolicyId` 和 `reviewPolicy: { minRounds, maxRounds, maxRepairAttempts, requiredReviewerMemberIds }`。计划显式指定的审查策略覆盖模板策略；修改草稿时省略策略会沿用当前值，退回计划的修订历史保留原策略。
 
 工具策略由用户预配置为 `{ id, name, provider, options }`。支持 Codex 的 `sandbox_mode`（`read-only` 或 `workspace-write`）、关闭 `web_search` 与 workspace 网络访问，Claude 的具名内置工具 `disallowedTools`，以及 OpenCode 的内置 `permission` 项（`ask` 或 `deny`）。例如：`{ "id": "read-only", "name": "只读", "provider": "codex", "options": { "sandbox_mode": "read-only", "web_search": "disabled" } }`。未知策略、不支持的 provider 或选项会阻止批准。Codex 的 `full-access` 与 `read-only` 策略组合也会阻止批准，因为该模式拒绝团队协调工具所需的审批；选择 `auto`（Default Permissions）可启用原生审批。限制范围由对应 provider 的原生能力决定，权限请求仍在原生会话处理；批准后的策略选项不会随插件设置变化。
@@ -121,3 +123,11 @@ PASEO_LISTEN=127.0.0.1:6769 PASEO_WEB_UI_ENABLED=true "$PASEO_BIN" daemon run --
 本地安装保存 `$TEAM_PLUGIN` 作为源码目录，reload 会重新读取该目录。打开 `http://127.0.0.1:6769`，使用随 fork 构建的浏览器 app。内置 app 会自动连接这个 daemon；其他部署方式见 [Paseo web UI](https://paseo.sh/docs/web-ui)。**设置 → 插件**中应显示 Agent Teams 已启用、客户端兼容。检查设置页、`/team` 命令、Command Center 入口、团队面板和成员会话导航。
 
 在临时 workspace 中创建 Codex 会话，发送 `/team 说明这个项目`，再输入 `/team` 打开面板。检查成员和依赖，确认批准前成员尚未执行，再选择**批准并开始**。任务的“打开会话”会进入对应成员的原生聊天。服务端加载错误显示在插件日志中，已连接 app 独立检查客户端兼容性。`npm test` 执行完整公开工具／RPC 回归，包含计划变更、任务所有权、Stop、恢复、自动修复、当前文件证据及独立审查。
+
+## 原生 worktree 中的任务
+
+先通过 Paseo 原生 `create_workspace` 工具或 `paseo.workspaces.create` 创建 worktree 工作区，再在 `team_plan` 或 `team_extend` 中设置任务的 `workspaceId`。工作区必须在同一 daemon 上可用，并属于负责人的 Git 仓库。显式绑定工作区的任务每次执行尝试都会创建新的原生成员会话；未绑定的普通任务保留共享工作区和复用会话的行为。审查、修复和验证任务默认继承 `reviewedTaskId` 或 `sourceTaskId` 对应任务的工作区，也可显式指定。
+
+执行尝试保存原生工作区 ID 和工作目录。消息、引导、Stop、重分配和恢复都按执行尝试的会话身份处理。恢复会在原 worktree 创建新会话，并保留已有文件；旧尝试保留在历史中，不能提交替代它的新尝试的结果。负责人只能接管自己工作区中的任务。
+
+实现流程应先建立集成分支，再为每张 ticket 创建原生 worktree。负责人按依赖调度任务并填写工作区 ID；同一角色可承担后续任务，每次使用新会话。分支合并作为独立的 `work` 任务，完成后再运行 `integration` 质量门禁。证据采集读取任务所在 checkout，审查必须对应目标内容，集成门禁对照实际合并后的文件检查证据。Stop 和团队归档保留会话、worktree、分支及未提交修改；负责人检查合并和工作区状态后，通过原生能力清理。
