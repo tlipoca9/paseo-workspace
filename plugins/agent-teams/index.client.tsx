@@ -3,6 +3,7 @@ import { TeamPanel } from "./client/panel";
 import { messages } from "./client/messages";
 import { getTeam } from "./shared/contracts";
 import { TeamSettingsScreen } from "./client/settings";
+import { addTeamComposerPills } from "./client/composer-pill";
 
 export default function contribute(client: PluginClientContext) {
   const settings = client.addSettingsScreen({
@@ -48,7 +49,9 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
+  const pills = addTeamComposerPills(client);
   return () => {
+    pills();
     settings();
     panel();
     command();

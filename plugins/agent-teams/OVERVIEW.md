@@ -4,7 +4,7 @@ Plan a team from the current Paseo chat, approve it, and follow members' tasks i
 
 Enable **Paseo tools** in the host settings, then start a new captain session or reload the existing one. Plugin agent tools use the same native tool-injection setting (`daemon.mcp.injectIntoAgents`) as Paseo's own tools. The panel shows when this setting is off.
 
-Use `/team <goal>` to ask the current agent for a plan, or `/team` to open the team panel. You can also open **Team** from the Command Center. Natural-language team requests use the same planning tools.
+Click **Agent Teams** above the composer to open the current chat's team panel. Use `/team <goal>` to ask the current agent for a plan, or `/team` to open the team panel. You can also open **Team** from the Command Center. Natural-language team requests use the same planning tools.
 
 The plan includes members, tasks and dependencies. Members start after you approve the displayed plan version. Return a draft to provide revision requirements; the captain submits a new version of the same plan for review. Discard ends the draft. These actions stop the captain’s planning execution; an unconfirmed stop stays visible with a retry action. The panel shows task results, native session states and pending permission requests. **Open session** takes you to Paseo's chat and permission controls.
 
