@@ -12,7 +12,7 @@
 
 ## 开发安装
 
-在仓库根目录执行。`PASEO_SOURCE` 指向已经构建完成的兼容 Paseo 源码；当前接口基线为 `19ad8680be7c8e5527d880d42960fa4f2d8020af`。先核对其 app、daemon 与 SDK 构建来源。
+在仓库根目录执行。`PASEO_SOURCE` 指向已经构建完成、包含 `previewText` 与 `previewBlocks` 附件字段的 Paseo 源码。先核对其 app、daemon、protocol 与 SDK 来自同一版本。
 
 ```bash
 PASEO_SOURCE=/path/to/compatible/paseo
@@ -20,8 +20,11 @@ SDK_PACK_DIR=$(mktemp -d)
 npm --prefix plugins/wecom-messages ci
 npm pack "$PASEO_SOURCE/packages/plugin" --ignore-scripts \
   --pack-destination "$SDK_PACK_DIR"
+npm pack "$PASEO_SOURCE/packages/protocol" --ignore-scripts \
+  --pack-destination "$SDK_PACK_DIR"
 npm --prefix plugins/wecom-messages install --no-save --package-lock=false \
-  --ignore-scripts "$SDK_PACK_DIR/getpaseo-plugin-0.15.0.tgz"
+  --ignore-scripts "$SDK_PACK_DIR/getpaseo-plugin-0.15.0.tgz" \
+  "$SDK_PACK_DIR/getpaseo-protocol-0.15.0.tgz"
 npm --prefix plugins/wecom-messages run typecheck
 npm --prefix plugins/wecom-messages test
 ```
@@ -49,11 +52,13 @@ node "$PASEO_CLI" --host "$PASEO_HOST" plugin logs wecom-messages
 
 ## 搜索与引用
 
-空查询显示最近消息，关键词模式匹配全部词项，原句模式匹配连续文本。每次最多显示 50 条；结果截断时收窄查询或筛选。会话候选也有 50 条上限，可按名称继续搜索。发送人按需从全部保留消息中发现，支持名称或准确 ID 搜索与分页，名称缺失时显示 ID。发送人候选游标只用于该候选列表。
+空查询显示最近消息，关键词模式匹配全部词项，原句模式匹配连续文本。每次最多显示 50 条；结果截断时收窄查询或筛选。会话候选也有 50 条上限，可按名称继续搜索。发送人按需从全部保留消息中发现，支持中文名、英文名、账号或准确 ID 搜索与分页，名称缺失时显示 ID。英文名与账号显示在名称旁，选中后按原始发送人 ID 查询。发送人候选游标只用于该候选列表。
 
 时间筛选由客户端按设备时区输入，起止均包含端点，传输为带时区的整秒时间。结果中的时间来自 wxwork 的本机显示时间，发送快照另含 UTC 时间。正文、候选的 30 秒缓存分别按账号、来源、完整查询及筛选隔离；每次查缓存前先检查实际账号与索引状态，账号变化后重新选择筛选。
 
 消息列表和预览逐字显示 wxwork 返回的完整正文，保留换行与空格，不生成摘要或截断长消息。发送人、会话和时间与正文分层展示；账号、消息 ID 和稳定引用放在可展开的引用详情中。发送给 agent 的完整正文与来源信息保持不变。
+
+结构化卡片按原顺序展示 Markdown、文本和按钮。HTTP(S) 按钮可打开原链接；依赖企业微信内部操作的按钮显示为不可用。图片保留为链接，未知卡片格式显示完整原文。引用详情始终保留原始 JSON，草稿和历史预览使用选中时保存的内容。
 
 图片、语音、文件显示 wxwork 已有的可读内容，不执行 OCR、转写或原文件下载。已发送快照保持选中时的内容。选择、预览和发送不读取邻近消息。
 

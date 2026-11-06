@@ -493,3 +493,84 @@ test("search displays the verbatim full message separately from reference metada
   assert.ok(items[0].text.endsWith(text));
   assert.ok(items[0].text.indexOf("引用资料") < items[0].text.indexOf(text));
 });
+
+test("sender candidates display English names without changing the selected ID", async (t) => {
+  const rpc = await setup(t, {
+    "messages senders": envelope({
+      account,
+      items: [{ sender_id: "2", sender: "小明", aliases: ["xiaoming", "ming.xia"] }],
+      has_more: false,
+      next_cursor: null,
+    }),
+  });
+  const result = await rpc.call("messages.options", {
+    scope: account,
+    filterId: "sender",
+    query: "xiaoming",
+  });
+  assert.deepEqual(result.items, [{ value: "2", label: "小明 · xiaoming · ming.xia" }]);
+});
+
+test("message cards retain original Markdown, buttons and the complete source snapshot", async (t) => {
+  const markdown =
+    '[告警通知]\n级别：<font color="#0052d9">提示</font>\n摘要：原消息字段\n**错误率**：0.02/s\n[看板](https://example.com/dashboard)';
+  const text =
+    JSON.stringify({
+      msgtype: "message",
+      layouts: [
+        { type: "column_layout", components: [{ type: "markdown", text: markdown }] },
+        {
+          type: "flex_layout",
+          components: [
+            {
+              type: "button",
+              text: "告警详情",
+              interaction: {
+                type: 2002,
+                data: { url: "https://example.com/detail", report_data: "do not execute" },
+              },
+            },
+            {
+              type: "button",
+              text: "智能分析",
+              interaction: { type: 2001, data: { report_data: "do not execute" } },
+            },
+          ],
+        },
+      ],
+    }) + '\n{"userid_mapping":{},"user_data":""}\n[告警通知]';
+  const rpc = await setup(t, {
+    "messages query": envelope({ messages: [{ ...message, text }], has_more: false }),
+  });
+  const { items } = await rpc.call("messages.search", { query: "", scope: account });
+  assert.deepEqual(items[0].previewBlocks, [
+    { type: "markdown", text: markdown },
+    { type: "action", label: "告警详情", url: "https://example.com/detail" },
+    { type: "action", label: "智能分析" },
+  ]);
+  assert.equal(items[0].previewText, text);
+  assert.ok(items[0].text.endsWith(text));
+  assert.equal((await rpc.calls()).length, 2);
+});
+
+test("unknown or malformed cards fall back to their complete original text", async (t) => {
+  const texts = [
+    '{"msgtype":"message","layouts":[',
+    JSON.stringify({
+      msgtype: "message",
+      layouts: [{ type: "column_layout", components: [{ type: "unknown", text: "不可丢失" }] }],
+    }),
+  ];
+  const rpc = await setup(t, {
+    "messages query": envelope({
+      messages: texts.map((text) => ({ ...message, text })),
+      has_more: false,
+    }),
+  });
+  const { items } = await rpc.call("messages.search", { query: "", scope: account });
+  for (const [index, item] of items.entries()) {
+    assert.equal(item.previewBlocks, undefined);
+    assert.equal(item.previewText, texts[index]);
+    assert.ok(item.text.endsWith(texts[index]));
+  }
+});

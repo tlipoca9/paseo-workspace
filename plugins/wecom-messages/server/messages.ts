@@ -8,6 +8,7 @@ import type {
   PluginAttachmentFilterOptionsPayload,
 } from "@getpaseo/plugin";
 import { z } from "zod";
+import { messageCardBlocks } from "./message-card.ts";
 
 const execute = promisify(execFile);
 const indexSchema = z.object({
@@ -106,6 +107,7 @@ function attachment(
     title: `${message.sender} · ${message.conversation}`,
     subtitle: message.time,
     previewText: message.text,
+    previewBlocks: messageCardBlocks(message.text),
     resourceType: "wecom-message",
     source: { scope: message.account, ref: message.ref, label },
     text: [
@@ -308,7 +310,11 @@ export class Messages {
         .object({
           account: z.string(),
           items: z.array(
-            z.object({ sender_id: z.string(), sender: z.string() })
+            z.object({
+              sender_id: z.string(),
+              sender: z.string(),
+              aliases: z.array(z.string()).optional(),
+            })
           ),
           has_more: z.boolean(),
           next_cursor: z.string().nullable(),
@@ -323,7 +329,7 @@ export class Messages {
         scope,
         items: data.items.map((item) => ({
           value: item.sender_id,
-          label: item.sender,
+          label: [item.sender, ...(item.aliases ?? [])].join(" · "),
         })),
         coverage: {
           truncated: data.has_more,
