@@ -167,18 +167,18 @@ test("grouped chat records preserve exact counts, full bodies and a separate mes
   const result = await rpc.call("messages.search", {
     query: "值班",
     scope: account,
-    group: "R:1",
+    group: "wecom-group:R:1",
     cursor: "wxwork-browse:v1:page1",
     filters: { member: "99", chatKind: "group", messageType: "text" }
   });
   assert.equal(result.status, "ready");
   assert.deepEqual(result.grouping, {
     groups: [
-      { id: "R:1", title: "项目讨论", count: 120 },
-      { id: "R:2", title: "其他会话", count: 3 }
+      { id: "wecom-group:R:1", title: "项目讨论", count: 120 },
+      { id: "wecom-group:R:2", title: "其他会话", count: 3 }
     ],
     total: 123,
-    selectedId: "R:1",
+    selectedId: "wecom-group:R:1",
     selectedTotal: 120,
     truncated: false
   });
@@ -194,6 +194,55 @@ test("grouped chat records preserve exact counts, full bodies and a separate mes
   ]) {
     assert.equal(args[args.indexOf(key!) + 1], value);
   }
+});
+
+test("opening chat records preserves unknown conversations and selects their messages without mixing groups", async (t) => {
+  const unknown = { ...message, conversation_id: "", conversation: "" };
+  const rpc = await setup(t, {
+    "messages browse": envelope({
+      messages: [unknown],
+      has_more: true,
+      next_cursor: "wxwork-browse:v1:unknown-page2",
+      groups: [
+        { id: "", title: "", count: 65 },
+        { id: "wecom-group:", title: "Named conversation", count: 2 }
+      ],
+      total: 67,
+      selected_group: "",
+      selected_total: 65
+    })
+  });
+  // The RPC harness parses the response with the same SDK schema as the picker.
+  const opened = await rpc.call("messages.search", { query: "", scope: account });
+  assert.equal(opened.status, "ready");
+  const [unknownGroup, namedGroup] = opened.grouping.groups;
+  assert.ok(unknownGroup.id.length > 0);
+  assert.notEqual(unknownGroup.id, namedGroup.id);
+  assert.equal(unknownGroup.title, "未知会话");
+  assert.equal(unknownGroup.count, 65);
+  assert.equal(opened.grouping.total, 67);
+  assert.equal(opened.grouping.selectedId, unknownGroup.id);
+  const page = await rpc.call("messages.search", {
+    query: "",
+    scope: account,
+    group: unknownGroup.id,
+    cursor: opened.coverage.nextCursor
+  });
+  assert.equal(page.items[0].previewText, unknown.text);
+  assert.equal(page.items[0].source.ref, unknown.ref);
+  await rpc.call("messages.search", {
+    query: "",
+    scope: account,
+    group: namedGroup.id
+  });
+  const browses = (await rpc.calls()).filter((args) => args.includes("browse"));
+  assert.equal(browses[0].includes("--group"), false);
+  assert.equal(browses[1][browses[1].indexOf("--group") + 1], "");
+  assert.equal(
+    browses[1][browses[1].indexOf("--cursor") + 1],
+    "wxwork-browse:v1:unknown-page2"
+  );
+  assert.equal(browses[2][browses[2].indexOf("--group") + 1], "wecom-group:");
 });
 
 test("literal search sends independent safe argv with exact sender, conversation and inclusive instants", async (t) => {

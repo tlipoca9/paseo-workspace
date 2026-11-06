@@ -11,6 +11,8 @@ import { z } from "zod";
 import { messageCardBlocks } from "./message-card.ts";
 
 const execute = promisify(execFile);
+// Retained records can have an empty conversation ID; picker selectors cannot.
+const groupPrefix = "wecom-group:";
 const indexSchema = z.object({
   account: z.string(),
   ready: z.boolean(),
@@ -221,6 +223,7 @@ export class Messages {
       if (
         (input.cursor !== undefined &&
           !input.cursor.startsWith("wxwork-browse:v1:")) ||
+        (input.group !== undefined && !input.group.startsWith(groupPrefix)) ||
         !filters.success
       )
         throw new ReadFailure(
@@ -234,7 +237,8 @@ export class Messages {
           "企业微信账号已变化，请重新搜索"
         );
       const args = ["messages", "browse", "-n", "50"];
-      if (input.group) args.push("--group", input.group);
+      if (input.group !== undefined)
+        args.push("--group", input.group.slice(groupPrefix.length));
       if (input.cursor) args.push("--cursor", input.cursor);
       if (filters.data.mode === "literal") args.push("--literal");
       for (const key of ["in", "sender", "member", "since", "until"] as const) {
@@ -280,9 +284,13 @@ export class Messages {
           ...(data.next_cursor ? { nextCursor: data.next_cursor } : {})
         },
         grouping: {
-          groups: data.groups,
+          groups: data.groups.map((group) => ({
+            ...group,
+            id: groupPrefix + group.id,
+            title: group.title || group.id || "未知会话"
+          })),
           total: data.total,
-          selectedId: data.selected_group,
+          selectedId: data.groups.length ? groupPrefix + data.selected_group : "",
           selectedTotal: data.selected_total,
           truncated: data.groups_truncated
         },
