@@ -95,31 +95,17 @@ function failureState(
   };
 }
 
-function excerpt(text: string, query: string): string {
-  const terms = query.trim().split(/\s+/u).filter(Boolean);
-  const hits = terms
-    .map((term) =>
-      text.search(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"))
-    )
-    .filter((index) => index >= 0);
-  const start = Math.max(0, (hits.length ? Math.min(...hits) : 0) - 50);
-  const end = start + 180;
-  return (
-    (start ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "")
-  );
-}
-
 function attachment(
-  message: z.infer<typeof messageSchema>,
-  query: string
+  message: z.infer<typeof messageSchema>
 ): PluginAttachmentItem {
   const timestamp = new Date(message.send_time * 1000).toISOString();
   const label = `${message.conversation} · ${message.sender} · ${message.time}`;
   return {
     id: message.ref,
-    identifier: message.type_name,
-    title: label,
-    subtitle: excerpt(message.text, query),
+    identifier: message.sender,
+    title: `${message.sender} · ${message.conversation}`,
+    subtitle: message.time,
+    previewText: message.text,
     resourceType: "wecom-message",
     source: { scope: message.account, ref: message.ref, label },
     text: [
@@ -255,7 +241,7 @@ export class Messages {
           "企业微信账号已变化，请重新搜索"
         );
       return {
-        items: data.messages.map((message) => attachment(message, input.query)),
+        items: data.messages.map(attachment),
         status: "ready" as const,
         coverage: { truncated: data.has_more },
         index: {

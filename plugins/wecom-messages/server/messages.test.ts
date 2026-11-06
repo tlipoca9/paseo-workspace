@@ -470,11 +470,12 @@ test("media summaries and unknown types keep their full snapshot and source iden
   assert.equal(items[0].source.ref, message.ref);
 });
 
-test("search previews show the hit within long text while the submitted snapshot remains complete", async (t) => {
+test("search displays the verbatim full message separately from reference metadata", async (t) => {
   const text =
     "前面的讨论。".repeat(300) +
     "ERR_CONNECTION_RESET 需要重试" +
-    "后文。".repeat(300);
+    "后文。".repeat(300) +
+    "\n  原始空格\t🙂 e\u0301\n最后一行";
   const rpc = await setup(t, {
     "messages query": envelope({
       messages: [{ ...message, text }],
@@ -485,8 +486,10 @@ test("search previews show the hit within long text while the submitted snapshot
     scope: account,
     query: "err_connection_reset",
   });
-  assert.match(items[0].subtitle, /ERR_CONNECTION_RESET 需要重试/);
-  assert.ok(items[0].subtitle.length < 200);
+  assert.equal(items[0].previewText, text);
+  assert.equal(items[0].identifier, message.sender);
+  assert.equal(items[0].title, `${message.sender} · ${message.conversation}`);
+  assert.equal(items[0].subtitle, message.time);
   assert.ok(items[0].text.endsWith(text));
   assert.ok(items[0].text.indexOf("引用资料") < items[0].text.indexOf(text));
 });
