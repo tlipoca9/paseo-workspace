@@ -1,0 +1,7 @@
+{
+  "id": "wecom-messages",
+  "name": "企业微信消息",
+  "description": "搜索并引用本机企业微信消息。需要支持本地消息附件的 Paseo 开发构建。",
+  "build": [["npm", "ci", "--include=dev"]],
+  "requirements": { "paseo": ">=0.15.0" }
+}

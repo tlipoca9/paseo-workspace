@@ -1,0 +1,492 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import contribute from "../index.server.ts";
+
+const account = "9007199254740993";
+const message = {
+  ref: "wxwork-message:v1:WyI5MDA3MTk5MjU0NzQwOTkzIiwibWVzc2FnZV90YWJsZSIsIlI6MSIsIjkyMjMzNzIwMzY4NTQ3NzU4MDciXQ",
+  account,
+  source_table: "message_table",
+  message_id: "9223372036854775807",
+  server_id: "9223372036854775806",
+  sequence: "9223372036854775805",
+  conversation_id: "R:1",
+  conversation: "项目讨论",
+  conversation_kind: "group",
+  sender_id: "9223372036854775804",
+  sender: "Alice",
+  content_type: 0,
+  type_name: "text",
+  send_time: 1793908800,
+  time: "2026-11-06 04:00:00",
+  text: "完整正文\n" + "讨论内容。".repeat(300),
+};
+const index = {
+  account,
+  ready: true,
+  syncing: false,
+  last_successful_sync: "2026-11-05T20:00:00Z",
+  last_error: null,
+};
+const envelope = (data: unknown) => ({ ok: true, data, meta: { index } });
+const defaults = {
+  "daemon status": envelope({
+    ...index,
+    service: { elasticsearch_available: true },
+  }),
+  "messages query": envelope({ messages: [message], has_more: true }),
+};
+
+async function setup(t: TestContext, responses: Record<string, unknown> = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "wecom-rpc-test-"));
+  const executable = join(dir, "wxwork");
+  const config = join(dir, "config.json");
+  const calls = join(dir, "calls.jsonl");
+  await writeFile(config, JSON.stringify({ ...defaults, ...responses }));
+  await writeFile(
+    executable,
+    `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+const responses = JSON.parse(fs.readFileSync(args[args.indexOf('--config') + 1], 'utf8'));
+const start = args.indexOf('--format') + 2;
+const command = args.slice(start, start + (['messages', 'daemon'].includes(args[start]) ? 2 : 1)).join(' ');
+const result = responses[command];
+if (!result) { process.stderr.write('Unexpected command: ' + command); process.exit(2); }
+process.stdout.write(JSON.stringify(result));
+process.exitCode = result.ok ? 0 : 1;
+`,
+    { mode: 0o755 }
+  );
+  const previous = {
+    binary: process.env.WECOM_MESSAGES_WXWORK,
+    config: process.env.WECOM_MESSAGES_CONFIG,
+  };
+  process.env.WECOM_MESSAGES_WXWORK = executable;
+  process.env.WECOM_MESSAGES_CONFIG = config;
+  const handlers = new Map<string, (input: unknown) => Promise<unknown>>();
+  const stop = contribute({
+    handle(contract: PluginRpcContract, handler: (input: unknown) => unknown) {
+      handlers.set(contract.name, async (input) =>
+        contract.output.parse(await handler(contract.input.parse(input)))
+      );
+    },
+  } as unknown as PluginServerContext);
+  t.after(async () => {
+    stop();
+    if (previous.binary === undefined) delete process.env.WECOM_MESSAGES_WXWORK;
+    else process.env.WECOM_MESSAGES_WXWORK = previous.binary;
+    if (previous.config === undefined) delete process.env.WECOM_MESSAGES_CONFIG;
+    else process.env.WECOM_MESSAGES_CONFIG = previous.config;
+    await rm(dir, { recursive: true, force: true });
+  });
+  return {
+    call: async (name: string, input: unknown = {}) => {
+      const handler = handlers.get(name);
+      assert.ok(handler, `RPC ${name} is registered`);
+      return (await handler(input)) as any;
+    },
+    calls: async () =>
+      (await readFile(calls, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as string[]),
+  };
+}
+
+test("recent messages expose the full selected snapshot and lossless source without reading context", async (t) => {
+  const rpc = await setup(t);
+  assert.deepEqual(await rpc.call("messages.context"), { scope: account });
+  const result = await rpc.call("messages.search", {
+    query: "",
+    scope: account,
+  });
+  assert.equal(result.status, "ready");
+  assert.equal(result.items.length, 1);
+  const item = result.items[0];
+  assert.equal(item.id, message.ref);
+  assert.equal(item.source.scope, account);
+  assert.equal(item.source.ref, message.ref);
+  assert.ok(item.text.includes(message.text));
+  assert.ok(item.text.includes(message.sender_id));
+  assert.ok(item.text.includes(message.message_id));
+  assert.ok(item.text.includes("messages get"));
+  assert.match(item.title, /项目讨论/);
+  assert.deepEqual(result.coverage, { truncated: true });
+  assert.deepEqual(result.index, {
+    state: "ready",
+    syncing: false,
+    lastSuccessAt: "2026-11-05T20:00:00Z",
+  });
+  const calls = await rpc.calls();
+  assert.ok(
+    calls.every((args) => args.includes("status") || args.includes("query"))
+  );
+  assert.ok(
+    calls.some((args) => args.includes("query") && args.includes("--"))
+  );
+});
+
+test("literal search sends independent safe argv with exact sender, conversation and inclusive instants", async (t) => {
+  const rpc = await setup(t);
+  const query = '--literal $(touch /tmp/unwanted) "中文原句"';
+  await rpc.call("messages.search", {
+    query,
+    scope: account,
+    filters: {
+      mode: "literal",
+      in: "R:1",
+      sender: "9223372036854775804",
+      since: "2026-11-05T00:00:00+08:00",
+      until: "2026-11-06T23:59:59Z",
+    },
+  });
+  const args = (await rpc.calls()).find((args) => args.includes("query"))!;
+  assert.deepEqual(args.slice(args.indexOf("messages")), [
+    "messages",
+    "query",
+    "-n",
+    "50",
+    "--literal",
+    "--in",
+    "R:1",
+    "--sender",
+    "9223372036854775804",
+    "--since",
+    "2026-11-05T00:00:00+08:00",
+    "--until",
+    "2026-11-06T23:59:59Z",
+    "--",
+    query,
+  ]);
+});
+
+test("sender candidates use retained-history discovery and its independent cursor", async (t) => {
+  const rpc = await setup(t, {
+    "messages senders": envelope({
+      account,
+      items: [{ sender_id: "9223372036854775804", sender: "Alice" }],
+      has_more: true,
+      next_cursor: "wxwork-senders:v1:page2",
+      coverage: "retained_history",
+    }),
+  });
+  const result = await rpc.call("messages.options", {
+    scope: account,
+    filterId: "sender",
+    query: "Ali",
+    cursor: "wxwork-senders:v1:page1",
+  });
+  assert.deepEqual(result.items, [
+    { value: "9223372036854775804", label: "Alice" },
+  ]);
+  assert.deepEqual(result.coverage, {
+    truncated: true,
+    nextCursor: "wxwork-senders:v1:page2",
+  });
+  assert.equal(result.scope, account);
+  const calls = await rpc.calls();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].slice(calls[1].indexOf("messages")), [
+    "messages",
+    "senders",
+    "-n",
+    "50",
+    "--cursor",
+    "wxwork-senders:v1:page1",
+    "--",
+    "Ali",
+  ]);
+});
+
+test("conversation discovery uses named sessions and reports its bounded coverage", async (t) => {
+  const rpc = await setup(t, {
+    sessions: envelope([
+      { conversation_id: "R:9007199254740993", display_name: "项目讨论" },
+    ]),
+    "find-chat": envelope([
+      { conversation_id: "R:9007199254740993", display_name: "项目讨论" },
+    ]),
+  });
+  for (const query of ["", "项目"]) {
+    const result = await rpc.call("messages.options", {
+      scope: account,
+      filterId: "in",
+      query,
+    });
+    assert.deepEqual(result.items, [
+      { value: "R:9007199254740993", label: "项目讨论" },
+    ]);
+    assert.deepEqual(result.coverage, { truncated: false });
+  }
+  const calls = await rpc.calls();
+  assert.deepEqual(calls[1].slice(calls[1].indexOf("sessions")), [
+    "sessions",
+    "-n",
+    "51",
+  ]);
+  assert.deepEqual(calls[3].slice(calls[3].indexOf("find-chat")), [
+    "find-chat",
+    "-n",
+    "51",
+    "--",
+    "项目",
+  ]);
+});
+
+test("a sender index upgrade error stays in that candidate response while search remains readable", async (t) => {
+  const rpc = await setup(t, {
+    "messages senders": {
+      ok: false,
+      error: { code: "index_upgrade_required", message: "Upgrade index" },
+      meta: { index },
+    },
+  });
+  const options = await rpc.call("messages.options", {
+    scope: account,
+    filterId: "sender",
+    query: "",
+  });
+  assert.equal(options.status, "error");
+  assert.equal(options.error.code, "index_upgrade_required");
+  assert.match(options.error.message, /wxwork rebuild/);
+  assert.deepEqual(options.items, []);
+  const result = await rpc.call("messages.search", {
+    scope: account,
+    query: "",
+  });
+  assert.equal(result.items[0].source.ref, message.ref);
+  assert.ok((await rpc.calls()).every((args) => !args.includes("rebuild")));
+});
+
+test("message search rejects candidate cursors and unsupported or ambiguous filters", async (t) => {
+  const rpc = await setup(t);
+  const invalid = [
+    { cursor: "wxwork-senders:v1:page1" },
+    { filters: { mode: "wildcard" } },
+    { filters: { sender: "Alice" } },
+    { filters: { since: "2026-11-06 00:00:00" } },
+    { filters: { until: "2026-11-06T00:00:00.123Z" } },
+    {
+      filters: { since: "2026-11-06T00:00:00Z", until: "2026-11-05T00:00:00Z" },
+    },
+    { filters: { arbitrary: "value" } },
+  ];
+  for (const params of invalid) {
+    const result = await rpc.call("messages.search", {
+      scope: account,
+      query: "",
+      ...params,
+    });
+    assert.equal(result.error?.code, "invalid_query");
+    assert.deepEqual(result.items, []);
+  }
+  // Context remains usable after rejecting malformed requests.
+  assert.deepEqual(await rpc.call("messages.context"), { scope: account });
+  assert.ok((await rpc.calls()).every((args) => !args.includes("query")));
+});
+
+test("an unavailable service cannot authorize cache reads with an empty or cached account", async (t) => {
+  const rpc = await setup(t, {
+    "daemon status": {
+      ok: true,
+      data: {
+        ...index,
+        account: "",
+        ready: false,
+        service: { elasticsearch_available: false },
+      },
+      meta: { index: { ...index, account: "" } },
+    },
+  });
+  await assert.rejects(() => rpc.call("messages.context"), /index_unavailable/);
+  const result = await rpc.call("messages.search", {
+    scope: account,
+    query: "",
+  });
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.error.code, "index_unavailable");
+  assert.deepEqual(result.items, []);
+  assert.ok((await rpc.calls()).every((args) => args.includes("status")));
+});
+
+test("candidate cursors are rejected outside sender discovery and unknown fields never run a query", async (t) => {
+  const rpc = await setup(t);
+  for (const input of [
+    { filterId: "in", cursor: "sender-cursor" },
+    { filterId: "unknown" },
+  ]) {
+    const result = await rpc.call("messages.options", {
+      scope: account,
+      query: "",
+      ...input,
+    });
+    assert.equal(result.error?.code, "invalid_query");
+  }
+  await rpc.call("messages.context");
+  assert.ok((await rpc.calls()).every((args) => args.includes("status")));
+});
+
+test("index preparation, read failures, empty results and source sync failures remain distinct", async (t) => {
+  const cases = [
+    {
+      name: "preparing",
+      response: {
+        "daemon status": envelope({
+          ...index,
+          ready: false,
+          service: { elasticsearch_available: true },
+        }),
+      },
+      status: "preparing",
+      code: undefined,
+      count: 0,
+    },
+    {
+      name: "read unavailable",
+      response: {
+        "messages query": {
+          ok: false,
+          error: { code: "index_unavailable", message: "Unavailable" },
+        },
+      },
+      status: "unavailable",
+      code: "index_unavailable",
+      count: 0,
+    },
+    {
+      name: "rejected query",
+      response: {
+        "messages query": {
+          ok: false,
+          error: { code: "query_failed", message: "Rejected" },
+        },
+      },
+      status: "error",
+      code: "query_failed",
+      count: 0,
+    },
+    {
+      name: "no results",
+      response: {
+        "messages query": envelope({ messages: [], has_more: false }),
+      },
+      status: "ready",
+      code: undefined,
+      count: 0,
+    },
+    {
+      name: "source sync failed",
+      response: {
+        "daemon status": envelope({
+          ...index,
+          syncing: true,
+          last_error: "source unreadable",
+          service: { elasticsearch_available: true },
+        }),
+      },
+      status: "ready",
+      code: undefined,
+      count: 1,
+    },
+  ];
+  for (const scenario of cases)
+    await t.test(scenario.name, async (t) => {
+      const rpc = await setup(t, scenario.response);
+      const result = await rpc.call("messages.search", {
+        scope: account,
+        query: "",
+      });
+      assert.equal(result.status, scenario.status);
+      assert.equal(result.error?.code, scenario.code);
+      assert.equal(result.items.length, scenario.count);
+    });
+});
+
+test("account changes before or during body and candidate reads discard all foreign results", async (t) => {
+  for (const kind of ["request", "meta", "message", "sender", "conversation"])
+    await t.test(kind, async (t) => {
+      const rpc = await setup(t, {
+        "messages query": {
+          ...envelope({
+            messages: [
+              { ...message, account: kind === "message" ? "other" : account },
+            ],
+            has_more: false,
+          }),
+          meta: {
+            index: { ...index, account: kind === "meta" ? "other" : account },
+          },
+        },
+        "messages senders": envelope({
+          account: "other",
+          items: [{ sender_id: "2", sender: "Bob" }],
+          has_more: false,
+          next_cursor: null,
+        }),
+        sessions: {
+          ...envelope([{ conversation_id: "R:2", display_name: "Other" }]),
+          meta: { index: { ...index, account: "other" } },
+        },
+      });
+      const result =
+        kind === "sender" || kind === "conversation"
+          ? await rpc.call("messages.options", {
+              scope: account,
+              query: "",
+              filterId: kind === "sender" ? "sender" : "in",
+            })
+          : await rpc.call("messages.search", {
+              scope: kind === "request" ? "other" : account,
+              query: "",
+            });
+      assert.equal(result.error?.code, "account_mismatch");
+      assert.deepEqual(result.items, []);
+    });
+});
+
+test("media summaries and unknown types keep their full snapshot and source identity", async (t) => {
+  const media = {
+    ...message,
+    type_name: "image",
+    content_type: 101,
+    text: "[image]",
+  };
+  const rpc = await setup(t, {
+    "messages query": envelope({ messages: [media], has_more: false }),
+  });
+  const { items } = await rpc.call("messages.search", {
+    scope: account,
+    query: "",
+  });
+  assert.match(items[0].text, /image \(101\)/);
+  assert.ok(items[0].text.endsWith("[image]"));
+  assert.equal(items[0].source.ref, message.ref);
+});
+
+test("search previews show the hit within long text while the submitted snapshot remains complete", async (t) => {
+  const text =
+    "前面的讨论。".repeat(300) +
+    "ERR_CONNECTION_RESET 需要重试" +
+    "后文。".repeat(300);
+  const rpc = await setup(t, {
+    "messages query": envelope({
+      messages: [{ ...message, text }],
+      has_more: false,
+    }),
+  });
+  const { items } = await rpc.call("messages.search", {
+    scope: account,
+    query: "err_connection_reset",
+  });
+  assert.match(items[0].subtitle, /ERR_CONNECTION_RESET 需要重试/);
+  assert.ok(items[0].subtitle.length < 200);
+  assert.ok(items[0].text.endsWith(text));
+  assert.ok(items[0].text.indexOf("引用资料") < items[0].text.indexOf(text));
+});
