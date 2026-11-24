@@ -1,8 +1,0 @@
-{
-  "id": "agent-teams",
-  "name": "Agent Teams",
-  "media": [],
-  "requirements": {
-    "paseo": ">=0.15.0"
-  }
-}
