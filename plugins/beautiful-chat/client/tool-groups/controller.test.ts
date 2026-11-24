@@ -236,3 +236,23 @@ test("recycled virtual rows regroup only when their indexes become consecutive",
   await settle();
   assert.equal(doc.querySelectorAll("button[data-bc-tool-summary]").length, 1);
 });
+
+test("reasoning rows group together with adjacent tool calls as steps", async () => {
+  const { doc, tool, settle } = chat();
+  tool("r1", "reasoning");
+  tool("t1", "bash");
+  tool("r2", "reasoning", "running");
+  tool("t2", "read");
+  await settle();
+  const summaries = doc.querySelectorAll<HTMLButtonElement>("button[data-bc-tool-summary]");
+  assert.equal(summaries.length, 1);
+  assert.match(summaries[0]!.textContent!, /4 steps/);
+  assert.match(summaries[0]!.textContent!, /2 thoughts/);
+  assert.match(summaries[0]!.textContent!, /1 command/);
+  assert.match(summaries[0]!.textContent!, /1 file read/);
+  assert.match(summaries[0]!.textContent!, /1 running/);
+  summaries[0]!.click();
+  await settle();
+  const collapse = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-collapse]");
+  assert.match(collapse!.textContent!, /Collapse 4 steps/);
+});

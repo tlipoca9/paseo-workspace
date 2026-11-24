@@ -155,8 +155,9 @@ export function createSummary(doc: Document, onClick: () => void) {
       state: GroupStatus[],
       open: boolean,
       appearance: GroupAppearance,
+      unit = "tool calls",
     ) {
-      const label = `${count} tool calls`;
+      const label = `${count} ${unit}`;
       const statusLabel = state.map(({ count, kind }) => `${count} ${kind}`).join(" · ");
       element.setAttribute(
         "aria-label",
@@ -191,8 +192,8 @@ export function createCollapse(doc: Document, onClick: () => void) {
   element.append(span(doc, "bc-group-chevron", true), label);
   return {
     element,
-    update(count: number, appearance: GroupAppearance) {
-      setText(label, `Collapse ${count} tool calls`);
+    update(count: number, appearance: GroupAppearance, unit = "tool calls") {
+      setText(label, `Collapse ${count} ${unit}`);
       applyAppearance(element, appearance);
     },
   };

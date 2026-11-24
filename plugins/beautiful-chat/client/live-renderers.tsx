@@ -598,8 +598,8 @@ export function LiveToolCallRenderer({
     });
   }, [hubData, agentId]);
 
-  // Collapse completed tools by default; expand active or failed tools
-  const isExpanded = data.status === "running" || data.status === "failed";
+  // Always collapse individual tool cards by default regardless of status
+  const isExpanded = false;
 
   // The daemon side owns the shell, so revealing a file is one RPC. A path the
   // daemon cannot stat answers with an error the press simply ignores.
@@ -644,6 +644,8 @@ export function LiveToolCallRenderer({
 }
 
 export function LiveReasoningRenderer({
+  agentId,
+  host,
   item,
   theme,
 }: PluginTimelineItemProps<LiveReasoningPayload>) {
@@ -702,13 +704,17 @@ export function LiveReasoningRenderer({
   }, [data, revealed]);
 
   return (
-    <View {...hostFontEscape}>
-      <ReasoningTrace
-        data={reasoningData}
-        tokens={tokens}
-        defaultExpanded={data.phase === "streaming"}
-      />
-    </View>
+    <ToolGroup
+      scope={`${host.id}/${agentId}`}
+      kind="reasoning"
+      status={data.phase === "streaming" ? "running" : "completed"}
+      enabled={preferences.groupToolCalls}
+      tokens={tokens}
+    >
+      <View {...hostFontEscape}>
+        <ReasoningTrace data={reasoningData} tokens={tokens} defaultExpanded={false} />
+      </View>
+    </ToolGroup>
   );
 }
 

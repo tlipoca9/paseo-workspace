@@ -34,6 +34,7 @@ const TOOL_LABELS: Record<string, [string, string]> = {
   edit: ["edit", "edits"],
   mcp: ["MCP call", "MCP calls"],
   task: ["agent task", "agent tasks"],
+  reasoning: ["thought", "thoughts"],
 };
 
 function categories(entries: Entry[]): string {
@@ -119,12 +120,15 @@ export function createToolGroups(doc: Document) {
       { kind: "canceled", count: canceled },
     ];
     const appearance = first.metadata.appearance;
+    const hasReasoning = group.some(({ metadata }) => metadata.kind === "reasoning");
+    const unit = hasReasoning ? "steps" : "tool calls";
     first.summary.update(
       group.length,
       categories(group),
       statuses.filter(({ count }) => count > 0),
       open,
       appearance,
+      unit,
     );
     first.element.toggleAttribute(COLLAPSED, !open);
     if (open) {
@@ -137,7 +141,7 @@ export function createToolGroups(doc: Document) {
       }
       const last = group[group.length - 1]!.element;
       if (first.collapse.element.parentElement !== last) last.append(first.collapse.element);
-      first.collapse.update(group.length, appearance);
+      first.collapse.update(group.length, appearance, unit);
     } else {
       first.collapse?.element.remove();
       first.collapse = undefined;
