@@ -117,9 +117,17 @@ export function MascotAvatar({ active, size = 44 }: MascotAvatarProps) {
         height: size,
         borderRadius: 10,
         overflow: "hidden",
-        backgroundColor: "rgba(116, 124, 224, 0.22)",
+        backgroundColor: "rgba(130, 118, 224, 0.28)",
         borderWidth: 1,
-        borderColor: "rgba(155, 134, 255, 0.4)",
+        borderColor: "rgba(155, 134, 255, 0.55)",
+        ...(Platform.OS === "web"
+          ? ({
+              backgroundImage:
+                "radial-gradient(circle at 30% 18%, rgba(66, 133, 244, 0.42) 0%, rgba(155, 114, 203, 0.3) 56%, rgba(217, 101, 112, 0.22) 100%)",
+              boxShadow:
+                "0 0 14px rgba(138, 120, 255, 0.32), inset 0 0 10px rgba(137, 180, 255, 0.22)",
+            } as object)
+          : null),
         flexShrink: 0,
       }}
     >

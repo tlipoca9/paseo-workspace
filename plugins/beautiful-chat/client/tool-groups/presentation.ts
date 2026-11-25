@@ -50,7 +50,11 @@ export const groupStyles = `
   [data-bc-tool-summary][data-active="true"] .bc-group-header {
     background-color: var(--bc-group-accent-bg);
   }
-  [data-bc-tool-summary]:hover .bc-group-header,
+  [data-bc-tool-summary][data-active="true"]:hover .bc-group-header {
+    background-color: var(--bc-group-accent-bg);
+    filter: brightness(1.08);
+  }
+  [data-bc-tool-summary]:not([data-active="true"]):hover .bc-group-header,
   [data-bc-tool-collapse]:hover { background-color: var(--bc-group-hover); }
   .bc-group-left {
     display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;
@@ -69,12 +73,16 @@ export const groupStyles = `
     width: 44px;
     height: 44px;
     border-radius: 10px;
-    border: 1px solid rgba(155, 134, 255, 0.4);
+    border: 1px solid rgba(155, 134, 255, 0.55);
     background: radial-gradient(
-      circle at 50% 25%,
-      rgba(122, 136, 255, 0.24) 0%,
-      rgba(90, 78, 152, 0.18) 100%
+      circle at 30% 18%,
+      rgba(66, 133, 244, 0.42) 0%,
+      rgba(155, 114, 203, 0.3) 56%,
+      rgba(217, 101, 112, 0.22) 100%
     );
+    box-shadow:
+      0 0 14px rgba(138, 120, 255, 0.32),
+      inset 0 0 10px rgba(137, 180, 255, 0.22);
     overflow: hidden;
   }
   .bc-mascot-layer {
