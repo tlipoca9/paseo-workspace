@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { View, Text, ScrollView, StyleSheet } from "react-native";
+import { Platform, View, Text, ScrollView, StyleSheet } from "react-native";
 import type { TextStyle, ViewStyle } from "react-native";
 import { Glyph } from "../glyph";
 import { radius, withAlpha, type ExtendedThemeTokens } from "../theme-tokens";
@@ -22,6 +22,8 @@ export interface MarkdownViewProps {
   text: string;
   tokens: ExtendedThemeTokens;
   variant: MarkdownVariant;
+  /** Compact/mobile layout flag from Paseo host; enables mobile-tuned typography and spacing. */
+  compact?: boolean;
 }
 
 type MdTableBlock = Extract<MdBlock, { kind: "table" }>;
@@ -195,12 +197,58 @@ interface RenderContext {
   metrics: VariantMetrics;
 }
 
-export function MarkdownView({ text, tokens, variant }: MarkdownViewProps) {
+function resolveMetrics(variant: MarkdownVariant, mobile: boolean): VariantMetrics {
+  const base = VARIANT_METRICS[variant];
+  if (!mobile) return base;
+  // Mobile-tuned scale: readable 15px body with 1.6x leading, disciplined heading hierarchy,
+  // tighter list indents for narrow screens, and compact code blocks.
+  if (variant === "terminal") {
+    return {
+      ...base,
+      bodySize: 13.5,
+      bodyLineHeight: 21,
+      blockGap: 10,
+      headingSizes: [16, 15, 14, 13],
+      headingGap: 10,
+      markerWidth: 16,
+      itemGap: 6,
+      indentStep: 13,
+      tableGap: 12,
+      columnMax: 220,
+      codeCompact: true,
+    };
+  }
+  return {
+    ...base,
+    bodySize: 15,
+    bodyLineHeight: 24,
+    blockGap: 12,
+    headingSizes: [19, 17, 15.5, 13.5],
+    headingGap: 14,
+    headingRule: false,
+    markerWidth: 18,
+    itemGap: 7,
+    indentStep: 14,
+    tableGap: 14,
+    columnMin: 56,
+    columnMax: 220,
+    glyphSize: 14,
+    codeCompact: true,
+    codeLineNumbers: false,
+  };
+}
+
+export function MarkdownView({ text, tokens, variant, compact = false }: MarkdownViewProps) {
+  const mobile = compact || Platform.OS !== "web";
   const blocks = useMemo(() => parseMarkdown(text), [text]);
-  const styles = useMemo(() => buildStyles(tokens, variant), [tokens, variant]);
+  const metrics = useMemo(() => resolveMetrics(variant, mobile), [variant, mobile]);
+  const styles = useMemo(
+    () => buildStyles(tokens, variant, metrics, mobile),
+    [tokens, variant, metrics, mobile],
+  );
   const context = useMemo<RenderContext>(
-    () => ({ styles, tokens, metrics: VARIANT_METRICS[variant] }),
-    [styles, tokens, variant],
+    () => ({ styles, tokens, metrics }),
+    [styles, tokens, metrics],
   );
 
   return (
@@ -527,8 +575,12 @@ function columnWidths(block: MdTableBlock, metrics: VariantMetrics): number[] {
   return widths;
 }
 
-function buildStyles(tokens: ExtendedThemeTokens, variant: MarkdownVariant): MarkdownStyles {
-  const metrics = VARIANT_METRICS[variant];
+function buildStyles(
+  tokens: ExtendedThemeTokens,
+  variant: MarkdownVariant,
+  metrics: VariantMetrics,
+  mobile: boolean,
+): MarkdownStyles {
   const bodyFont = metrics.mono ? tokens.fontMono : tokens.fontUi;
   const [size1, size2, size3, size4] = metrics.headingSizes;
   // The terminal variant's headings sit within a point of body size, so the
@@ -654,45 +706,72 @@ function buildStyles(tokens: ExtendedThemeTokens, variant: MarkdownVariant): Mar
       color: tokens.foregroundMuted,
       textDecorationLine: "line-through",
     },
-    quote: {
-      borderLeftWidth: 2,
-      borderLeftColor: withAlpha(tokens.foregroundMuted, 0.5),
-      paddingLeft: 10,
-      gap: 5,
-    },
+    quote: mobile
+      ? {
+          borderLeftWidth: 3,
+          borderLeftColor: withAlpha(tokens.accent, 0.55),
+          backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.04 : 0.03),
+          borderRadius: 6,
+          paddingLeft: 12,
+          paddingRight: 10,
+          paddingVertical: 8,
+          gap: 6,
+        }
+      : {
+          borderLeftWidth: 2,
+          borderLeftColor: withAlpha(tokens.foregroundMuted, 0.5),
+          paddingLeft: 10,
+          gap: 5,
+        },
     quoteText: {
       fontFamily: bodyFont,
-      fontSize: metrics.bodySize,
-      lineHeight: metrics.bodyLineHeight,
-      fontStyle: "italic",
+      fontSize: mobile ? metrics.bodySize - 0.5 : metrics.bodySize,
+      lineHeight: mobile ? metrics.bodyLineHeight - 1 : metrics.bodyLineHeight,
+      ...(mobile ? {} : { fontStyle: "italic" as const }),
       color: tokens.foregroundMuted,
     },
     codeBlock: {
-      marginVertical: 1,
+      marginVertical: mobile ? 3 : 1,
     },
     rule: {
       height: 1,
-      backgroundColor: tokens.border,
-      marginVertical: 2,
+      backgroundColor: tokens.borderSubtle,
+      marginVertical: mobile ? 6 : 2,
     },
     tableScroll: {
       alignSelf: "stretch",
+      ...(mobile
+        ? {
+            borderWidth: 1,
+            borderColor: tokens.borderSubtle,
+            borderRadius: 8,
+            backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.03 : 0.015),
+          }
+        : {}),
     },
     tableContent: {
       paddingRight: 6,
+      ...(mobile ? { paddingVertical: 4 } : {}),
     },
     tableHeaderRow: {
       flexDirection: "row",
       gap: metrics.tableGap,
-      paddingBottom: 5,
-      marginBottom: 4,
+      paddingBottom: mobile ? 7 : 5,
+      paddingTop: mobile ? 4 : 0,
+      marginBottom: mobile ? 2 : 4,
       borderBottomWidth: 1,
       borderBottomColor: tokens.border,
     },
     tableRow: {
       flexDirection: "row",
       gap: metrics.tableGap,
-      paddingVertical: 2,
+      paddingVertical: mobile ? 6 : 2,
+      ...(mobile
+        ? {
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: tokens.borderSubtle,
+          }
+        : {}),
     },
     tableHeaderCell: {
       fontFamily: bodyFont,
@@ -723,16 +802,23 @@ function buildStyles(tokens: ExtendedThemeTokens, variant: MarkdownVariant): Mar
       textDecorationLine: "line-through",
       color: tokens.foregroundMuted,
     },
-    codeSpan: {
-      fontFamily: tokens.fontMono,
-      fontSize: metrics.bodySize - 1,
-      // A neutral tint, not the accent: inline code is not a link and must not
-      // borrow the one colour that means "action" everywhere else in the card.
-      backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.12 : 0.07),
-      borderRadius: radius.chip,
-      paddingHorizontal: CODE_CHIP_PADDING,
-      color: tokens.foreground,
-    },
+    codeSpan: mobile
+      ? {
+          fontFamily: tokens.fontMono,
+          fontSize: metrics.bodySize - 1.5,
+          backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.1 : 0.06),
+          color: tokens.accent,
+        }
+      : {
+          fontFamily: tokens.fontMono,
+          fontSize: metrics.bodySize - 1,
+          // A neutral tint, not the accent: inline code is not a link and must not
+          // borrow the one colour that means "action" everywhere else in the card.
+          backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.12 : 0.07),
+          borderRadius: radius.chip,
+          paddingHorizontal: CODE_CHIP_PADDING,
+          color: tokens.foreground,
+        },
     link: {
       color: tokens.accent,
       textDecorationLine: "underline",

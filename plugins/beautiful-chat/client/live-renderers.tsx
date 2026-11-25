@@ -178,6 +178,19 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function isActiveToolStatus(status: string): boolean {
+  const normalized = status.trim().toLowerCase();
+  return (
+    normalized === "running" ||
+    normalized === "executing" ||
+    normalized === "pending" ||
+    normalized === "queued" ||
+    normalized === "started" ||
+    normalized === "in_progress" ||
+    normalized === "in-progress"
+  );
+}
+
 /**
  * One `task` call spawns a batch, so the card reads the call's own arguments:
  * the shared `context` and the `tasks` array. The result text only confirms
@@ -453,10 +466,11 @@ export function LiveToolCallRenderer({
     // is deliberately no stringify fallback here: a card renders from its typed
     // record instead. Stringifying the envelope is what printed raw JSON.
     const outputText: string | undefined =
-      typeof output === "string"
+      typeof output === "string" && output.length > 0
         ? output
         : extractStringProp(output, "stdout") ||
           extractStringProp(output, "text") ||
+          (detailType === "plain_text" ? asString(detail.text) : undefined) ||
           (output && typeof output === "object"
             ? extractContentText(output as Record<string, unknown>)
             : undefined);
@@ -547,6 +561,15 @@ export function LiveToolCallRenderer({
       const count = subagent?.agents.length ?? 0;
       title =
         count === 1 ? (subagent?.agents[0]?.name ?? "Subagent") : `${count || "No"} subagents`;
+    } else if (detailType === "plain_text") {
+      toolKind = "steps";
+      const label = asString(detail.label);
+      const text = asString(detail.text);
+      if (rawName === "mobile_steps") {
+        title = label || "Steps";
+      } else {
+        title = [label, text].filter(Boolean).join(" · ") || data.name || "status";
+      }
     }
 
     const exitCodeCandidate =
@@ -560,8 +583,11 @@ export function LiveToolCallRenderer({
       id: `live-${rawName}`,
       tool: toolKind,
       title,
-      status:
-        data.status === "running" ? "running" : data.status === "failed" ? "failed" : "completed",
+      status: isActiveToolStatus(data.status)
+        ? "running"
+        : data.status === "failed"
+          ? "failed"
+          : "completed",
       filePath,
       language:
         toolKind === "bash" || toolKind === "shell" || toolKind === "git"
@@ -600,6 +626,11 @@ export function LiveToolCallRenderer({
 
   // Always collapse individual tool cards by default regardless of status
   const isExpanded = false;
+  const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
+  // Keep active retry/quota wait status banners visible outside collapsed ToolGroups.
+  const isActiveStatusBanner =
+    isActiveToolStatus(data.status) &&
+    (data.name === "codex_retry" || data.name === "antigravity_quota_wait");
 
   // The daemon side owns the shell, so revealing a file is one RPC. A path the
   // daemon cannot stat answers with an error the press simply ignores.
@@ -622,7 +653,8 @@ export function LiveToolCallRenderer({
       scope={`${host.id}/${agentId}`}
       kind={calloutData.tool}
       status={data.status}
-      enabled={preferences.groupToolCalls}
+      agentRunning={agentRunning}
+      enabled={preferences.groupToolCalls && !isActiveStatusBanner}
       tokens={tokens}
     >
       <ToolCallout
@@ -703,11 +735,14 @@ export function LiveReasoningRenderer({
     };
   }, [data, revealed]);
 
+  const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
+
   return (
     <ToolGroup
       scope={`${host.id}/${agentId}`}
       kind="reasoning"
       status={data.phase === "streaming" ? "running" : "completed"}
+      agentRunning={agentRunning}
       enabled={preferences.groupToolCalls}
       tokens={tokens}
     >
@@ -769,6 +804,7 @@ export interface LiveAssistantPayload {
 export function LiveAssistantRenderer({
   agentId,
   item,
+  layout,
   theme,
   timestamp,
 }: PluginTimelineItemProps<LiveAssistantPayload>) {
@@ -796,7 +832,12 @@ export function LiveAssistantRenderer({
       {envelope ? (
         <SystemCard envelope={envelope} tokens={tokens} />
       ) : (
-        <MarkdownView text={item.data.text} tokens={tokens} variant={preferences.markdownVariant} />
+        <MarkdownView
+          text={item.data.text}
+          tokens={tokens}
+          variant={preferences.markdownVariant}
+          compact={layout.compact}
+        />
       )}
       {isTail && !envelope ? (
         <AssistantFooter text={item.data.text} at={timestamp} tokens={tokens} />

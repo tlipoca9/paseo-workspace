@@ -81,7 +81,7 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         },
         header: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           justifyContent: "space-between",
           paddingHorizontal: 14,
           paddingVertical: 10,
@@ -89,9 +89,10 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         },
         headerLeft: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: 10,
           flex: 1,
+          minWidth: 0,
         },
         iconBubble: {
           width: 22,
@@ -104,6 +105,8 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         titleContainer: {
           flexDirection: "column",
           gap: 2,
+          flex: 1,
+          minWidth: 0,
         },
         titleRow: {
           flexDirection: "row",
@@ -113,8 +116,10 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         titleText: {
           fontFamily: tokens.fontUi,
           fontSize: 13,
+          lineHeight: 18,
           fontWeight: "600",
           color: tokens.foreground,
+          flexShrink: 1,
         },
         badgeRow: {
           flexDirection: "row",
@@ -138,8 +143,9 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         },
         headerRight: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: 8,
+          paddingTop: 2,
         },
         statusRow: {
           flexDirection: "row",

@@ -10,6 +10,7 @@ export interface ToolGroupMetadata {
   scope: string;
   kind: string;
   status: string;
+  agentRunning?: boolean;
   appearance: GroupAppearance;
 }
 
@@ -36,6 +37,50 @@ const TOOL_LABELS: Record<string, [string, string]> = {
   task: ["agent task", "agent tasks"],
   reasoning: ["thought", "thoughts"],
 };
+
+function activeHeadline(group: Entry[], agentRunning: boolean): string | null {
+  for (let i = group.length - 1; i >= 0; i -= 1) {
+    const { metadata } = group[i]!;
+    if (!isActiveStatus(metadata.status)) continue;
+    switch (metadata.kind) {
+      case "reasoning":
+      case "thinking":
+        return "Thinking…";
+      case "bash":
+      case "shell":
+      case "git":
+        return "Running command…";
+      case "read":
+        return "Reading files…";
+      case "edit":
+      case "write":
+        return "Editing files…";
+      case "task":
+        return "Running subagent…";
+      case "mcp":
+      case "github":
+      case "paseo":
+      case "hub":
+        return "Calling tools…";
+      default:
+        return "Working…";
+    }
+  }
+  return agentRunning ? "Thinking…" : null;
+}
+
+function isActiveStatus(status: string): boolean {
+  const normalized = status.trim().toLowerCase();
+  return (
+    normalized === "running" ||
+    normalized === "executing" ||
+    normalized === "pending" ||
+    normalized === "queued" ||
+    normalized === "started" ||
+    normalized === "in_progress" ||
+    normalized === "in-progress"
+  );
+}
 
 function categories(entries: Entry[]): string {
   const counts = new Map<string, { count: number; plural: string }>();
@@ -97,7 +142,7 @@ export function createToolGroups(doc: Document) {
     });
   }
 
-  function showGroup(group: Entry[], active: Set<Entry>) {
+  function showGroup(group: Entry[], active: Set<Entry>, isTail: boolean) {
     if (group.length < 2) return;
     const first = group[0]!;
     active.add(first);
@@ -109,19 +154,18 @@ export function createToolGroups(doc: Document) {
       first.element.prepend(first.summary.element);
     }
     const open = expanded.get(first.element) === true;
-    const running = group.filter(({ metadata }) =>
-      ["running", "executing"].includes(metadata.status),
-    ).length;
-    const failed = group.filter(({ metadata }) => metadata.status === "failed").length;
+    const running = group.filter(({ metadata }) => isActiveStatus(metadata.status)).length;
     const canceled = group.filter(({ metadata }) => metadata.status === "canceled").length;
+    const agentRunning = isTail && group.some(({ metadata }) => metadata.agentRunning === true);
     const statuses: GroupStatus[] = [
       { kind: "running", count: running },
-      { kind: "failed", count: failed },
+      ...(running === 0 && agentRunning ? [{ kind: "thinking" as const, count: 1 }] : []),
       { kind: "canceled", count: canceled },
     ];
     const appearance = first.metadata.appearance;
     const hasReasoning = group.some(({ metadata }) => metadata.kind === "reasoning");
     const unit = hasReasoning ? "steps" : "tool calls";
+    const headline = activeHeadline(group, agentRunning);
     first.summary.update(
       group.length,
       categories(group),
@@ -129,6 +173,7 @@ export function createToolGroups(doc: Document) {
       open,
       appearance,
       unit,
+      headline,
     );
     first.element.toggleAttribute(COLLAPSED, !open);
     if (open) {
@@ -168,20 +213,21 @@ export function createToolGroups(doc: Document) {
       for (const row of chat.querySelectorAll(ROW)) {
         const entry = byRow.get(row);
         if (!entry) {
-          showGroup(group, active);
+          showGroup(group, active, false);
           group = [];
           continue;
         }
         if (group.length && !adjacent(group[group.length - 1]!, entry)) {
-          showGroup(group, active);
+          showGroup(group, active, false);
           group = [];
         }
         group.push(entry);
       }
-      showGroup(group, active);
+      showGroup(group, active, true);
     }
     for (const entry of entries.values()) {
       if (!active.has(entry)) {
+        entry.summary?.dispose();
         entry.summary?.element.remove();
         entry.summary = undefined;
         entry.collapse?.element.remove();
@@ -212,10 +258,17 @@ export function createToolGroups(doc: Document) {
         if (entries.get(element) !== entry) return;
         entries.delete(element);
         element.removeAttribute(COLLAPSED);
+        entry.summary?.dispose();
         entry.summary?.element.remove();
         entry.collapse?.element.remove();
         schedule();
       };
+    },
+    update(element: HTMLElement, metadata: Partial<Pick<ToolGroupMetadata, "status" | "agentRunning">>) {
+      const entry = entries.get(element);
+      if (!entry) return;
+      entry.metadata = { ...entry.metadata, ...metadata };
+      schedule();
     },
     dispose() {
       disposed = true;
@@ -223,6 +276,7 @@ export function createToolGroups(doc: Document) {
       for (const row of hiddenRows) row.removeAttribute(HIDDEN);
       for (const entry of entries.values()) {
         entry.element.removeAttribute(COLLAPSED);
+        entry.summary?.dispose();
         entry.summary?.element.remove();
         entry.collapse?.element.remove();
       }

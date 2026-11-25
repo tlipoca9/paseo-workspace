@@ -31,7 +31,30 @@ function chat() {
     wrapper.append(content);
     row.append(wrapper);
     root.append(row);
-    const metadata = {
+    const metadata: {
+      scope: string;
+      kind: string;
+      status: string;
+      agentRunning?: boolean;
+      appearance: {
+        foreground: string;
+        muted: string;
+        surface: string;
+        surfaceHover: string;
+        glass: string;
+        border: string;
+        accent: string;
+        accentBg: string;
+        danger: string;
+        dangerBg: string;
+        font: string;
+        fontMono: string;
+        radius: number;
+        chipRadius: number;
+        shadow: string;
+        isDark: boolean;
+      };
+    } = {
       scope,
       kind,
       status,
@@ -71,8 +94,7 @@ test("consecutive calls collapse to one summary and expand to the original cards
   const summary = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-summary]")!;
   assert.ok(summary, "the group has an accessible summary button");
   assert.match(summary.textContent!, /2 tool calls/);
-  assert.match(summary.textContent!, /1 command/);
-  assert.match(summary.textContent!, /1 file read/);
+  assert.doesNotMatch(summary.textContent!, /1 command/);
   assert.equal(summary.getAttribute("aria-expanded"), "false");
   assert.equal(doc.defaultView!.getComputedStyle(first.content).display, "none");
   assert.equal(doc.defaultView!.getComputedStyle(second.row).visibility, "hidden");
@@ -181,7 +203,8 @@ test("live calls update the summary without reopening a collapsed group", async 
   tool("three", "bash", "running");
   await settle();
   assert.match(summary.textContent!, /3 tool calls/);
-  assert.match(summary.getAttribute("aria-label")!, /1 running · 1 failed/);
+  assert.match(summary.getAttribute("aria-label")!, /1 running/);
+  assert.doesNotMatch(summary.getAttribute("aria-label")!, /failed/);
   assert.equal(summary.getAttribute("aria-expanded"), "false");
   summary.click();
   await settle();
@@ -247,12 +270,28 @@ test("reasoning rows group together with adjacent tool calls as steps", async ()
   const summaries = doc.querySelectorAll<HTMLButtonElement>("button[data-bc-tool-summary]");
   assert.equal(summaries.length, 1);
   assert.match(summaries[0]!.textContent!, /4 steps/);
-  assert.match(summaries[0]!.textContent!, /2 thoughts/);
-  assert.match(summaries[0]!.textContent!, /1 command/);
-  assert.match(summaries[0]!.textContent!, /1 file read/);
+  assert.doesNotMatch(summaries[0]!.textContent!, /thoughts|command|file read/);
   assert.match(summaries[0]!.textContent!, /1 running/);
   summaries[0]!.click();
   await settle();
   const collapse = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-collapse]");
   assert.match(collapse!.textContent!, /Collapse 4 steps/);
+});
+
+test("tail group shows thinking badge while agent is running between tool calls", async () => {
+  const { doc, root, tool, settle } = chat();
+  const first = tool("a", "bash", "completed");
+  const second = tool("b", "read", "completed");
+  first.metadata.agentRunning = true;
+  second.metadata.agentRunning = true;
+  await settle();
+  const summary = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-summary]")!;
+  assert.match(summary.textContent!, /thinking/);
+
+  // Once a trailing reply row appears after the group, the thinking badge clears.
+  const reply = doc.createElement("div");
+  reply.dataset.historyRowId = "reply-1";
+  root.append(reply);
+  await settle();
+  assert.doesNotMatch(summary.textContent!, /thinking/);
 });

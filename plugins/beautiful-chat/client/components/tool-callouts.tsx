@@ -78,7 +78,8 @@ export function ToolCallout({
     (data.tool === "ask" && Boolean(data.askOptions)) ||
     (data.tool === "task" && Boolean(data.subagent)) ||
     (data.tool === "hub" && Boolean(data.hub)) ||
-    (data.tool === "paseo" && Boolean(data.paseo));
+    (data.tool === "paseo" && Boolean(data.paseo)) ||
+    data.tool === "steps";
 
   const filePath = data.filePath;
   // A tool without a path, or a host that cannot reveal one, leaves the file
@@ -130,17 +131,18 @@ export function ToolCallout({
         },
         header: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           justifyContent: "space-between",
           paddingHorizontal: 10,
-          paddingVertical: 6,
+          paddingVertical: 8,
           backgroundColor: tokens.surface1,
         },
         headerLeft: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: 8,
           flex: 1,
+          minWidth: 0,
         },
         toolPill: {
           fontSize: 11,
@@ -152,16 +154,19 @@ export function ToolCallout({
         titleText: {
           fontFamily: tokens.fontUi,
           fontSize: 12,
+          lineHeight: 17,
           fontWeight: "600",
           color: tokens.foreground,
           flexShrink: 1,
+          minWidth: 0,
         },
         // Commands and file paths are code, so they stay on the mono face to
         // match the tool pill sitting beside them.
         headerRight: {
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: 6,
+          paddingTop: 2,
         },
         durationBadge: {
           fontSize: 11,
@@ -233,6 +238,101 @@ export function ToolCallout({
           fontSize: 11.5,
           lineHeight: 17,
           color: tokens.foregroundMuted,
+        },
+        stepsBody: {
+          paddingHorizontal: 16,
+          paddingTop: 12,
+          paddingBottom: 14,
+          backgroundColor: tokens.surfaceGlass,
+          borderTopWidth: 1,
+          borderTopColor: tokens.borderSubtle,
+        },
+        stepsHeader: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          backgroundColor: isRunning ? tokens.accentBg : tokens.surface1,
+        },
+        stepsIconBubble: {
+          width: 22,
+          height: 22,
+          borderRadius: radius.block,
+          backgroundColor: tokens.surface2,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        stepsTitleCol: {
+          flexDirection: "column",
+          gap: 3,
+          flex: 1,
+          minWidth: 0,
+        },
+        stepsHeadline: {
+          fontFamily: tokens.fontUi,
+          fontSize: 13,
+          lineHeight: 18,
+          fontWeight: "600",
+          color: tokens.foreground,
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        stepsMetaRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "wrap",
+        },
+        stepsCountBadge: {
+          fontFamily: tokens.fontUi,
+          fontSize: 11,
+          paddingHorizontal: 5,
+          paddingVertical: 1,
+          borderRadius: radius.chip,
+          backgroundColor: tokens.surface2,
+          color: tokens.foregroundMuted,
+        },
+        stepsSubtleMeta: {
+          fontFamily: tokens.fontUi,
+          fontSize: 11,
+          color: tokens.foregroundMuted,
+          flexShrink: 1,
+        },
+        stepsTimeline: {
+          position: "relative",
+          paddingLeft: 20,
+          gap: 10,
+          minWidth: 0,
+        },
+        stepsRail: {
+          position: "absolute",
+          left: 6,
+          top: 6,
+          bottom: 6,
+          width: 2,
+          backgroundColor: tokens.borderSubtle,
+        },
+        stepsRow: {
+          position: "relative",
+          minWidth: 0,
+        },
+        stepsDot: {
+          position: "absolute",
+          left: -20,
+          top: 3,
+          width: 14,
+          height: 14,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        stepsText: {
+          fontFamily: tokens.fontUi,
+          fontSize: 12.5,
+          lineHeight: 19,
+          color: tokens.foregroundMuted,
+          flexShrink: 1,
+          minWidth: 0,
         },
         silentCommandText: {
           fontFamily: tokens.fontUi,
@@ -440,8 +540,127 @@ export function ToolCallout({
           color: tokens.danger,
         },
       }),
-    [tokens, statusBg, statusColor],
+    [tokens, statusBg, statusColor, isRunning],
   );
+
+  if (data.tool === "steps") {
+    const titleParts = data.title
+      .split(" · ")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const isStepSummary = /^\d+\s+steps?$/i.test(titleParts[0] ?? "");
+    const countChip = isStepSummary ? titleParts[0] : null;
+    const stepLines = (data.output ?? "")
+      .split("\n")
+      .map((line) => line.replace(/^•\s*/, "").trim())
+      .filter(Boolean);
+    const activeLine =
+      [...stepLines].reverse().find((line) => /\(running\)$/.test(line)) ??
+      stepLines[stepLines.length - 1] ??
+      "";
+    const inferRunningCopy = (line: string): { headline: string; badge: string } => {
+      if (line.startsWith("[thought]")) return { headline: "Thinking…", badge: "Thinking" };
+      if (line.startsWith("$ ")) return { headline: "Running command…", badge: "Running" };
+      if (line.startsWith("Read ")) return { headline: "Reading files…", badge: "Reading" };
+      if (line.startsWith("Edit ") || line.startsWith("Write ")) {
+        return { headline: "Editing files…", badge: "Editing" };
+      }
+      if (line.startsWith("Search ")) return { headline: "Searching…", badge: "Searching" };
+      return { headline: "Running tools…", badge: "Running" };
+    };
+    const runningCopy = inferRunningCopy(activeLine);
+    const headline = isStepSummary
+      ? isRunning
+        ? runningCopy.headline
+        : "Activity summary"
+      : data.title;
+    const canExpand = stepLines.length > 0;
+
+    return (
+      <View
+        {...surfaceProps(frosted, glowing(tokens.isDark), selectionSurface)}
+        style={styles.container}
+      >
+        <Pressable
+          disabled={!canExpand}
+          onPress={canExpand ? () => setExpanded((p) => !p) : undefined}
+          style={styles.stepsHeader}
+        >
+          <View style={styles.headerLeft}>
+            <View style={styles.stepsIconBubble}>
+              <Breathe active={isRunning} depth={1.08} durationMs={1800}>
+                <Glyph
+                  name="Brain"
+                  size={13}
+                  color={isRunning ? tokens.accent : tokens.foregroundMuted}
+                />
+              </Breathe>
+            </View>
+            <View style={styles.stepsTitleCol}>
+              <Text selectable style={styles.stepsHeadline}>
+                {headline}
+              </Text>
+              {countChip ? (
+                <View style={styles.stepsMetaRow}>
+                  <Text selectable style={styles.stepsCountBadge}>
+                    {countChip}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+
+          <View style={styles.headerRight}>
+            {isRunning ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <PulseDot color={tokens.accent} size={6} />
+                <Text
+                  selectable
+                  style={{
+                    fontSize: 11,
+                    color: tokens.accent,
+                    fontWeight: "600",
+                  }}
+                >
+                  {isStepSummary ? runningCopy.badge : "Running"}
+                </Text>
+              </View>
+            ) : null}
+            {canExpand ? (
+              <Rotate active={expanded}>
+                <Glyph name="ChevronDown" size={16} color={tokens.foregroundMuted} />
+              </Rotate>
+            ) : null}
+          </View>
+        </Pressable>
+
+        {expanded && stepLines.length > 0 && (
+          <View style={styles.stepsBody}>
+            <View style={styles.stepsTimeline}>
+              {stepLines.length > 1 ? <View style={styles.stepsRail} /> : null}
+              {stepLines.map((line, index) => {
+                const lineRunning = /\(running\)$/.test(line);
+                return (
+                  <View key={index} style={styles.stepsRow}>
+                    <View style={styles.stepsDot}>
+                      <Glyph
+                        name={lineRunning ? "Circle" : "CheckCircle"}
+                        size={13}
+                        color={lineRunning ? tokens.accent : tokens.success}
+                      />
+                    </View>
+                    <Text selectable style={styles.stepsText}>
+                      {line}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        )}
+      </View>
+    );
+  }
 
   return (
     <View
@@ -472,7 +691,7 @@ export function ToolCallout({
               )}
             </Breathe>
           ) : null}
-          <Text selectable style={styles.titleText} numberOfLines={1}>
+          <Text selectable style={styles.titleText}>
             {data.title}
           </Text>
         </View>

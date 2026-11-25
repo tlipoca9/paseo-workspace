@@ -82,7 +82,8 @@ export type ToolCallKind =
   | "hub"
   | "paseo"
   | "ast_grep"
-  | "lsp";
+  | "lsp"
+  | "steps";
 
 /**
  * The hub tool answers with a text block plus a typed `details` record, and the
