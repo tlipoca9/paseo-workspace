@@ -5,12 +5,14 @@ import {
   type GroupAppearance,
   type GroupStatus,
 } from "./presentation.ts";
+import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
 
 export interface ToolGroupMetadata {
   scope: string;
   kind: string;
   status: string;
   agentRunning?: boolean;
+  agentName?: string;
   appearance: GroupAppearance;
 }
 
@@ -25,6 +27,10 @@ const ROW = "[data-history-row-id]";
 const CHAT = '[data-testid="agent-chat-scroll"]';
 const HIDDEN = "data-bc-group-hidden";
 const COLLAPSED = "data-bc-group-collapsed";
+const TIMELINE_POS = "data-bc-timeline-pos";
+const TIMELINE_ROW = "data-bc-timeline-row";
+const TIMELINE_STATUS = "data-bc-timeline-status";
+const TIMELINE_KIND = "data-bc-timeline-kind";
 
 const TOOL_LABELS: Record<string, [string, string]> = {
   bash: ["command", "commands"],
@@ -38,35 +44,21 @@ const TOOL_LABELS: Record<string, [string, string]> = {
   reasoning: ["thought", "thoughts"],
 };
 
-function activeHeadline(group: Entry[], agentRunning: boolean): string | null {
+function activeHeadline(group: Entry[], agentRunning: boolean): string {
+  const actor = group.find(({ metadata }) => metadata.agentName)?.metadata.agentName || "AI";
+  const rowSeed =
+    group[0]?.element.closest<HTMLElement>(ROW)?.dataset.historyRowId ??
+    `${group[0]?.metadata.scope ?? ""}:${group.length}`;
   for (let i = group.length - 1; i >= 0; i -= 1) {
     const { metadata } = group[i]!;
     if (!isActiveStatus(metadata.status)) continue;
-    switch (metadata.kind) {
-      case "reasoning":
-      case "thinking":
-        return "Thinking…";
-      case "bash":
-      case "shell":
-      case "git":
-        return "Running command…";
-      case "read":
-        return "Reading files…";
-      case "edit":
-      case "write":
-        return "Editing files…";
-      case "task":
-        return "Running subagent…";
-      case "mcp":
-      case "github":
-      case "paseo":
-      case "hub":
-        return "Calling tools…";
-      default:
-        return "Working…";
-    }
+    const action = normalizeToolActionKind(metadata.kind);
+    return pickPersonaActionLine(actor, action, `${rowSeed}:${i}`);
   }
-  return agentRunning ? "Thinking…" : null;
+  if (agentRunning) {
+    return pickPersonaActionLine(actor, "thinking", `${rowSeed}:${group.length}`);
+  }
+  return `${actor} 的行动记录`;
 }
 
 function isActiveStatus(status: string): boolean {
@@ -142,13 +134,39 @@ export function createToolGroups(doc: Document) {
     });
   }
 
+  const timelineRows = new Set<HTMLElement>();
+
+  function clearTimelineAttrs(element: HTMLElement) {
+    element.removeAttribute(TIMELINE_POS);
+    element.removeAttribute(TIMELINE_STATUS);
+    element.removeAttribute(TIMELINE_KIND);
+  }
+
+  function clearTimelineRows() {
+    for (const row of timelineRows) row.removeAttribute(TIMELINE_ROW);
+    timelineRows.clear();
+  }
+
   function showGroup(group: Entry[], active: Set<Entry>, isTail: boolean) {
     if (group.length < 2) return;
     const first = group[0]!;
     active.add(first);
     if (!first.summary) {
       first.summary = createSummary(doc, () => {
-        expanded.set(first.element, !expanded.get(first.element));
+        const nextOpen = !expanded.get(first.element);
+        if (nextOpen) {
+          const scroller = first.element.closest<HTMLElement>(CHAT);
+          if (scroller && typeof WheelEvent === "function") {
+            scroller.dispatchEvent(
+              new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
+            );
+            if (scroller.scrollTop > 2) {
+              scroller.scrollTop = scroller.scrollTop - 2;
+              scroller.dispatchEvent(new Event("scroll"));
+            }
+          }
+        }
+        expanded.set(first.element, nextOpen);
         schedule();
       });
       first.element.prepend(first.summary.element);
@@ -165,6 +183,7 @@ export function createToolGroups(doc: Document) {
     const appearance = first.metadata.appearance;
     const hasReasoning = group.some(({ metadata }) => metadata.kind === "reasoning");
     const unit = hasReasoning ? "steps" : "tool calls";
+    const actor = group.find(({ metadata }) => metadata.agentName)?.metadata.agentName;
     const headline = activeHeadline(group, agentRunning);
     first.summary.update(
       group.length,
@@ -174,9 +193,35 @@ export function createToolGroups(doc: Document) {
       appearance,
       unit,
       headline,
+      actor,
     );
     first.element.toggleAttribute(COLLAPSED, !open);
     if (open) {
+      group.forEach((entry, index) => {
+        const pos = index === 0 ? "first" : index === group.length - 1 ? "last" : "middle";
+        const status = isActiveStatus(entry.metadata.status)
+          ? "active"
+          : entry.metadata.status === "failed"
+            ? "failed"
+            : "completed";
+        const kind = entry.metadata.kind === "reasoning" ? "reasoning" : "tool";
+        entry.element.setAttribute(TIMELINE_POS, pos);
+        entry.element.setAttribute(TIMELINE_STATUS, status);
+        entry.element.setAttribute(TIMELINE_KIND, kind);
+        const hostRow = entry.element.closest<HTMLElement>(ROW);
+        if (hostRow) {
+          hostRow.setAttribute(TIMELINE_ROW, pos);
+          timelineRows.add(hostRow);
+        }
+        entry.element.style.setProperty("--bc-group-border", appearance.border);
+        entry.element.style.setProperty("--bc-group-glass", appearance.glass);
+        entry.element.style.setProperty("--bc-group-accent", appearance.accent);
+        entry.element.style.setProperty("--bc-group-accent-bg", appearance.accentBg);
+        entry.element.style.setProperty("--bc-group-success", appearance.success ?? appearance.accent);
+        entry.element.style.setProperty("--bc-group-danger", appearance.danger);
+        entry.element.style.setProperty("--bc-group-muted", appearance.muted);
+        entry.element.style.setProperty("--bc-group-surface", appearance.surface);
+      });
       if (!first.collapse) {
         first.collapse = createCollapse(doc, () => {
           expanded.set(first.element, false);
@@ -201,9 +246,11 @@ export function createToolGroups(doc: Document) {
   function reconcile() {
     for (const row of hiddenRows) row.removeAttribute(HIDDEN);
     hiddenRows.clear();
+    clearTimelineRows();
     const byRow = new Map<Element, Entry>();
     for (const entry of entries.values()) {
       entry.element.removeAttribute(COLLAPSED);
+      clearTimelineAttrs(entry.element);
       const row = entry.element.closest(ROW);
       if (entry.element.isConnected && row?.closest(CHAT)) byRow.set(row, entry);
     }
@@ -274,6 +321,7 @@ export function createToolGroups(doc: Document) {
       disposed = true;
       observer.disconnect();
       for (const row of hiddenRows) row.removeAttribute(HIDDEN);
+      clearTimelineRows();
       for (const entry of entries.values()) {
         entry.element.removeAttribute(COLLAPSED);
         entry.summary?.dispose();

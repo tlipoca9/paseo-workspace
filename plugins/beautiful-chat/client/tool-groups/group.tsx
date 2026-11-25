@@ -24,6 +24,7 @@ export function ToolGroup({
   kind,
   status,
   agentRunning = false,
+  agentName,
   enabled,
   tokens,
 }: {
@@ -32,6 +33,7 @@ export function ToolGroup({
   kind: string;
   status: string;
   agentRunning?: boolean;
+  agentName?: string;
   enabled: boolean;
   tokens: ExtendedThemeTokens;
 }) {
@@ -44,6 +46,7 @@ export function ToolGroup({
       kind,
       status,
       agentRunning,
+      agentName,
       appearance: {
         foreground: tokens.foreground,
         muted: tokens.foregroundMuted,
@@ -53,6 +56,7 @@ export function ToolGroup({
         border: tokens.borderSubtle,
         accent: tokens.accent,
         accentBg: tokens.accentBg,
+        success: tokens.success,
         danger: tokens.danger,
         dangerBg: tokens.dangerBg,
         font: tokens.fontUi,
@@ -68,7 +72,7 @@ export function ToolGroup({
         isDark: tokens.isDark,
       },
     });
-  }, [scope, kind, enabled, tokens]);
+  }, [scope, kind, agentName, enabled, tokens]);
   useLayoutEffect(() => {
     const element = ref.current as unknown;
     if (!enabled || typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)) return;

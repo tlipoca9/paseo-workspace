@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useRef, useCallback } from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
 import type { TextStyle, ViewStyle } from "react-native";
 import { Glyph } from "./glyph";
@@ -197,6 +197,24 @@ export function ToolCallout({
           backgroundColor: tokens.surface0,
           borderTopWidth: 1,
           borderTopColor: tokens.borderSubtle,
+        },
+        collapseFooter: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 6,
+          paddingVertical: 6,
+          paddingHorizontal: 10,
+          borderTopWidth: 1,
+          borderTopColor: tokens.borderSubtle,
+          backgroundColor: tokens.surface1,
+        },
+        collapseFooterText: {
+          fontFamily: tokens.fontUi,
+          fontSize: 11,
+          fontWeight: "500",
+          color: tokens.foregroundMuted,
+          ...unselectable,
         },
         // Bash terminal style
         // Terminal style
@@ -662,18 +680,110 @@ export function ToolCallout({
     );
   }
 
+  const hasExpandableBody = useMemo(() => {
+    if (isRunning || isFailed) return true;
+    if (data.tool === "bash" || data.tool === "shell" || data.tool === "git") {
+      const hasOutput = Boolean(
+        data.shell?.stdout?.trim() || data.shell?.stderr?.trim() || data.output?.trim(),
+      );
+      const cmd = data.shell?.command || data.command || "";
+      const hasLongOrMultilineCmd =
+        cmd.includes("\n") || cmd.length > 68 || (cmd.length > 0 && data.title.endsWith("…"));
+      return hasOutput || hasLongOrMultilineCmd;
+    }
+    if (data.tool === "read") return Boolean(data.code || data.output || imageFile);
+    if (data.tool === "edit" || data.tool === "write") {
+      return Boolean(data.diff || data.code || data.output || imageFile);
+    }
+    if (data.tool === "github") return Boolean(data.github);
+    if (data.tool === "thinking") return Boolean(data.thinking);
+    if (data.tool === "mcp") {
+      return Boolean(data.mcp || data.output);
+    }
+    if (data.tool === "hub") return Boolean(data.hub);
+    if (data.tool === "paseo") return Boolean(data.paseo);
+    if (data.tool === "eval") return Boolean(data.cells && data.cells.length > 0);
+    if (data.tool === "task") return Boolean(data.subagent);
+    if (data.tool === "ask") return Boolean(data.askOptions && data.askOptions.length > 0);
+    return Boolean(data.output?.trim() || data.code?.trim());
+  }, [data, imageFile, isFailed, isRunning]);
+
+  const toolDisplayLabel = useMemo(() => {
+    switch (data.tool) {
+      case "bash":
+      case "shell":
+        return "SH";
+      case "git":
+        return "GIT";
+      case "read":
+        return "READ";
+      case "edit":
+        return "EDIT";
+      case "write":
+        return "WRITE";
+      case "mcp":
+        return "MCP";
+      case "github":
+        return "GH";
+      case "paseo":
+        return "PASEO";
+      case "task":
+        return "AGENT";
+      case "eval":
+        return "EVAL";
+      default:
+        return data.tool.toUpperCase();
+    }
+  }, [data.tool]);
+
+  const truncatedCommandHint = useMemo(() => {
+    if (expanded) return null;
+    if (data.tool !== "bash" && data.tool !== "shell" && data.tool !== "git") return null;
+    const rawCmd = (data.shell?.command || data.command || "").trim();
+    if (!rawCmd) return null;
+    const lines = rawCmd.split("\n");
+    if (lines.length > 1) return `+${lines.length - 1} 行 · 查看完整`;
+    if (rawCmd.length > 56) return "已截断 · 查看完整";
+    return null;
+  }, [data.command, data.shell?.command, data.tool, expanded]);
+
+  const containerRef = useRef<View>(null);
+
+  const toggleExpanded = useCallback((next: boolean) => {
+    const el = containerRef.current as unknown;
+    const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
+    const scroller = htmlEl?.closest<HTMLElement>('[data-testid="agent-chat-scroll"]') ?? null;
+    if (next && scroller && typeof WheelEvent === "function") {
+      // Paseo's strategy-web disengages followOutput when upward wheel evidence
+      // coincides with a scrollTop decrease > 1px on the scroll container.
+      scroller.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
+      );
+      if (scroller.scrollTop > 2) {
+        scroller.scrollTop = scroller.scrollTop - 2;
+        scroller.dispatchEvent(new Event("scroll"));
+      }
+    }
+    setExpanded(next);
+  }, []);
+
   return (
     <View
+      ref={containerRef}
       {...surfaceProps(frosted, glowing(tokens.isDark), selectionSurface)}
       style={styles.container}
     >
-      <Pressable onPress={() => setExpanded((p) => !p)} style={styles.header}>
+      <Pressable
+        disabled={!hasExpandableBody}
+        onPress={hasExpandableBody ? () => toggleExpanded(!expanded) : undefined}
+        style={styles.header}
+      >
         <View style={styles.headerLeft}>
           <Breathe depth={1.08} durationMs={1800}>
             <Glyph name={getToolIconName(data.tool)} size={13} color={iconColor} />
           </Breathe>
           <Text selectable style={styles.toolPill}>
-            {data.tool}
+            {toolDisplayLabel}
           </Text>
           {data.filePath ? (
             <Breathe depth={1.08} durationMs={1800}>
@@ -691,12 +801,40 @@ export function ToolCallout({
               )}
             </Breathe>
           ) : null}
-          <Text selectable style={styles.titleText}>
+          <Text
+            selectable
+            numberOfLines={expanded ? undefined : 1}
+            ellipsizeMode="tail"
+            style={styles.titleText}
+          >
             {data.title}
           </Text>
         </View>
 
         <View style={styles.headerRight}>
+          {truncatedCommandHint ? (
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1.5,
+                borderRadius: radius.chip,
+                backgroundColor: tokens.accentBg,
+                flexShrink: 0,
+              }}
+            >
+              <Text
+                selectable={false}
+                style={{
+                  fontFamily: tokens.fontUi,
+                  fontSize: 10.5,
+                  fontWeight: "600",
+                  color: tokens.accent,
+                }}
+              >
+                {truncatedCommandHint}
+              </Text>
+            </View>
+          ) : null}
           {data.durationMs ? (
             <Text selectable style={styles.durationBadge}>
               {data.durationMs}ms
@@ -731,15 +869,17 @@ export function ToolCallout({
             </View>
           )}
 
-          <Rotate active={expanded}>
-            <Breathe depth={1.08} durationMs={1800}>
-              <Glyph name="ChevronDown" size={16} color={tokens.foregroundMuted} />
-            </Breathe>
-          </Rotate>
+          {hasExpandableBody ? (
+            <Rotate active={expanded}>
+              <Breathe depth={1.08} durationMs={1800}>
+                <Glyph name="ChevronDown" size={16} color={tokens.foregroundMuted} />
+              </Breathe>
+            </Rotate>
+          ) : null}
         </View>
       </Pressable>
 
-      {expanded && (
+      {expanded && hasExpandableBody && (
         <View style={styles.body}>
           {(data.tool === "bash" || data.tool === "shell" || data.tool === "git") && (
             <View style={styles.terminalWindow}>
@@ -767,13 +907,9 @@ export function ToolCallout({
                   {renderTerminalOutput(data.output, tokens)}
                 </Text>
               )}
-              {!data.shell?.stdout && !data.shell?.stderr && !data.output && (
+              {!data.shell?.stdout && !data.shell?.stderr && !data.output && isRunning && (
                 <Text selectable style={styles.silentCommandText}>
-                  {isRunning
-                    ? "Waiting for command output…"
-                    : isShellCall
-                      ? "Command completed without output."
-                      : "The call returned no output."}
+                  Waiting for command output…
                 </Text>
               )}
             </View>
@@ -1066,6 +1202,16 @@ export function ToolCallout({
             </View>
           )}
         </View>
+      )}
+      {expanded && hasExpandableBody && (
+        <Pressable onPress={() => toggleExpanded(false)} style={styles.collapseFooter}>
+          <Rotate active>
+            <Glyph name="ChevronDown" size={14} color={tokens.foregroundMuted} />
+          </Rotate>
+          <Text selectable={false} style={styles.collapseFooterText}>
+            Collapse
+          </Text>
+        </Pressable>
       )}
     </View>
   );

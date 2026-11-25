@@ -53,6 +53,7 @@ export interface LiveToolCallPayload {
   name: string;
   status: string;
   detail?: Record<string, unknown>;
+  agentMessage?: Record<string, unknown>;
   callId?: string;
   error?: string | null;
   phase?: string;
@@ -172,6 +173,23 @@ export function extractEvalDuration(output: unknown): number | undefined {
   if (!details || typeof details !== "object") return undefined;
   const value = (details as Record<string, unknown>).durationMs;
   return typeof value === "number" ? value : undefined;
+}
+
+function resolveAgentPersonaName(provider?: string | null, model?: string | null): string {
+  const m = (model ?? "").toLowerCase();
+  const p = (provider ?? "").toLowerCase();
+  if (m.includes("gemini") || p === "antigravity" || p === "gemini") return "Gemini";
+  if (m.includes("claude") || p === "claude") return "Claude";
+  if (m.includes("gpt") || m.includes("codex") || p === "codex") return "Codex";
+  if (p === "cursor") return "Cursor";
+  if (p === "pi") return "Pi";
+  return "AI";
+}
+
+function useAgentPersonaName(agentId: string): string {
+  return (
+    useAgent(agentId, (agent) => resolveAgentPersonaName(agent.provider, agent.model)) ?? "AI"
+  );
 }
 
 function asString(value: unknown): string | undefined {
@@ -495,6 +513,16 @@ export function LiveToolCallRenderer({
     const isGitCommand =
       rawName === "git" || detailType === "git" || /^\s*git(?:\.exe)?(?:\s|$)/i.test(command ?? "");
 
+    const formatCommandTitle = (cmd: string | undefined, fallback: string): string => {
+      if (!cmd) return fallback;
+      const firstLine = cmd
+        .split("\n")
+        .map((line) => line.trim())
+        .find(Boolean);
+      if (!firstLine) return fallback;
+      return `$ ${firstLine}`;
+    };
+
     if (isGitHubTool) {
       toolKind = "github";
       // A device call is a write: `content` is the request, and the tool's own
@@ -509,7 +537,7 @@ export function LiveToolCallRenderer({
         : "GitHub";
     } else if (isGitCommand) {
       toolKind = "git";
-      title = command ? `$ ${command.trim().slice(0, 55)}` : "Git command";
+      title = formatCommandTitle(command, "Git command");
     } else if (rawName === "read" || detailType === "read") {
       toolKind = "read";
       title = filePath ? `Read ${filePath.split(/[/\\]/).pop() || filePath}` : "Read file";
@@ -521,7 +549,7 @@ export function LiveToolCallRenderer({
       title = filePath ? `Edit ${filePath.split(/[/\\]/).pop() || filePath}` : "Edit file";
     } else if (rawName === "bash" || rawName === "shell" || detailType === "shell") {
       toolKind = rawName === "shell" || detailType === "shell" ? "shell" : "bash";
-      title = command ? `$ ${command.trim().slice(0, 55)}` : "Execute command";
+      title = formatCommandTitle(command, "Execute command");
     } else if (rawName === "thinking") {
       toolKind = "thinking";
       title = "Reasoning Process";
@@ -567,8 +595,39 @@ export function LiveToolCallRenderer({
       const text = asString(detail.text);
       if (rawName === "mobile_steps") {
         title = label || "Steps";
+      } else if (rawName === "agent_message" || data.agentMessage) {
+        const agentMsg = data.agentMessage;
+        const event = extractStringProp(agentMsg, "event");
+        const senderObj =
+          agentMsg && typeof agentMsg.sender === "object" ? agentMsg.sender : undefined;
+        const senderTitle =
+          extractStringProp(senderObj, "title") || extractStringProp(senderObj, "id");
+        const eventLabel =
+          event === "finished"
+            ? "Subagent finished"
+            : event === "errored"
+              ? "Subagent errored"
+              : event === "permission-required"
+                ? "Subagent needs permission"
+                : event === "closed"
+                  ? "Subagent closed"
+                  : "Subagent message";
+        const firstLine = text
+          ?.split("\n")
+          .map((line) => line.trim())
+          .find(Boolean);
+        const headline = senderTitle || firstLine;
+        const shortHeadline =
+          headline && headline.length > 72 ? `${headline.slice(0, 71)}…` : headline;
+        title = shortHeadline ? `${eventLabel} · ${shortHeadline}` : eventLabel;
       } else {
-        title = [label, text].filter(Boolean).join(" · ") || data.name || "status";
+        const firstLine = text
+          ?.split("\n")
+          .map((line) => line.trim())
+          .find(Boolean);
+        const shortLine =
+          firstLine && firstLine.length > 90 ? `${firstLine.slice(0, 89)}…` : firstLine;
+        title = [label, shortLine].filter(Boolean).join(" · ") || data.name || "status";
       }
     }
 
@@ -589,6 +648,7 @@ export function LiveToolCallRenderer({
           ? "failed"
           : "completed",
       filePath,
+      command,
       language:
         toolKind === "bash" || toolKind === "shell" || toolKind === "git"
           ? "bash"
@@ -627,10 +687,13 @@ export function LiveToolCallRenderer({
   // Always collapse individual tool cards by default regardless of status
   const isExpanded = false;
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
-  // Keep active retry/quota wait status banners visible outside collapsed ToolGroups.
+  const agentName = useAgentPersonaName(agentId);
+  // Keep active retry/quota wait status banners and subagent notifications outside ToolGroups.
   const isActiveStatusBanner =
     isActiveToolStatus(data.status) &&
     (data.name === "codex_retry" || data.name === "antigravity_quota_wait");
+  const isAgentMessageNotification =
+    data.name.trim().toLowerCase() === "agent_message" || Boolean(data.agentMessage);
 
   // The daemon side owns the shell, so revealing a file is one RPC. A path the
   // daemon cannot stat answers with an error the press simply ignores.
@@ -648,12 +711,53 @@ export function LiveToolCallRenderer({
     cwd,
   );
 
+  if (isAgentMessageNotification) {
+    const agentMsg = data.agentMessage;
+    const event = extractStringProp(agentMsg, "event") ?? "finished";
+    const senderObj =
+      agentMsg && typeof agentMsg.sender === "object" ? agentMsg.sender : undefined;
+    const senderTitle =
+      extractStringProp(senderObj, "title") || extractStringProp(senderObj, "id");
+    const rawDetailText = asString(data.detail?.text) ?? "";
+    const responseMatch = /<agent-response>\s*([\s\S]*?)\s*<\/agent-response>/i.exec(rawDetailText);
+    const body = (responseMatch?.[1] ?? rawDetailText).trim();
+    const fallbackFirstLine = body
+      .split("\n")
+      .map((line) => line.trim())
+      .find(Boolean);
+    const rawTitle = senderTitle || fallbackFirstLine || "Subagent notification";
+    const title = rawTitle.length > 72 ? `${rawTitle.slice(0, 71)}…` : rawTitle;
+    const eventText =
+      event === "finished"
+        ? "finished"
+        : event === "errored"
+          ? "errored"
+          : event === "permission-required"
+            ? "needs permission"
+            : event;
+    return (
+      <View style={{ marginVertical: 4 }} {...hostFontEscape}>
+        <SystemCard
+          envelope={{
+            kind: "message",
+            title,
+            chips: [{ label: "status", value: eventText }],
+            body,
+            failed: event === "errored" || data.status === "failed",
+          }}
+          tokens={tokens}
+        />
+      </View>
+    );
+  }
+
   return (
     <ToolGroup
       scope={`${host.id}/${agentId}`}
       kind={calloutData.tool}
       status={data.status}
       agentRunning={agentRunning}
+      agentName={agentName}
       enabled={preferences.groupToolCalls && !isActiveStatusBanner}
       tokens={tokens}
     >
@@ -698,8 +802,12 @@ export function LiveReasoningRenderer({
 
   const reasoningData: ReasoningTraceData = useMemo(() => {
     const rawText = revealed;
-    // Split into paragraphs or steps if separated
-    const paragraphs = rawText.split("\n\n").filter(Boolean);
+    // Split into non-empty paragraphs so trailing blank lines (common in Gemini
+    // reasoning streams) never produce an empty final "Step N".
+    const paragraphs = rawText
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
     // No fabricated title: slicing the first 60 characters of the body cut
     // words in half and then repeated the same text underneath.
     // The final paragraph is the one still being written, so it reads as
@@ -736,6 +844,7 @@ export function LiveReasoningRenderer({
   }, [data, revealed]);
 
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
+  const agentName = useAgentPersonaName(agentId);
 
   return (
     <ToolGroup
@@ -743,11 +852,17 @@ export function LiveReasoningRenderer({
       kind="reasoning"
       status={data.phase === "streaming" ? "running" : "completed"}
       agentRunning={agentRunning}
+      agentName={agentName}
       enabled={preferences.groupToolCalls}
       tokens={tokens}
     >
       <View {...hostFontEscape}>
-        <ReasoningTrace data={reasoningData} tokens={tokens} defaultExpanded={false} />
+        <ReasoningTrace
+          data={reasoningData}
+          tokens={tokens}
+          agentName={agentName}
+          defaultExpanded={false}
+        />
       </View>
     </ToolGroup>
   );

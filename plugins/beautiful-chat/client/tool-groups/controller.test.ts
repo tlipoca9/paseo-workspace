@@ -36,6 +36,7 @@ function chat() {
       kind: string;
       status: string;
       agentRunning?: boolean;
+      agentName?: string;
       appearance: {
         foreground: string;
         muted: string;
@@ -287,6 +288,7 @@ test("tail group shows thinking badge while agent is running between tool calls"
   await settle();
   const summary = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-summary]")!;
   assert.match(summary.textContent!, /thinking/);
+  assert.equal(summary.querySelectorAll(".bc-group-dots > span").length, 3);
 
   // Once a trailing reply row appears after the group, the thinking badge clears.
   const reply = doc.createElement("div");
@@ -294,4 +296,28 @@ test("tail group shows thinking badge while agent is running between tool calls"
   root.append(reply);
   await settle();
   assert.doesNotMatch(summary.textContent!, /thinking/);
+  assert.equal(summary.querySelectorAll(".bc-group-dots > span").length, 0);
+});
+
+test("gemini groups show animated mascot while active and quiet star emblem when completed", async () => {
+  const { doc, groups, tool, settle } = chat();
+  const first = tool("g1", "bash", "running");
+  const second = tool("g2", "read", "completed");
+  groups.register(first.wrapper, { ...first.metadata, agentName: "Gemini" });
+  groups.register(second.wrapper, { ...second.metadata, agentName: "Gemini" });
+  await settle();
+  const icon = doc.querySelector<HTMLElement>("button[data-bc-tool-summary] .bc-group-icon")!;
+  assert.equal(icon.dataset.mascot, "gemini");
+  assert.equal(icon.textContent, "");
+  assert.equal(icon.querySelectorAll(".bc-mascot-layer").length, 3);
+  assert.match(
+    icon.querySelector<HTMLElement>(".bc-mascot-face-base")!.style.backgroundImage,
+    /data:image\/webp;base64,/,
+  );
+
+  groups.update(first.wrapper, { status: "completed", agentRunning: false });
+  await settle();
+  assert.equal(icon.dataset.mascot, "gemini-idle");
+  assert.equal(icon.querySelectorAll(".bc-mascot-layer").length, 0);
+  assert.match(icon.style.backgroundImage, /data:image\/svg\+xml/);
 });

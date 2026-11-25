@@ -12,17 +12,49 @@ import { selectableSurface } from "./selection";
 import { selectionSurface } from "./selection-actions";
 import type { ExtendedThemeTokens } from "./theme-tokens";
 import type { ReasoningTraceData, ReasoningStep } from "../../shared/contracts";
+import { pickPersonaActionLine, splitTrailingEllipsis } from "../tool-groups/persona-copy";
+import { isGeminiActor } from "../tool-groups/mascot-assets";
+import { AnimatedEllipsis } from "./animated-ellipsis";
+import { MascotAvatar } from "./mascot-avatar";
 import { SyntaxHighlightBlock } from "./syntax-highlight";
 
 interface ReasoningTraceProps {
   data: ReasoningTraceData;
   tokens: ExtendedThemeTokens;
+  agentName?: string;
   defaultExpanded?: boolean;
 }
 
-export function ReasoningTrace({ data, tokens, defaultExpanded = false }: ReasoningTraceProps) {
+export function ReasoningTrace({
+  data,
+  tokens,
+  agentName = "AI",
+  defaultExpanded = false,
+}: ReasoningTraceProps) {
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const [activeStepId, setActiveStepId] = useState<string | null>(null);
+  const wrapperRef = useRef<View>(null);
+
+  const toggleExpanded = useCallback(() => {
+    setIsExpanded((prev) => {
+      const next = !prev;
+      if (next) {
+        const el = wrapperRef.current as unknown;
+        const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
+        const scroller = htmlEl?.closest<HTMLElement>('[data-testid="agent-chat-scroll"]') ?? null;
+        if (scroller && typeof WheelEvent === "function") {
+          scroller.dispatchEvent(
+            new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
+          );
+          if (scroller.scrollTop > 2) {
+            scroller.scrollTop = scroller.scrollTop - 2;
+            scroller.dispatchEvent(new Event("scroll"));
+          }
+        }
+      }
+      return next;
+    });
+  }, []);
 
   const durationFormatted = (data.durationMs / 1000).toFixed(1);
   const isThinking = data.status === "thinking";
@@ -89,7 +121,7 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         },
         headerLeft: {
           flexDirection: "row",
-          alignItems: "flex-start",
+          alignItems: "center",
           gap: 10,
           flex: 1,
           minWidth: 0,
@@ -110,8 +142,8 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
         },
         titleRow: {
           flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
+          alignItems: "baseline",
+          flexWrap: "wrap",
         },
         titleText: {
           fontFamily: tokens.fontUi,
@@ -240,29 +272,45 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
 
   return (
     <View
+      ref={wrapperRef}
       {...surfaceProps(frosted, glowing(tokens.isDark), selectionSurface)}
       style={styles.wrapper}
     >
-      <Pressable onPress={() => setIsExpanded((prev) => !prev)} style={styles.header}>
+      <Pressable onPress={toggleExpanded} style={styles.header}>
         <View style={styles.headerLeft}>
-          <View style={styles.iconBubble}>
-            <Breathe active={isThinking}>
-              <Glyph
-                name="Brain"
-                size={13}
-                color={isThinking ? tokens.accent : tokens.foregroundMuted}
-              />
-            </Breathe>
-          </View>
+          {isGeminiActor(agentName) ? (
+            <MascotAvatar active={isThinking} tokens={tokens} />
+          ) : (
+            <View style={styles.iconBubble}>
+              <Breathe active={isThinking}>
+                <Glyph
+                  name="Brain"
+                  size={13}
+                  color={isThinking ? tokens.accent : tokens.foregroundMuted}
+                />
+              </Breathe>
+            </View>
+          )}
           <View style={styles.titleContainer}>
             <View style={styles.titleRow}>
-              <Text selectable style={styles.titleText}>
-                {isThinking
-                  ? "Thinking in progress…"
-                  : data.durationMs > 0
-                    ? `Thought for ${durationFormatted}s`
-                    : "Reasoning summary"}
-              </Text>
+              {isThinking ? (
+                <>
+                  <Text selectable style={styles.titleText}>
+                    {
+                      splitTrailingEllipsis(
+                        pickPersonaActionLine(agentName, "thinking", `${data.id}:${data.steps.length}`),
+                      ).base
+                    }
+                  </Text>
+                  <AnimatedEllipsis style={styles.titleText} active={isThinking} />
+                </>
+              ) : (
+                <Text selectable style={styles.titleText}>
+                  {data.durationMs > 0
+                    ? `${agentName} 冥想了 ${durationFormatted}s`
+                    : `${agentName} 的思考笔记`}
+                </Text>
+              )}
             </View>
             <View style={styles.badgeRow}>
               {data.agentModel && data.agentModel !== "Reasoning Trace" ? (
@@ -292,7 +340,7 @@ export function ReasoningTrace({ data, tokens, defaultExpanded = false }: Reason
             <View style={styles.statusRow}>
               <PulseDot color={tokens.accent} size={6} />
               <Text selectable style={styles.statusText}>
-                Reasoning
+                冥想中
               </Text>
             </View>
           ) : null}

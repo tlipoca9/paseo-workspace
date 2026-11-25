@@ -603,6 +603,7 @@ export function SyntaxHighlightBlock({
         lineRow: {
           flexDirection: "row",
           alignItems: "flex-start",
+          minWidth: 0,
         },
         lineNumber: {
           width: 32,
@@ -615,10 +616,13 @@ export function SyntaxHighlightBlock({
         },
         lineContent: {
           flex: 1,
+          minWidth: 0,
+          flexShrink: 1,
           fontSize: 12,
           lineHeight: 18,
           fontFamily: tokens.fontCode,
           color: tokens.foreground,
+          ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
         },
       }),
     [tokens, compact, copied],
