@@ -186,7 +186,13 @@ test("groups stop at messages, other agents, and gaps in virtualized history", a
   const afterGap = tool("seven", "read");
   afterGap.row.dataset.index = "7";
   await settle();
-  assert.equal(doc.querySelectorAll("button[data-bc-tool-summary]").length, 1);
+  const summaries = doc.querySelectorAll<HTMLButtonElement>("button[data-bc-tool-summary]");
+  assert.equal(summaries.length, 5);
+  assert.match(summaries[0]!.textContent!, /2 tool calls/);
+  assert.match(summaries[1]!.textContent!, /1 tool call/);
+  assert.match(summaries[2]!.textContent!, /1 tool call/);
+  assert.match(summaries[3]!.textContent!, /1 tool call/);
+  assert.match(summaries[4]!.textContent!, /1 tool call/);
   for (const row of [message, solo.row, beforeGap.row, afterGap.row]) {
     assert.equal(doc.defaultView!.getComputedStyle(row).visibility, "visible");
   }
@@ -255,10 +261,25 @@ test("recycled virtual rows regroup only when their indexes become consecutive",
   first.row.dataset.index = "5";
   second.row.dataset.index = "7";
   await settle();
-  assert.equal(doc.querySelectorAll("button[data-bc-tool-summary]").length, 0);
+  assert.equal(doc.querySelectorAll("button[data-bc-tool-summary]").length, 2);
   second.row.dataset.index = "6";
   await settle();
   assert.equal(doc.querySelectorAll("button[data-bc-tool-summary]").length, 1);
+});
+
+test("single tool call or reasoning step also collapses into a summary card", async () => {
+  const { doc, tool, settle } = chat();
+  const thought = tool("r1", "reasoning", "running");
+  await settle();
+  const summary = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-summary]")!;
+  assert.ok(summary);
+  assert.match(summary.textContent!, /1 step/);
+  assert.equal(doc.defaultView!.getComputedStyle(thought.content).display, "none");
+  summary.click();
+  await settle();
+  assert.equal(thought.wrapper.getAttribute("data-bc-timeline-pos"), "single");
+  const collapse = doc.querySelector<HTMLButtonElement>("button[data-bc-tool-collapse]")!;
+  assert.match(collapse.textContent!, /Collapse 1 step/);
 });
 
 test("reasoning rows group together with adjacent tool calls as steps", async () => {

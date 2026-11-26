@@ -148,7 +148,7 @@ export function createToolGroups(doc: Document) {
   }
 
   function showGroup(group: Entry[], active: Set<Entry>, isTail: boolean) {
-    if (group.length < 2) return;
+    if (group.length < 1) return;
     const first = group[0]!;
     active.add(first);
     if (!first.summary) {
@@ -182,7 +182,13 @@ export function createToolGroups(doc: Document) {
     ];
     const appearance = first.metadata.appearance;
     const hasReasoning = group.some(({ metadata }) => metadata.kind === "reasoning");
-    const unit = hasReasoning ? "steps" : "tool calls";
+    const unit = hasReasoning
+      ? group.length === 1
+        ? "step"
+        : "steps"
+      : group.length === 1
+        ? "tool call"
+        : "tool calls";
     const actor = group.find(({ metadata }) => metadata.agentName)?.metadata.agentName;
     const headline = activeHeadline(group, agentRunning);
     first.summary.update(
@@ -198,7 +204,14 @@ export function createToolGroups(doc: Document) {
     first.element.toggleAttribute(COLLAPSED, !open);
     if (open) {
       group.forEach((entry, index) => {
-        const pos = index === 0 ? "first" : index === group.length - 1 ? "last" : "middle";
+        const pos =
+          group.length === 1
+            ? "single"
+            : index === 0
+              ? "first"
+              : index === group.length - 1
+                ? "last"
+                : "middle";
         const status = isActiveStatus(entry.metadata.status)
           ? "active"
           : entry.metadata.status === "failed"

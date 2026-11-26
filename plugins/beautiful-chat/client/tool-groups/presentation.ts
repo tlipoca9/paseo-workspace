@@ -256,10 +256,12 @@ export const groupStyles = `
     margin-top: 2px !important;
     margin-bottom: 2px !important;
   }
-  [data-bc-timeline-pos="first"] > [data-bc-tool-content] {
+  [data-bc-timeline-pos="first"] > [data-bc-tool-content],
+  [data-bc-timeline-pos="single"] > [data-bc-tool-content] {
     padding-top: 12px;
   }
-  [data-bc-timeline-pos="last"] > [data-bc-tool-content] {
+  [data-bc-timeline-pos="last"] > [data-bc-tool-content],
+  [data-bc-timeline-pos="single"] > [data-bc-tool-content] {
     padding-bottom: 12px;
   }
   [data-bc-timeline-pos] > [data-bc-tool-content]::before {
@@ -271,6 +273,9 @@ export const groupStyles = `
     width: 2px;
     background-color: var(--bc-group-border);
     pointer-events: none;
+  }
+  [data-bc-timeline-pos="single"] > [data-bc-tool-content]::before {
+    display: none;
   }
   [data-bc-timeline-pos="first"] > [data-bc-tool-content]::before {
     top: 26px;
@@ -297,7 +302,8 @@ export const groupStyles = `
     background-color: var(--bc-group-success);
     pointer-events: none;
   }
-  [data-bc-timeline-pos="first"] > [data-bc-tool-content]::after {
+  [data-bc-timeline-pos="first"] > [data-bc-tool-content]::after,
+  [data-bc-timeline-pos="single"] > [data-bc-tool-content]::after {
     top: 22px;
   }
   [data-bc-timeline-status="active"] > [data-bc-tool-content]::after {
