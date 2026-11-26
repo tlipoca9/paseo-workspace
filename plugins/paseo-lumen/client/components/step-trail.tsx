@@ -11,6 +11,7 @@ import { splitTrailingEllipsis } from "../persona-copy";
 import { holdRowBeforeExpand } from "../scroll-anchor";
 import {
   buildStepTrailPresentation,
+  formatStepTrailDuration,
   isActiveStatus,
   type StepTrailEntrySummary,
 } from "../model";
@@ -26,7 +27,14 @@ export interface StepTrailCardProps {
   agentRunning: boolean;
   seed: string;
   tokens: LumenTokens;
+  /** Earliest entry timestamp (ms) for live ticking total elapsed while active. */
+  startedAtMs?: number;
+  /** Settled total elapsed duration (ms) across the trail. */
+  totalDurationMs?: number;
+  /** Number of unique modified files in this trail; enables the Steps | Files view switch. */
+  fileCount?: number;
   renderEntry: (index: number) => React.ReactNode;
+  renderFilesView?: () => React.ReactNode;
 }
 
 const MascotBadge = memo(function MascotBadge({
@@ -145,6 +153,7 @@ const TrailNode = memo(function TrailNode({
     );
   }
 
+  // Intermediate failed steps stay calm and neutral on the rail (no red alarm noise)
   if (failed) {
     return (
       <View
@@ -152,23 +161,21 @@ const TrailNode = memo(function TrailNode({
           width: 14,
           height: 14,
           borderRadius: 999,
-          backgroundColor: tokens.dangerBg,
+          backgroundColor: tokens.surface2,
           borderWidth: 1,
-          borderColor: tokens.dangerBorder,
+          borderColor: tokens.borderSubtle,
           alignItems: "center",
           justifyContent: "center",
         }}
       >
-        <Text
+        <View
           style={{
-            fontSize: 9.5,
-            fontWeight: "700",
-            lineHeight: 11,
-            color: tokens.danger,
+            width: 4.5,
+            height: 4.5,
+            borderRadius: 999,
+            backgroundColor: tokens.foregroundSubtle,
           }}
-        >
-          ×
-        </Text>
+        />
       </View>
     );
   }
@@ -236,10 +243,16 @@ export const StepTrailCard = memo(function StepTrailCard({
   agentRunning,
   seed,
   tokens,
+  totalDurationMs,
+  fileCount = 0,
   renderEntry,
+  renderFilesView,
 }: StepTrailCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const [viewMode, setViewMode] = useState<"steps" | "files">("steps");
   const rootRef = useRef<View>(null);
+  const canSwitchFiles = fileCount > 0 && entries.length >= 2 && Boolean(renderFilesView);
+  const activeView = canSwitchFiles ? viewMode : "steps";
 
   const isGemini = isGeminiActor(actor);
 
@@ -254,6 +267,12 @@ export const StepTrailCard = memo(function StepTrailCard({
       }),
     [entries, actor, isTail, agentRunning, seed],
   );
+
+  // Duration is secondary metadata: never tick while active (prevents flicker and
+  // keeps the right slot dedicated to live running/thinking status).
+  const settledDurationLabel = presentation.isActive
+    ? undefined
+    : formatStepTrailDuration(totalDurationMs);
 
   const handleToggle = useCallback(() => {
     setExpanded((prev) => {
@@ -338,7 +357,7 @@ export const StepTrailCard = memo(function StepTrailCard({
         onPress={handleToggle}
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        accessibilityLabel={`${presentation.headline} · ${countLabel}${presentation.categories ? ` · ${presentation.categories}` : ""}`}
+        accessibilityLabel={`${presentation.headline} · ${countLabel}`}
         testID="lumen-step-trail-summary"
         style={[
           {
@@ -351,7 +370,7 @@ export const StepTrailCard = memo(function StepTrailCard({
             paddingVertical: 10,
             paddingHorizontal: 14,
             flexDirection: "row",
-            alignItems: "flex-start",
+            alignItems: "center",
             justifyContent: "space-between",
             gap: 10,
             overflow: "hidden",
@@ -361,7 +380,10 @@ export const StepTrailCard = memo(function StepTrailCard({
         {...(isWeb
           ? ({
               className: "lumen-summary",
-              dataSet: { active: presentation.isActive ? "true" : "false" },
+              dataSet: {
+                active: presentation.isActive ? "true" : "false",
+                expanded: expanded ? "true" : "false",
+              },
             } as object)
           : {})}
       >
@@ -378,57 +400,44 @@ export const StepTrailCard = memo(function StepTrailCard({
                 <AnimatedEllipsis style={headlineStyle} active={presentation.isActive} />
               ) : null}
             </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-              <View
+            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 5, minWidth: 0 }}>
+              <Text
                 style={{
-                  paddingHorizontal: 6,
-                  paddingVertical: 1,
-                  borderRadius: 5,
-                  backgroundColor:
-                    isGemini && presentation.isActive ? "rgba(174, 142, 255, 0.16)" : tokens.surface2,
+                  fontSize: 11.5,
+                  lineHeight: 16,
+                  fontWeight: "500",
+                  fontFamily: tokens.fontUi,
+                  color: tokens.foregroundMuted,
                   flexShrink: 0,
                 }}
               >
+                {countLabel}
+              </Text>
+              {settledDurationLabel ? (
                 <Text
                   style={{
-                    fontSize: 11,
-                    lineHeight: 15,
-                    fontWeight: "500",
+                    fontSize: 11.5,
+                    lineHeight: 16,
+                    fontWeight: "400",
                     fontFamily: tokens.fontUi,
-                    color: tokens.foregroundMuted,
-                  }}
-                >
-                  {countLabel}
-                </Text>
-              </View>
-              {presentation.categories ? (
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="tail"
-                  style={{
-                    fontSize: 11,
-                    lineHeight: 15,
-                    fontFamily: tokens.fontUi,
+                    fontVariant: ["tabular-nums"],
                     color: tokens.foregroundSubtle,
-                    flexShrink: 1,
-                    minWidth: 0,
+                    flexShrink: 0,
                   }}
                 >
-                  {presentation.categories}
+                  · {settledDurationLabel}
                 </Text>
               ) : null}
             </View>
           </View>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0, paddingTop: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
           {presentation.statuses.map((st) => {
-            const isDanger = st.kind === "failed" || st.kind === "canceled";
+            const isMuted = st.kind === "canceled";
             const isAnimated = st.kind === "running" || st.kind === "thinking";
-            const badgeColor = isDanger
-              ? st.kind === "failed"
-                ? tokens.danger
-                : tokens.foregroundMuted
+            const badgeColor = isMuted
+              ? tokens.foregroundMuted
               : isGemini
                 ? tokens.starLavender
                 : tokens.accent;
@@ -474,7 +483,7 @@ export const StepTrailCard = memo(function StepTrailCard({
         </View>
       </Pressable>
 
-      {/* Lazy-mounted StepTrail Vertical Rail — ZERO children mounted while collapsed */}
+      {/* Lazy-mounted StepTrail Expanded Body — ZERO children mounted while collapsed */}
       {expanded ? (
         <View>
           <View
@@ -483,14 +492,85 @@ export const StepTrailCard = memo(function StepTrailCard({
               borderRightWidth: 1,
               borderColor: shellBorder,
               backgroundColor: tokens.surfaceBody,
-              paddingTop: 10,
+              paddingTop: canSwitchFiles ? 8 : 10,
               paddingBottom: 10,
               paddingRight: 12,
-              paddingLeft: 8,
+              paddingLeft: activeView === "files" ? 12 : 8,
               gap: 7,
             }}
           >
-            {entries.map((entry, idx) => {
+            {canSwitchFiles ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingLeft: activeView === "files" ? 0 : 4,
+                  paddingBottom: 2,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    padding: 2,
+                    borderRadius: 8,
+                    backgroundColor: tokens.surfaceRaised,
+                    borderWidth: 1,
+                    borderColor: tokens.borderSubtle,
+                    gap: 2,
+                  }}
+                >
+                  {(
+                    [
+                      { id: "steps" as const, label: `Steps (${entries.length})` },
+                      { id: "files" as const, label: `Files (${fileCount})` },
+                    ] as const
+                  ).map((tab) => {
+                    const selected = activeView === tab.id;
+                    return (
+                      <Pressable
+                        key={tab.id}
+                        onPress={() => setViewMode(tab.id)}
+                        accessibilityRole="tab"
+                        accessibilityState={{ selected }}
+                        style={{
+                          paddingHorizontal: 9,
+                          paddingVertical: 3,
+                          borderRadius: 6,
+                          backgroundColor: selected
+                            ? isGemini
+                              ? tokens.geminiSurface
+                              : tokens.accentBg
+                            : "transparent",
+                          borderWidth: selected ? 1 : 0,
+                          borderColor: selected
+                            ? isGemini
+                              ? tokens.geminiBorder
+                              : tokens.accentBorder
+                            : "transparent",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: selected ? "600" : "500",
+                            fontFamily: tokens.fontUi,
+                            color: selected ? tokens.foreground : tokens.foregroundMuted,
+                          }}
+                        >
+                          {tab.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {activeView === "files" && renderFilesView
+              ? renderFilesView()
+              : entries.map((entry, idx) => {
               const isSingle = entries.length === 1;
               const isFirst = idx === 0;
               const isLast = idx === entries.length - 1;
@@ -613,6 +693,7 @@ export const StepTrailCard = memo(function StepTrailCard({
               }}
             >
               Collapse {countLabel}
+              {settledDurationLabel ? ` · ${settledDurationLabel}` : ""}
             </Text>
           </Pressable>
         </View>

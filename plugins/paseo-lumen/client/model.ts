@@ -1,3 +1,4 @@
+import { computeLineDiff, parseUnifiedDiffToStructured, type StructuredDiffLine } from "./diff.ts";
 import { isGeminiActor } from "./mascot-assets.ts";
 import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
 
@@ -27,6 +28,7 @@ export interface StepTrailEntry {
 export interface StepTrailPayload {
   groupKey: string;
   isTail?: boolean;
+  endedAt?: number;
   entries: StepTrailEntry[];
 }
 
@@ -75,6 +77,7 @@ export interface NormalizedToolCall {
   subpath?: string;
   status: "running" | "completed" | "failed" | "canceled";
   durationMs?: number;
+  positiveOutcome?: string;
   filePath?: string;
   lineRangeLabel?: string;
   startLine?: number;
@@ -84,7 +87,11 @@ export interface NormalizedToolCall {
   exitCode?: number | null;
   code?: string;
   language?: string;
+  /** Semantic badge for file creation/full write (distinguished from incremental diff +/-). */
+  fileBadge?: string;
+  isNewFile?: boolean;
   diff?: string;
+  diffLines?: StructuredDiffLine[];
   diffAdded?: number;
   diffRemoved?: number;
   output?: string;
@@ -124,35 +131,34 @@ export interface StepTrailEntrySummary {
 }
 
 export interface StepTrailStatusBadge {
-  kind: "running" | "thinking" | "failed" | "canceled";
+  kind: "running" | "thinking" | "canceled";
   count: number;
 }
 
 export interface StepTrailPresentation {
   count: number;
   unit: "step" | "steps" | "tool call" | "tool calls";
-  categories: string;
   headline: string;
   statuses: StepTrailStatusBadge[];
   isActive: boolean;
   mascotMode: "gemini-active" | "gemini-idle" | "default";
 }
 
-const TOOL_LABELS: Record<string, [string, string]> = {
-  bash: ["command", "commands"],
-  shell: ["command", "commands"],
-  git: ["Git call", "Git calls"],
-  read: ["file read", "files read"],
-  write: ["file written", "files written"],
-  edit: ["edit", "edits"],
-  search: ["search", "searches"],
-  fetch: ["fetch", "fetches"],
-  mcp: ["MCP call", "MCP calls"],
-  task: ["agent task", "agent tasks"],
-  worktree: ["setup", "setups"],
-  plan: ["plan", "plans"],
-  reasoning: ["thought", "thoughts"],
-};
+export interface TrailFileChange {
+  filePath: string;
+  basename: string;
+  subpath?: string;
+  kind: "create" | "edit" | "delete" | "write";
+  editCount: number;
+  language?: string;
+  isNewFile?: boolean;
+  fileBadge?: string;
+  code?: string;
+  diff?: string;
+  diffLines?: StructuredDiffLine[];
+  diffAdded?: number;
+  diffRemoved?: number;
+}
 
 const LANGUAGE_BY_EXT: Record<string, string> = {
   ts: "typescript",
@@ -266,18 +272,8 @@ export function languageFromPath(filePath?: string): string | undefined {
 
 export function buildUnifiedDiffFromStrings(oldStr?: string, newStr?: string): string | undefined {
   if (oldStr === undefined && newStr === undefined) return undefined;
-  const lines: string[] = [];
-  if (oldStr) {
-    for (const line of oldStr.replace(/\r?\n$/, "").split("\n")) {
-      lines.push(`-${line}`);
-    }
-  }
-  if (newStr) {
-    for (const line of newStr.replace(/\r?\n$/, "").split("\n")) {
-      lines.push(`+${line}`);
-    }
-  }
-  return lines.length > 0 ? lines.join("\n") : undefined;
+  const computed = computeLineDiff(oldStr ?? "", newStr ?? "");
+  return computed.unifiedText || undefined;
 }
 
 export function countDiffChanges(diff: string): { added: number; removed: number } {
@@ -288,6 +284,100 @@ export function countDiffChanges(diff: string): { added: number; removed: number
     else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
   }
   return { added, removed };
+}
+
+function countNonEmptyLines(text: string): number {
+  if (!text) return 0;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines.length;
+}
+
+const LEADING_CD_RE = /^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;)\s*([\s\S]+)$/;
+
+/**
+ * Strips a leading `cd <dir> &&` prefix from shell commands so the actual command
+ * stays readable in single-line headers, surfacing the target folder name separately.
+ */
+export function formatShellDisplayCommand(command: string): {
+  display: string;
+  cdHint?: string;
+} {
+  const match = LEADING_CD_RE.exec(command);
+  if (!match) return { display: command };
+  const dir = match[1] ?? match[2] ?? match[3] ?? "";
+  const rest = (match[4] ?? "").trim();
+  if (!rest) return { display: command };
+  const dirInfo = dir ? splitPathForDisplay(dir) : undefined;
+  return {
+    display: rest,
+    cdHint: dirInfo?.basename,
+  };
+}
+
+/**
+ * Extracts a calm positive-feedback label from successful test, typecheck, build,
+ * or plugin-reload shell commands. Returns undefined for routine or failed commands.
+ */
+export function detectPositiveShellOutcome(
+  command: string,
+  output?: string,
+  exitCode?: number | null,
+): string | undefined {
+  if (typeof exitCode === "number" && exitCode !== 0) return undefined;
+  const text = output ?? "";
+  const cmd = command.toLowerCase();
+
+  // Node native test runner: `ℹ pass 19` + `ℹ fail 0`
+  const nodePass = text.match(/(?:^|\n)\s*[ℹ#]\s*pass\s+(\d+)/);
+  const nodeFail = text.match(/(?:^|\n)\s*[ℹ#]\s*fail\s+(\d+)/);
+  if (nodePass && (!nodeFail || Number(nodeFail[1]) === 0) && Number(nodePass[1]) > 0) {
+    return `${nodePass[1]} passed`;
+  }
+
+  // Vitest / Jest: `Tests  11 passed (11)`
+  const vitestPass = text.match(/\bTests\s+(\d+)\s+passed\b/);
+  if (vitestPass && !/\bfailed\b/i.test(text.slice(Math.max(0, text.length - 400)))) {
+    return `${vitestPass[1]} passed`;
+  }
+
+  // Cargo test: `test result: ok. 12 passed; 0 failed`
+  const cargoPass = text.match(/test result:\s*ok\.\s*(\d+)\s+passed;\s*0\s+failed/i);
+  if (cargoPass && Number(cargoPass[1]) > 0) {
+    return `${cargoPass[1]} passed`;
+  }
+
+  // Pytest: `14 passed in 0.42s`
+  const pytestPass = text.match(/\b(\d+)\s+passed\b/);
+  if (
+    pytestPass &&
+    /\bpytest\b/.test(cmd) &&
+    !/\b\d+\s+failed\b/i.test(text) &&
+    Number(pytestPass[1]) > 0
+  ) {
+    return `${pytestPass[1]} passed`;
+  }
+
+  // Go test
+  if (/\bgo\s+test\b/.test(cmd) && /(?:^|\n)(?:ok\s+\S+|PASS\b)/.test(text) && !/(?:^|\n)FAIL\b/.test(text)) {
+    return "passed";
+  }
+
+  // Paseo plugin reload
+  if (/\bpaseo\s+plugin\s+reload\b/.test(cmd) && /\bPlugin ready\b|running\s+yes/i.test(text)) {
+    return "reloaded";
+  }
+
+  // Typecheck (tsc --noEmit / npm run typecheck)
+  if (
+    (/\btsc\b.*--noemit|\btypecheck\b/.test(cmd) || /\bnpm\s+run\s+check\b/.test(cmd)) &&
+    exitCode === 0 &&
+    !/error TS\d+:/i.test(text)
+  ) {
+    return "typecheck ok";
+  }
+
+  return undefined;
 }
 
 function summarizeUrl(rawUrl: string): string {
@@ -421,8 +511,9 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
       asString(inputRec.command) ??
       asString(inputRec.CommandLine) ??
       "";
-    const isGit = /^\s*git(?:\.exe)?(?:\s|$)/i.test(command) || lowerName === "git";
-    const cmdLines = command
+    const { display, cdHint } = formatShellDisplayCommand(command);
+    const isGit = /^\s*git(?:\.exe)?(?:\s|$)/i.test(display) || lowerName === "git";
+    const cmdLines = display
       .split("\n")
       .map((l) => l.trim())
       .filter(Boolean);
@@ -438,15 +529,20 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
         error ||
         commandExtraLines > 0 ||
         firstLine.length > 64 ||
+        Boolean(cdHint) ||
         status === "failed" ||
         status === "running",
     );
+    const positiveOutcome =
+      status === "completed" ? detectPositiveShellOutcome(command, output, exitCode) : undefined;
     return {
       category: isGit ? "git" : "shell",
       verb: isGit ? "Git" : "Shell",
       target: `$ ${firstLine}`,
+      subpath: cdHint,
       status,
       durationMs,
+      positiveOutcome,
       command,
       commandExtraLines,
       cwd: asString(detail.cwd),
@@ -490,31 +586,58 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
     };
   }
 
-  // Edit
+  // Edit (handles Edit, Create when oldString is absent, and Delete when newString is empty)
   if (detailType === "edit" || lowerName === "edit" || lowerName === "edit_file") {
     const inputRec = asRecord(detail.input) ?? {};
     const filePath =
       asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path) ?? "";
     const { basename, subpath } = filePath ? splitPathForDisplay(filePath) : { basename: "file" };
-    const diff =
-      asString(detail.unifiedDiff) ??
-      asString(detail.diff) ??
-      buildUnifiedDiffFromStrings(asString(detail.oldString), asString(detail.newString));
-    const stats = diff ? countDiffChanges(diff) : undefined;
+    const rawUnified = asString(detail.unifiedDiff) ?? asString(detail.diff);
+    const oldStr = asString(detail.oldString);
+    const newStr = asString(detail.newString);
+
+    // Antigravity ACP emits newly created files as `type: "edit"` with no `oldString`.
+    if (!rawUnified && !oldStr && newStr) {
+      const lineCount = countNonEmptyLines(newStr);
+      return {
+        category: "write",
+        verb: "Create",
+        target: basename,
+        subpath,
+        status,
+        durationMs,
+        filePath: filePath || undefined,
+        code: newStr,
+        startLine: 1,
+        isNewFile: true,
+        fileBadge: lineCount > 0 ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}` : "new",
+        language: languageFromPath(filePath),
+        error,
+        hasExpandableBody: Boolean(newStr || error),
+      };
+    }
+
+    const isDelete = !rawUnified && Boolean(oldStr) && !newStr && detail.newString === "";
+    const computed = rawUnified
+      ? parseUnifiedDiffToStructured(rawUnified)
+      : oldStr !== undefined || newStr !== undefined
+        ? computeLineDiff(oldStr ?? "", newStr ?? "")
+        : undefined;
     return {
       category: "edit",
-      verb: "Edit",
+      verb: isDelete ? "Delete" : "Edit",
       target: basename,
       subpath,
       status,
       durationMs,
       filePath: filePath || undefined,
-      diff,
-      diffAdded: stats?.added,
-      diffRemoved: stats?.removed,
+      diff: computed?.unifiedText || undefined,
+      diffLines: computed && computed.lines.length > 0 ? computed.lines : undefined,
+      diffAdded: computed?.added,
+      diffRemoved: computed?.removed,
       language: languageFromPath(filePath),
       error,
-      hasExpandableBody: Boolean(diff || error),
+      hasExpandableBody: Boolean(computed?.unifiedText || error),
     };
   }
 
@@ -525,9 +648,12 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
       asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path) ?? "";
     const { basename, subpath } = filePath ? splitPathForDisplay(filePath) : { basename: "file" };
     const code = asString(detail.content) ?? asString(inputRec.content);
+    const lineCount = code ? countNonEmptyLines(code) : 0;
+    const isOverwrite = inputRec.Overwrite === true;
+    const isNewFile = !isOverwrite;
     return {
       category: "write",
-      verb: "Write",
+      verb: isOverwrite ? "Write" : "Create",
       target: basename,
       subpath,
       status,
@@ -535,6 +661,15 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
       filePath: filePath || undefined,
       code,
       startLine: 1,
+      isNewFile,
+      fileBadge:
+        lineCount > 0
+          ? isNewFile
+            ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}`
+            : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`
+          : isNewFile
+            ? "new"
+            : undefined,
       language: languageFromPath(filePath),
       error,
       hasExpandableBody: Boolean(code || error),
@@ -780,7 +915,8 @@ export function classifyEntryToolKind(entry: StepTrailEntry): string {
   const input = asRecord(detail?.input);
   const command = asString(detail?.command) ?? asString(input?.command) ?? "";
   if (detailType === "shell" || name === "bash" || name === "shell" || name === "run_command") {
-    return /^\s*git(?:\.exe)?(?:\s|$)/i.test(command) ? "git" : "shell";
+    const { display } = formatShellDisplayCommand(command);
+    return /^\s*git(?:\.exe)?(?:\s|$)/i.test(display) ? "git" : "shell";
   }
   if (detailType === "read" || name === "read" || name === "read_file") return "read";
   if (detailType === "edit" || name === "edit" || name === "edit_file") return "edit";
@@ -835,30 +971,19 @@ export function buildStepTrailPresentation(input: {
       ? "tool call"
       : "tool calls";
 
-  const counts = new Map<string, { count: number; plural: string }>();
   let runningCount = 0;
-  let failedCount = 0;
   let canceledCount = 0;
 
   for (const entry of entries) {
-    const [singular, plural] = TOOL_LABELS[entry.toolKind] ?? [entry.toolKind, entry.toolKind];
-    const bucket = counts.get(singular) ?? { count: 0, plural };
-    bucket.count += 1;
-    counts.set(singular, bucket);
     if (isActiveStatus(entry.status)) runningCount += 1;
-    else if (entry.status === "failed") failedCount += 1;
     else if (entry.status === "canceled") canceledCount += 1;
   }
-
-  const categories = [...counts]
-    .map(([singular, { count: c, plural }]) => `${c} ${c === 1 ? singular : plural}`)
-    .join(" · ");
 
   const tailActive = isTail && agentRunning;
   const statuses: StepTrailStatusBadge[] = [];
   if (runningCount > 0) statuses.push({ kind: "running", count: runningCount });
   else if (tailActive) statuses.push({ kind: "thinking", count: 1 });
-  if (failedCount > 0) statuses.push({ kind: "failed", count: failedCount });
+  // Intermediate tool failures are intentionally quiet (self-healed inside the trail).
   if (canceledCount > 0) statuses.push({ kind: "canceled", count: canceledCount });
 
   let headline = `${actor} 的行动记录`;
@@ -885,7 +1010,6 @@ export function buildStepTrailPresentation(input: {
   return {
     count,
     unit,
-    categories,
     headline,
     statuses,
     isActive,
@@ -912,8 +1036,258 @@ export function extractReasoningPreview(text: string): {
   return { excerpt, paragraphs };
 }
 
+/**
+ * Aggregates all file edits, creations, writes, and deletions inside a StepTrail
+ * into one review-ready entry per touched file. When a file has multiple full-text
+ * edits (`v0 -> v1 -> v2`), computes the clean net diff (`v0 -> v2`).
+ */
+export function buildTrailFileChanges(entries: readonly StepTrailEntry[]): TrailFileChange[] {
+  interface Accumulator {
+    filePath: string;
+    editCount: number;
+    wasCreated: boolean;
+    wasDeleted: boolean;
+    firstOldText?: string;
+    hasFirstOld: boolean;
+    lastNewText?: string;
+    unifiedChunks: string[];
+  }
+
+  const byPath = new Map<string, Accumulator>();
+
+  for (const entry of entries) {
+    if (entry.kind !== "lumen-tool-call") continue;
+    const rawName = typeof entry.data.name === "string" ? entry.data.name.trim().toLowerCase() : "";
+    const detail = asRecord(entry.data.detail) ?? {};
+    const detailType = typeof detail.type === "string" ? detail.type.toLowerCase() : "";
+    const isEdit = detailType === "edit" || rawName === "edit" || rawName === "edit_file";
+    const isWrite = detailType === "write" || rawName === "write" || rawName === "write_file";
+    if (!isEdit && !isWrite) continue;
+
+    const status = normalizeStatus(typeof entry.data.status === "string" ? entry.data.status : "completed");
+    if (status === "failed" || status === "canceled") continue;
+
+    const inputRec = asRecord(detail.input) ?? {};
+    const filePath =
+      asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path);
+    if (!filePath) continue;
+
+    let acc = byPath.get(filePath);
+    if (!acc) {
+      acc = {
+        filePath,
+        editCount: 0,
+        wasCreated: false,
+        wasDeleted: false,
+        hasFirstOld: false,
+        unifiedChunks: [],
+      };
+      byPath.set(filePath, acc);
+    }
+    acc.editCount += 1;
+
+    if (isWrite) {
+      const content = asString(detail.content) ?? asString(inputRec.content);
+      const isOverwrite = inputRec.Overwrite === true;
+      if (acc.editCount === 1 && !isOverwrite) {
+        acc.wasCreated = true;
+      }
+      if (content !== undefined) {
+        acc.lastNewText = content;
+        acc.wasDeleted = false;
+      }
+      continue;
+    }
+
+    const rawUnified = asString(detail.unifiedDiff) ?? asString(detail.diff);
+    const oldStr = asString(detail.oldString);
+    const newStr = asString(detail.newString);
+
+    if (!rawUnified && !oldStr && newStr) {
+      if (acc.editCount === 1) acc.wasCreated = true;
+      acc.lastNewText = newStr;
+      acc.wasDeleted = false;
+      continue;
+    }
+
+    if (!rawUnified && oldStr && detail.newString === "") {
+      if (!acc.hasFirstOld) {
+        acc.firstOldText = oldStr;
+        acc.hasFirstOld = true;
+      }
+      acc.lastNewText = "";
+      acc.wasDeleted = true;
+      continue;
+    }
+
+    if (oldStr !== undefined || newStr !== undefined) {
+      if (!acc.hasFirstOld && oldStr !== undefined) {
+        acc.firstOldText = oldStr;
+        acc.hasFirstOld = true;
+      }
+      if (newStr !== undefined) {
+        acc.lastNewText = newStr;
+        acc.wasDeleted = false;
+      }
+    }
+    if (rawUnified) {
+      acc.unifiedChunks.push(rawUnified);
+    }
+  }
+
+  const results: TrailFileChange[] = [];
+  for (const acc of byPath.values()) {
+    const { basename, subpath } = splitPathForDisplay(acc.filePath);
+    const language = languageFromPath(acc.filePath);
+
+    if (acc.wasCreated && !acc.wasDeleted && acc.lastNewText !== undefined) {
+      const lineCount = countNonEmptyLines(acc.lastNewText);
+      results.push({
+        filePath: acc.filePath,
+        basename,
+        subpath,
+        kind: "create",
+        editCount: acc.editCount,
+        language,
+        isNewFile: true,
+        fileBadge: lineCount > 0 ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}` : "new",
+        code: acc.lastNewText,
+      });
+      continue;
+    }
+
+    if (acc.hasFirstOld && acc.lastNewText !== undefined) {
+      const computed = computeLineDiff(acc.firstOldText ?? "", acc.lastNewText);
+      results.push({
+        filePath: acc.filePath,
+        basename,
+        subpath,
+        kind: acc.wasDeleted ? "delete" : "edit",
+        editCount: acc.editCount,
+        language,
+        diff: computed.unifiedText || undefined,
+        diffLines: computed.lines.length > 0 ? computed.lines : undefined,
+        diffAdded: computed.added,
+        diffRemoved: computed.removed,
+      });
+      continue;
+    }
+
+    if (acc.unifiedChunks.length > 0) {
+      const combined = acc.unifiedChunks.join("\n");
+      const parsed = parseUnifiedDiffToStructured(combined);
+      results.push({
+        filePath: acc.filePath,
+        basename,
+        subpath,
+        kind: "edit",
+        editCount: acc.editCount,
+        language,
+        diff: parsed.unifiedText,
+        diffLines: parsed.lines.length > 0 ? parsed.lines : undefined,
+        diffAdded: parsed.added,
+        diffRemoved: parsed.removed,
+      });
+      continue;
+    }
+
+    if (acc.lastNewText !== undefined) {
+      const lineCount = countNonEmptyLines(acc.lastNewText);
+      results.push({
+        filePath: acc.filePath,
+        basename,
+        subpath,
+        kind: "write",
+        editCount: acc.editCount,
+        language,
+        fileBadge: lineCount > 0 ? `${lineCount} ${lineCount === 1 ? "line" : "lines"}` : undefined,
+        code: acc.lastNewText,
+      });
+    }
+  }
+
+  return results;
+}
+
+const NOTABLE_DURATION_MS = 3000;
+
+/**
+ * Only surfaces notable durations (>= 3s) on individual tool rows so trivial
+ * millisecond timings don't add visual clutter.
+ */
 export function formatDuration(ms?: number): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return undefined;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < NOTABLE_DURATION_MS) {
+    return undefined;
+  }
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export interface StepTrailTiming {
+  startedAtMs?: number;
+  durationMs?: number;
+}
+
+/**
+ * Computes overall wall-clock / tool elapsed timing for a StepTrail group.
+ * Uses earliest entry timestamp to exact sealed `endedAt` (when provided by projection)
+ * or latest finish timestamp, falling back to summed `detail.durationMs`.
+ */
+export function computeStepTrailTiming(
+  entries: readonly StepTrailEntry[],
+  endedAt?: number,
+): StepTrailTiming {
+  let minStart = Infinity;
+  let maxEnd = 0;
+  let sumToolDurationMs = 0;
+
+  for (const entry of entries) {
+    const detail = asRecord(entry.data.detail);
+    const dur =
+      typeof detail?.durationMs === "number" && Number.isFinite(detail.durationMs) && detail.durationMs > 0
+        ? detail.durationMs
+        : typeof detail?.durationSeconds === "number" &&
+            Number.isFinite(detail.durationSeconds) &&
+            detail.durationSeconds > 0
+          ? detail.durationSeconds * 1000
+          : 0;
+    sumToolDurationMs += dur;
+
+    const ts = typeof entry.timestamp === "number" && Number.isFinite(entry.timestamp) && entry.timestamp > 0
+      ? entry.timestamp
+      : 0;
+    if (ts > 0) {
+      if (ts < minStart) minStart = ts;
+      const end = ts + dur;
+      if (end > maxEnd) maxEnd = end;
+    }
+  }
+
+  if (typeof endedAt === "number" && Number.isFinite(endedAt) && endedAt > maxEnd) {
+    maxEnd = endedAt;
+  }
+
+  const startedAtMs = minStart !== Infinity ? minStart : undefined;
+  const wallSpan = startedAtMs !== undefined && maxEnd >= startedAtMs ? maxEnd - startedAtMs : 0;
+  const total = Math.max(wallSpan, sumToolDurationMs);
+  return {
+    startedAtMs,
+    durationMs: total >= 1000 ? total : undefined,
+  };
+}
+
+/** Formats StepTrail overall elapsed duration cleanly (`4.2s`, `28s`, `1m 14s`). */
+export function formatStepTrailDuration(ms?: number): string | undefined {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1000) {
+    return undefined;
+  }
+  const sec = ms / 1000;
+  if (sec < 10) return `${sec.toFixed(1)}s`;
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }

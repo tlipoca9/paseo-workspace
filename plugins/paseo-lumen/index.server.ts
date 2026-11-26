@@ -3,6 +3,27 @@ import { stat } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { revealPathRpc } from "./shared/file-rpc";
+import {
+  BTW_SETTINGS_DEFAULTS,
+  btwAskRpc,
+  btwCancelRpc,
+  btwClearRpc,
+  btwGetStateRpc,
+  btwListModelsRpc,
+  btwSettingsDefinition,
+  btwSubscribe,
+} from "./shared/btw-contracts";
+import {
+  cancelBtwTurn,
+  clearBtwSession,
+  getBtwSettings,
+  listAvailableBtwCatalog,
+  reapOrphansOnce,
+  shutdownBtwRunner,
+  startBtwQuestion,
+  updateBtwSettings,
+} from "./server/btw-runner";
+import { snapshotForAgent, subscribeAgentSnapshot } from "./server/btw-store";
 
 function stripSelector(path: string): string {
   const trimmed = path.trim();
@@ -35,6 +56,17 @@ function revealWithShell(target: string, isDirectory: boolean): void {
 }
 
 export default function contribute(server: PluginServerContext) {
+  const settingsHandle = server.registerSettings(btwSettingsDefinition);
+  const applySettings = (state: { status: string; values?: typeof BTW_SETTINGS_DEFAULTS }) => {
+    if (state.status === "ready" && state.values) {
+      updateBtwSettings(state.values);
+    } else {
+      updateBtwSettings(BTW_SETTINGS_DEFAULTS);
+    }
+  };
+  void settingsHandle.read().then(applySettings).catch(() => {});
+  const unsubscribeSettings = settingsHandle.subscribe((state) => applySettings(state));
+
   server.handle(revealPathRpc, async (input) => {
     const requested = stripSelector(input.path);
     if (!requested) return { revealed: null, error: "No path" };
@@ -52,5 +84,47 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  return () => {};
+  server.handle(btwAskRpc, (input, { paseo }) => {
+    return startBtwQuestion({
+      paseo,
+      agentId: input.agentId,
+      question: input.question,
+      mode: input.mode,
+      target: input.target,
+      history: input.history,
+    });
+  });
+
+  server.handle(btwGetStateRpc, (input, { paseo }) => {
+    reapOrphansOnce(paseo);
+    return snapshotForAgent(input.agentId, getBtwSettings().defaultMode);
+  });
+
+  server.handle(btwCancelRpc, async (input, { paseo }) => {
+    return cancelBtwTurn(paseo, input.agentId);
+  });
+
+  server.handle(btwClearRpc, async (input, { paseo }) => {
+    return clearBtwSession(paseo, input.agentId);
+  });
+
+  server.handle(btwListModelsRpc, async (_input, { paseo }) => {
+    return listAvailableBtwCatalog(paseo);
+  });
+
+  server.handle(btwSubscribe, (input, { push, signal, paseo }) => {
+    reapOrphansOnce(paseo);
+    const send = (snapshot: ReturnType<typeof snapshotForAgent>) => {
+      if (signal.aborted) return;
+      void push(snapshot).catch(() => {});
+    };
+    send(snapshotForAgent(input.agentId, getBtwSettings().defaultMode));
+    const unsub = subscribeAgentSnapshot(input.agentId, send);
+    signal.addEventListener("abort", () => unsub(), { once: true });
+  });
+
+  return () => {
+    unsubscribeSettings();
+    shutdownBtwRunner();
+  };
 }

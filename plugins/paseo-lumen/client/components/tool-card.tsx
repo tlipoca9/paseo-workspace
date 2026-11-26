@@ -171,14 +171,22 @@ interface ToolCardProps {
   tool: NormalizedToolCall;
   tokens: LumenTokens;
   geminiStyle?: boolean;
+  /** Suppresses red alarm styling for intermediate failures inside a StepTrail. */
+  quietFailure?: boolean;
+  /** Lighter visual weight for read-only exploration calls inside a StepTrail. */
+  subtle?: boolean;
   onRevealPath?: (path: string) => void;
+  onAskBtw?: (quote: string, mode: "fast" | "inspect") => void;
 }
 
 export const ToolCard = memo(function ToolCard({
   tool,
   tokens,
   geminiStyle = false,
+  quietFailure = false,
+  subtle = false,
   onRevealPath,
+  onAskBtw,
 }: ToolCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -208,9 +216,26 @@ export const ToolCard = memo(function ToolCard({
 
   const tone = toneForCategory(tool.category, tokens);
   const durationLabel = formatDuration(tool.durationMs);
+  const isSlowDuration = typeof tool.durationMs === "number" && tool.durationMs >= 15_000;
   const isRunning = tool.status === "running";
   const isFailed = tool.status === "failed";
   const isMonoTarget = tool.category === "shell" || tool.category === "git";
+
+  const handleDiagnoseBtw = useCallback(() => {
+    if (!onAskBtw) return;
+    const parts: string[] = [];
+    if (tool.command) parts.push(`Command: ${tool.command}`);
+    else parts.push(`${tool.verb} ${tool.target}`);
+    if (typeof tool.exitCode === "number" && tool.exitCode !== 0) {
+      parts.push(`Exit code: ${tool.exitCode}`);
+    }
+    if (tool.error) parts.push(`Error:\n${tool.error.slice(0, 1200)}`);
+    if (tool.output?.trim()) {
+      const tail = tool.output.trim().slice(-1400);
+      parts.push(`Output tail:\n${tail}`);
+    }
+    onAskBtw(parts.join("\n\n"), "inspect");
+  }, [onAskBtw, tool.command, tool.error, tool.exitCode, tool.output, tool.target, tool.verb]);
 
   const hoverVars = useMemo(
     () =>
@@ -350,13 +375,15 @@ export const ToolCard = memo(function ToolCard({
     );
   }
 
-  const cardBorder = isFailed
+  const loudFailed = isFailed && !quietFailure;
+  const cardBorder = loudFailed
     ? tokens.dangerBorder
     : isRunning
       ? geminiStyle
         ? tokens.geminiBorder
         : tokens.accentBorder
       : tokens.borderSubtle;
+  const cardSurface = subtle && !isRunning ? tokens.surfaceRaised : tokens.surface1;
 
   const revealTarget =
     tool.filePath && onRevealPath ? () => onRevealPath(tool.filePath!) : undefined;
@@ -368,7 +395,7 @@ export const ToolCard = memo(function ToolCard({
         borderRadius: 9,
         borderWidth: 1,
         borderColor: cardBorder,
-        backgroundColor: tokens.surface1,
+        backgroundColor: cardSurface,
         overflow: "hidden",
       }}
       {...(isWeb ? ({ className: "lumen-contain" } as object) : {})}
@@ -386,12 +413,12 @@ export const ToolCard = memo(function ToolCard({
             justifyContent: "space-between",
             gap: 8,
             paddingHorizontal: 10,
-            paddingVertical: 7,
+            paddingVertical: subtle && !isRunning ? 5.5 : 7,
             backgroundColor: isRunning
               ? geminiStyle
                 ? tokens.geminiSurface
                 : tokens.accentBg
-              : tokens.surface1,
+              : cardSurface,
           },
           hoverVars as object,
         ]}
@@ -405,15 +432,16 @@ export const ToolCard = memo(function ToolCard({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
           <View
             style={{
-              width: 22,
-              height: 22,
+              width: subtle && !isRunning ? 20 : 22,
+              height: subtle && !isRunning ? 20 : 22,
               borderRadius: 6,
-              backgroundColor: tone.bg,
+              backgroundColor: subtle && !isRunning ? tokens.surfaceRaised : tone.bg,
               borderWidth: 1,
-              borderColor: tone.border,
+              borderColor: subtle && !isRunning ? tokens.borderSubtle : tone.border,
               alignItems: "center",
               justifyContent: "center",
               flexShrink: 0,
+              opacity: subtle && !isRunning ? 0.85 : 1,
             }}
           >
             <CategoryIcon category={tool.category} color={tone.fg} />
@@ -425,7 +453,7 @@ export const ToolCard = memo(function ToolCard({
               fontSize: 11.5,
               fontWeight: "500",
               fontFamily: tokens.fontUi,
-              color: tokens.foregroundMuted,
+              color: subtle && !isRunning ? tokens.foregroundSubtle : tokens.foregroundMuted,
               flexShrink: 0,
             }}
           >
@@ -436,10 +464,10 @@ export const ToolCard = memo(function ToolCard({
             numberOfLines={1}
             ellipsizeMode="tail"
             style={{
-              fontSize: isMonoTarget ? 12 : 12.5,
-              fontWeight: isMonoTarget ? "500" : "600",
+              fontSize: isMonoTarget ? 12 : subtle && !isRunning ? 12 : 12.5,
+              fontWeight: isMonoTarget || (subtle && !isRunning) ? "500" : "600",
               fontFamily: isMonoTarget ? tokens.fontMono : tokens.fontUi,
-              color: tokens.foreground,
+              color: subtle && !isRunning ? tokens.foregroundMuted : tokens.foreground,
               flexShrink: 1,
               minWidth: 0,
             }}
@@ -477,6 +505,24 @@ export const ToolCard = memo(function ToolCard({
               }}
             >
               {tool.lineRangeLabel}
+            </Text>
+          ) : null}
+
+          {tool.fileBadge ? (
+            <Text
+              style={{
+                fontSize: 10.5,
+                fontWeight: tool.isNewFile ? "600" : "500",
+                fontFamily: tokens.fontMono,
+                color: tool.isNewFile ? tokens.diffAddFg : tokens.foregroundSubtle,
+                paddingHorizontal: 5.5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: tool.isNewFile ? tokens.diffAddBg : tokens.surfaceRaised,
+                flexShrink: 0,
+              }}
+            >
+              {tool.fileBadge}
             </Text>
           ) : null}
 
@@ -554,21 +600,43 @@ export const ToolCard = memo(function ToolCard({
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 0 }}>
+          {tool.positiveOutcome ? (
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1.5,
+                borderRadius: 5,
+                backgroundColor: tokens.successBg,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: "600",
+                  fontFamily: tokens.fontMono,
+                  color: tokens.diffAddFg,
+                }}
+              >
+                ✓ {tool.positiveOutcome}
+              </Text>
+            </View>
+          ) : null}
+
           {typeof tool.exitCode === "number" && tool.exitCode !== 0 ? (
             <View
               style={{
                 paddingHorizontal: 5.5,
                 paddingVertical: 1.5,
                 borderRadius: 4,
-                backgroundColor: tokens.dangerBg,
+                backgroundColor: quietFailure ? tokens.surfaceRaised : tokens.dangerBg,
               }}
             >
               <Text
                 style={{
                   fontSize: 10,
-                  fontWeight: "600",
+                  fontWeight: quietFailure ? "500" : "600",
                   fontFamily: tokens.fontMono,
-                  color: tokens.danger,
+                  color: quietFailure ? tokens.foregroundSubtle : tokens.danger,
                 }}
               >
                 exit {tool.exitCode}
@@ -599,9 +667,9 @@ export const ToolCard = memo(function ToolCard({
             <Text
               style={{
                 fontSize: 10.5,
-                fontWeight: "600",
+                fontWeight: quietFailure ? "400" : "600",
                 fontFamily: tokens.fontUi,
-                color: tokens.danger,
+                color: quietFailure ? tokens.foregroundSubtle : tokens.danger,
               }}
             >
               failed
@@ -610,8 +678,9 @@ export const ToolCard = memo(function ToolCard({
             <Text
               style={{
                 fontSize: 10.5,
+                fontWeight: isSlowDuration ? "600" : "400",
                 fontFamily: tokens.fontMono,
-                color: tokens.foregroundSubtle,
+                color: isSlowDuration ? tokens.warning : tokens.foregroundSubtle,
               }}
             >
               {durationLabel}
@@ -713,7 +782,12 @@ export const ToolCard = memo(function ToolCard({
                     padding: 1,
                   }}
                 >
-                  <CodeBlock text={tool.output} language="plain" tokens={tokens} />
+                  <CodeBlock
+                    text={tool.output}
+                    language="plain"
+                    truncateMode="head-tail"
+                    tokens={tokens}
+                  />
                 </View>
               ) : !isRunning && !tool.error ? (
                 <View
@@ -745,17 +819,19 @@ export const ToolCard = memo(function ToolCard({
               text={tool.diff}
               language={tool.language}
               isDiff
+              diffLines={tool.diffLines}
               headerLabel={tool.filePath}
               onHeaderPress={revealTarget}
               tokens={tokens}
             />
           ) : null}
 
-          {/* Read / Write file code */}
+          {/* Read / Create / Write file code */}
           {!tool.diff && tool.code ? (
             <CodeBlock
               text={tool.code}
               language={tool.language}
+              isNewFile={tool.isNewFile}
               showLineNumbers
               startLine={tool.startLine ?? 1}
               headerLabel={tool.filePath}
@@ -1051,8 +1127,8 @@ export const ToolCard = memo(function ToolCard({
                 paddingVertical: 8,
                 borderRadius: 7,
                 borderWidth: 1,
-                borderColor: tokens.dangerBorder,
-                backgroundColor: tokens.dangerBg,
+                borderColor: quietFailure ? tokens.borderSubtle : tokens.dangerBorder,
+                backgroundColor: quietFailure ? tokens.surfaceRaised : tokens.dangerBg,
               }}
             >
               <Text
@@ -1061,11 +1137,43 @@ export const ToolCard = memo(function ToolCard({
                   fontSize: 11.5,
                   lineHeight: 17,
                   fontFamily: tokens.fontMono,
-                  color: tokens.danger,
+                  color: quietFailure ? tokens.foregroundMuted : tokens.danger,
                 }}
               >
                 {tool.error}
               </Text>
+            </View>
+          ) : null}
+
+          {/* One-click /btw Read-only diagnosis on failed steps */}
+          {onAskBtw && (isFailed || (typeof tool.exitCode === "number" && tool.exitCode !== 0)) ? (
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <Pressable
+                onPress={handleDiagnoseBtw}
+                style={[
+                  {
+                    paddingHorizontal: 8,
+                    paddingVertical: 3.5,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: tokens.geminiBorder,
+                    backgroundColor: tokens.geminiSurface,
+                  },
+                  hoverVars as object,
+                ]}
+                {...(isWeb ? ({ className: "lumen-copy-btn" } as object) : {})}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "500",
+                    fontFamily: tokens.fontUi,
+                    color: tokens.starBlue,
+                  }}
+                >
+                  ✦ Diagnose with /btw
+                </Text>
+              </Pressable>
             </View>
           ) : null}
         </View>

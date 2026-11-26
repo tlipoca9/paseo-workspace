@@ -2,9 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildStepTrailPresentation,
+  buildTrailFileChanges,
   buildUnifiedDiffFromStrings,
+  computeStepTrailTiming,
   countDiffChanges,
+  detectPositiveShellOutcome,
   extractReasoningPreview,
+  formatDuration,
+  formatShellDisplayCommand,
+  formatStepTrailDuration,
   isGroupableToolCall,
   normalizeToolCall,
   splitPathForDisplay,
@@ -23,7 +29,26 @@ test("isGroupableToolCall excludes subagent notifications and active retry/quota
   assert.equal(isGroupableToolCall({ name: "codex_retry", status: "running" }), false);
 });
 
-test("normalizeToolCall handles shell, git, read, edit, search, fetch, sub_agent, and MCP", () => {
+test("formatShellDisplayCommand strips leading cd prefix and surfaces directory hint", () => {
+  const res = formatShellDisplayCommand(
+    "cd /Users/dev/workspace/plugins/paseo-lumen && npm run typecheck && npm test",
+  );
+  assert.equal(res.display, "npm run typecheck && npm test");
+  assert.equal(res.cdHint, "paseo-lumen");
+
+  const gitRes = normalizeToolCall({
+    name: "run_command",
+    status: "completed",
+    detail: { type: "shell", command: 'cd "/repo/paseo" && git status --short' },
+  });
+  assert.equal(gitRes.category, "git");
+  assert.equal(gitRes.verb, "Git");
+  assert.equal(gitRes.target, "$ git status --short");
+  assert.equal(gitRes.subpath, "paseo");
+  assert.equal(gitRes.command, 'cd "/repo/paseo" && git status --short');
+});
+
+test("normalizeToolCall computes compact real diffs, Create, Delete, and all tool variants", () => {
   const gitCall = normalizeToolCall({
     name: "bash",
     status: "completed",
@@ -51,19 +76,57 @@ test("normalizeToolCall handles shell, git, read, edit, search, fetch, sub_agent
   assert.equal(readCall.lineRangeLabel, "L10–59");
   assert.equal(readCall.language, "typescript");
 
+  // Full-file oldString/newString edit produces real hunk-folded diff instead of full replacement
+  const beforeLines = Array.from({ length: 40 }, (_, i) => `const line${i} = ${i};`);
+  const afterLines = [...beforeLines];
+  afterLines[20] = "const line20 = 999;";
   const editCall = normalizeToolCall({
     name: "edit_file",
     status: "completed",
     detail: {
       type: "edit",
       filePath: "src/app.ts",
-      oldString: "const a = 1;\nconst b = 2;",
-      newString: "const a = 10;",
+      oldString: beforeLines.join("\n"),
+      newString: afterLines.join("\n"),
     },
   });
   assert.equal(editCall.category, "edit");
+  assert.equal(editCall.verb, "Edit");
   assert.equal(editCall.diffAdded, 1);
-  assert.equal(editCall.diffRemoved, 2);
+  assert.equal(editCall.diffRemoved, 1);
+  assert.ok(editCall.diffLines && editCall.diffLines.length < 15);
+
+  // Antigravity new file via edit with no oldString classifies cleanly as Create (with new file badge, not diff +N)
+  const createCall = normalizeToolCall({
+    name: "edit_file",
+    status: "completed",
+    detail: {
+      type: "edit",
+      filePath: "src/new-helper.ts",
+      newString: "export const a = 1;\nexport const b = 2;\n",
+    },
+  });
+  assert.equal(createCall.category, "write");
+  assert.equal(createCall.verb, "Create");
+  assert.equal(createCall.code, "export const a = 1;\nexport const b = 2;\n");
+  assert.equal(createCall.diff, undefined);
+  assert.equal(createCall.isNewFile, true);
+  assert.equal(createCall.fileBadge, "new · 2 lines");
+  assert.equal(createCall.diffAdded, undefined);
+
+  // Delete via edit with empty newString
+  const deleteCall = normalizeToolCall({
+    name: "edit_file",
+    status: "completed",
+    detail: {
+      type: "edit",
+      filePath: "src/obsolete.ts",
+      oldString: "export const dead = true;\n",
+      newString: "",
+    },
+  });
+  assert.equal(deleteCall.verb, "Delete");
+  assert.equal(deleteCall.diffRemoved, 1);
 
   const searchCall = normalizeToolCall({
     name: "grep",
@@ -112,7 +175,7 @@ test("normalizeToolCall handles shell, git, read, edit, search, fetch, sub_agent
   assert.equal(mcpCall.output, "diff content");
 });
 
-test("buildStepTrailPresentation reflects Gemini-chan active/idle states and failure counts", () => {
+test("buildStepTrailPresentation keeps summaries minimal, tracks touched files, and silences intermediate failures", () => {
   const entries = [
     summarizeTrailEntry({
       id: "1",
@@ -126,6 +189,17 @@ test("buildStepTrailPresentation reflects Gemini-chan active/idle states and fai
       sourceId: "s2",
       kind: "lumen-tool-call",
       timestamp: 2,
+      data: {
+        name: "edit_file",
+        status: "completed",
+        detail: { type: "edit", filePath: "/repo/client/model.ts" },
+      },
+    }),
+    summarizeTrailEntry({
+      id: "3",
+      sourceId: "s3",
+      kind: "lumen-tool-call",
+      timestamp: 3,
       data: { name: "grep", status: "running", detail: { type: "search", query: "foo" } },
     }),
   ];
@@ -136,26 +210,27 @@ test("buildStepTrailPresentation reflects Gemini-chan active/idle states and fai
     agentRunning: true,
     seed: "s1",
   });
-  assert.equal(active.count, 2);
+  assert.equal(active.count, 3);
   assert.equal(active.unit, "steps");
-  assert.equal(active.categories, "1 thought · 1 search");
   assert.equal(active.isActive, true);
   assert.equal(active.mascotMode, "gemini-active");
   assert.deepEqual(active.statuses, [{ kind: "running", count: 1 }]);
   assert.match(active.headline, /\.\.\.$/);
 
-  const idle = buildStepTrailPresentation({
+  const idleWithFailed = buildStepTrailPresentation({
     entries: [
-      { id: "1", sourceId: "s1", kind: "lumen-tool-call", toolKind: "edit", status: "failed" },
+      { id: "1", sourceId: "s1", kind: "lumen-tool-call", toolKind: "read", status: "failed" },
+      { id: "2", sourceId: "s2", kind: "lumen-tool-call", toolKind: "edit", status: "completed" },
     ],
     actor: "Gemini",
     isTail: false,
     agentRunning: false,
     seed: "s1",
   });
-  assert.equal(idle.isActive, false);
-  assert.equal(idle.mascotMode, "gemini-idle");
-  assert.deepEqual(idle.statuses, [{ kind: "failed", count: 1 }]);
+  assert.equal(idleWithFailed.isActive, false);
+  assert.equal(idleWithFailed.mascotMode, "gemini-idle");
+  // Intermediate failures are intentionally silent in the StepTrail header
+  assert.deepEqual(idleWithFailed.statuses, []);
 });
 
 test("helpers format paths, diffs, and reasoning previews cleanly", () => {
@@ -168,4 +243,137 @@ test("helpers format paths, diffs, and reasoning previews cleanly", () => {
   const preview = extractReasoningPreview("## **Plan**\n\nCheck `strategy-web.tsx` first.");
   assert.equal(preview.excerpt, "Plan");
   assert.equal(preview.paragraphs.length, 2);
+
+  // Duration noise reduction: hide fast calls (<3s), surface slow calls (>=3s)
+  assert.equal(formatDuration(120), undefined);
+  assert.equal(formatDuration(2999), undefined);
+  assert.equal(formatDuration(4200), "4.2s");
+  assert.equal(formatDuration(72_000), "1m 12s");
+});
+
+test("detectPositiveShellOutcome extracts test, typecheck, and reload wins while ignoring failures", () => {
+  assert.equal(
+    detectPositiveShellOutcome("npm test", "ℹ tests 19\nℹ pass 19\nℹ fail 0", 0),
+    "19 passed",
+  );
+  assert.equal(
+    detectPositiveShellOutcome("npx vitest run", "Test Files  3 passed (3)\n     Tests  11 passed (11)", 0),
+    "11 passed",
+  );
+  assert.equal(
+    detectPositiveShellOutcome("npm run typecheck", "", 0),
+    "typecheck ok",
+  );
+  assert.equal(
+    detectPositiveShellOutcome("paseo plugin reload paseo-lumen", "[paseo] Plugin ready", 0),
+    "reloaded",
+  );
+  assert.equal(
+    detectPositiveShellOutcome("npm test", "ℹ pass 18\nℹ fail 1", 1),
+    undefined,
+  );
+  assert.equal(detectPositiveShellOutcome("ls -la", "file.ts", 0), undefined);
+});
+
+test("buildTrailFileChanges collapses repeated edits to one file into a clean net diff", () => {
+  const v0 = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+  const v1 = "const a = 10;\nconst b = 2;\nconst c = 3;\n";
+  const v2 = "const a = 10;\nconst b = 2;\nconst c = 30;\n";
+
+  const changes = buildTrailFileChanges([
+    {
+      id: "1",
+      sourceId: "s1",
+      kind: "lumen-tool-call",
+      timestamp: 1,
+      data: {
+        name: "edit_file",
+        status: "completed",
+        detail: { type: "edit", filePath: "/repo/a.ts", oldString: v0, newString: v1 },
+      },
+    },
+    {
+      id: "2",
+      sourceId: "s2",
+      kind: "lumen-tool-call",
+      timestamp: 2,
+      data: {
+        name: "edit_file",
+        status: "completed",
+        detail: { type: "edit", filePath: "/repo/a.ts", oldString: v1, newString: v2 },
+      },
+    },
+    {
+      id: "3",
+      sourceId: "s3",
+      kind: "lumen-tool-call",
+      timestamp: 3,
+      data: {
+        name: "edit_file",
+        status: "completed",
+        detail: { type: "edit", filePath: "/repo/new.ts", newString: "export const x = 1;\n" },
+      },
+    },
+    {
+      id: "4",
+      sourceId: "s4",
+      kind: "lumen-tool-call",
+      timestamp: 4,
+      data: {
+        name: "edit_file",
+        status: "completed",
+        detail: {
+          type: "edit",
+          filePath: "/repo/new.ts",
+          oldString: "export const x = 1;\n",
+          newString: "export const x = 2;\nexport const y = 3;\n",
+        },
+      },
+    },
+  ]);
+
+  assert.equal(changes.length, 2);
+  assert.equal(changes[0]?.basename, "a.ts");
+  assert.equal(changes[0]?.kind, "edit");
+  assert.equal(changes[0]?.editCount, 2);
+  assert.equal(changes[0]?.diffAdded, 2);
+  assert.equal(changes[0]?.diffRemoved, 2);
+
+  // File created and then edited inside the same trail stays a clean Create with final content
+  assert.equal(changes[1]?.basename, "new.ts");
+  assert.equal(changes[1]?.kind, "create");
+  assert.equal(changes[1]?.editCount, 2);
+  assert.equal(changes[1]?.isNewFile, true);
+  assert.equal(changes[1]?.fileBadge, "new · 2 lines");
+  assert.equal(changes[1]?.code, "export const x = 2;\nexport const y = 3;\n");
+});
+
+test("computeStepTrailTiming and formatStepTrailDuration report overall trail elapsed time", () => {
+  const timing = computeStepTrailTiming([
+    { id: "1", sourceId: "s1", kind: "lumen-reasoning", timestamp: 1000, data: {} },
+    {
+      id: "2",
+      sourceId: "s2",
+      kind: "lumen-tool-call",
+      timestamp: 15_000,
+      data: { detail: { type: "shell", durationMs: 4200 } },
+    },
+  ]);
+  assert.equal(timing.startedAtMs, 1000);
+  // 15_000 + 4_200 - 1_000 = 18_200ms
+  assert.equal(timing.durationMs, 18_200);
+  assert.equal(formatStepTrailDuration(timing.durationMs), "18s");
+  assert.equal(formatStepTrailDuration(4200), "4.2s");
+  assert.equal(formatStepTrailDuration(74_000), "1m 14s");
+  assert.equal(formatStepTrailDuration(120_000), "2m");
+  assert.equal(formatStepTrailDuration(800), undefined);
+
+  // Exact sealed endedAt computes wall-clock duration even for a 1-step trail without detail.durationMs
+  const singleSealed = computeStepTrailTiming(
+    [{ id: "1", sourceId: "s1", kind: "lumen-tool-call", timestamp: 10_000, data: {} }],
+    19_500,
+  );
+  assert.equal(singleSealed.startedAtMs, 10_000);
+  assert.equal(singleSealed.durationMs, 9_500);
+  assert.equal(formatStepTrailDuration(singleSealed.durationMs), "9.5s");
 });

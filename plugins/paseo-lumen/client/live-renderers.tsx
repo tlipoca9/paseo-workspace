@@ -1,11 +1,14 @@
-import React, { memo, useCallback, useMemo } from "react";
-import { View } from "react-native";
+import React, { memo, useCallback, useEffect, useMemo } from "react";
+import { Platform, View } from "react-native";
 import { useAgent, useRpc } from "@getpaseo/plugin/client";
 import { useRevealedText } from "@getpaseo/plugin/client/react-native";
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { revealPathRpc } from "../shared/file-rpc";
+import { reportObservedAgentId, requestBtwWithQuote } from "./btw-controller";
 import { isGeminiActor } from "./mascot-assets";
 import {
+  classifyEntryToolKind,
+  computeStepTrailTiming,
   normalizeToolCall,
   summarizeTrailEntry,
   type LiveReasoningPayload,
@@ -13,6 +16,7 @@ import {
   type StepTrailPayload,
 } from "./model";
 import { getLumenTokens, type LumenTokens } from "./theme";
+import { FileChangesView } from "./components/file-changes-view";
 import { ReasoningCard } from "./components/reasoning-card";
 import { StepTrailCard } from "./components/step-trail";
 import { ToolCard } from "./components/tool-card";
@@ -29,6 +33,9 @@ function resolveAgentPersonaName(provider?: string | null, model?: string | null
 }
 
 function useAgentPersonaName(agentId: string): string {
+  useEffect(() => {
+    reportObservedAgentId(agentId);
+  }, [agentId]);
   return (
     useAgent(agentId, (agent) => resolveAgentPersonaName(agent.provider, agent.model)) ?? "AI"
   );
@@ -39,11 +46,13 @@ const ToolCallBody = memo(function ToolCallBody({
   data,
   tokens,
   geminiStyle,
+  inTrail = false,
 }: {
   agentId: string;
   data: LiveToolCallPayload;
   tokens: LumenTokens;
   geminiStyle: boolean;
+  inTrail?: boolean;
 }) {
   const revealPath = useRpc(revealPathRpc);
   const cwd = useAgent(agentId, (agent) => agent.cwd);
@@ -56,12 +65,27 @@ const ToolCallBody = memo(function ToolCallBody({
     [cwd, revealPath],
   );
 
+  const handleAskBtw = useCallback(
+    (quote: string, mode: "fast" | "inspect") => {
+      requestBtwWithQuote({ agentId, quote, mode: mode === "inspect" ? "plan" : "chat-only" });
+    },
+    [agentId],
+  );
+
   return (
     <ToolCard
       tool={normalized}
       tokens={tokens}
       geminiStyle={geminiStyle}
+      quietFailure={inTrail}
+      subtle={
+        inTrail &&
+        (normalized.category === "read" ||
+          normalized.category === "search" ||
+          normalized.category === "fetch")
+      }
       onRevealPath={handleRevealPath}
+      onAskBtw={handleAskBtw}
     />
   );
 });
@@ -98,7 +122,10 @@ const LiveToolCallRendererMemo = memo(function LiveToolCallRendererMemo({
   const tokens = getLumenTokens(theme.colors);
   const actor = useAgentPersonaName(agentId);
   return (
-    <View style={{ marginVertical: 3 }}>
+    <View
+      style={{ marginVertical: 3 }}
+      {...(Platform.OS === "web" ? ({ dataSet: { lumenAgentId: agentId } } as object) : {})}
+    >
       <ToolCallBody
         agentId={agentId}
         data={item.data}
@@ -122,7 +149,10 @@ const LiveReasoningRendererMemo = memo(function LiveReasoningRendererMemo({
   const tokens = getLumenTokens(theme.colors);
   const actor = useAgentPersonaName(agentId);
   return (
-    <View style={{ marginVertical: 3 }}>
+    <View
+      style={{ marginVertical: 3 }}
+      {...(Platform.OS === "web" ? ({ dataSet: { lumenAgentId: agentId } } as object) : {})}
+    >
       <ReasoningBody data={item.data} tokens={tokens} actor={actor} standalone />
     </View>
   );
@@ -141,10 +171,45 @@ const LiveStepTrailRendererMemo = memo(function LiveStepTrailRendererMemo({
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   const geminiStyle = isGeminiActor(actor);
+  const revealPath = useRpc(revealPathRpc);
+  const cwd = useAgent(agentId, (agent) => agent.cwd);
 
   const entries = item.data.entries;
   const trailAnchorId = entries[0]?.sourceId ?? entries[0]?.id ?? item.data.groupKey;
   const summaries = useMemo(() => entries.map(summarizeTrailEntry), [entries]);
+  const timing = useMemo(
+    () => computeStepTrailTiming(entries, item.data.endedAt),
+    [entries, item.data.endedAt],
+  );
+
+  const fileCount = useMemo(() => {
+    const paths = new Set<string>();
+    for (const entry of entries) {
+      if (entry.kind !== "lumen-tool-call") continue;
+      const status = typeof entry.data.status === "string" ? entry.data.status.toLowerCase() : "";
+      if (status === "failed" || status === "error" || status === "canceled" || status === "cancelled") {
+        continue;
+      }
+      const kind = classifyEntryToolKind(entry);
+      if (kind !== "edit" && kind !== "write") continue;
+      const detail = entry.data.detail as Record<string, unknown> | undefined;
+      const input = detail?.input as Record<string, unknown> | undefined;
+      const fp =
+        (typeof detail?.filePath === "string" && detail.filePath) ||
+        (typeof input?.filePath === "string" && input.filePath) ||
+        (typeof input?.path === "string" && input.path) ||
+        "";
+      if (fp) paths.add(fp);
+    }
+    return paths.size;
+  }, [entries]);
+
+  const handleRevealPath = useCallback(
+    (path: string) => {
+      void revealPath({ cwd: cwd ?? "", path }).catch(() => {});
+    },
+    [cwd, revealPath],
+  );
 
   const renderEntry = useCallback(
     (index: number): React.ReactNode => {
@@ -165,22 +230,36 @@ const LiveStepTrailRendererMemo = memo(function LiveStepTrailRendererMemo({
           data={entry.data as unknown as LiveToolCallPayload}
           tokens={tokens}
           geminiStyle={geminiStyle}
+          inTrail
         />
       );
     },
     [entries, agentId, tokens, actor, geminiStyle],
   );
 
+  const renderFilesView = useCallback(
+    () => (
+      <FileChangesView entries={entries} tokens={tokens} onRevealPath={handleRevealPath} />
+    ),
+    [entries, tokens, handleRevealPath],
+  );
+
   return (
-    <StepTrailCard
-      entries={summaries}
-      actor={actor}
-      isTail={item.data.isTail === true}
-      agentRunning={agentRunning}
-      seed={trailAnchorId}
-      tokens={tokens}
-      renderEntry={renderEntry}
-    />
+    <View {...(Platform.OS === "web" ? ({ dataSet: { lumenAgentId: agentId } } as object) : {})}>
+      <StepTrailCard
+        entries={summaries}
+        actor={actor}
+        isTail={item.data.isTail === true}
+        agentRunning={agentRunning}
+        seed={trailAnchorId}
+        tokens={tokens}
+        startedAtMs={timing.startedAtMs}
+        totalDurationMs={timing.durationMs}
+        fileCount={fileCount}
+        renderEntry={renderEntry}
+        renderFilesView={renderFilesView}
+      />
+    </View>
   );
 });
 

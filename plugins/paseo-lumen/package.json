@@ -11,11 +11,12 @@
     "index.client.tsx",
     "index.server.ts",
     "client/",
+    "server/",
     "shared/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test client/*.test.ts"
+    "test": "node --test client/*.test.ts server/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.4",

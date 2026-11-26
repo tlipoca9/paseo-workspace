@@ -1,12 +1,25 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginComposerItemProps } from "@getpaseo/plugin/client";
 import { z } from "zod";
+import { createLumenBtwController } from "./client/btw-controller";
+import { LumenSettingsScreen } from "./client/components/btw-settings";
+import { LUMEN_THEMES } from "./client/lumen-themes";
 import { isGroupableToolCall } from "./client/model";
-import { installLumenStyles } from "./client/theme";
+import { getLumenTokens, installLumenStyles } from "./client/theme";
 import {
   LiveReasoningRenderer,
   LiveStepTrailRenderer,
   LiveToolCallRenderer,
 } from "./client/live-renderers";
+
+/**
+ * Zero-footprint composer observer that keeps Lumen's floating /btw overlay synced
+ * with Paseo's live theme even in conversations with no timeline items yet.
+ * Returning `null` measures 0px width in `PluginToolbarSlot`, reserving zero gap.
+ */
+function LumenThemeSyncItem({ theme }: PluginComposerItemProps) {
+  getLumenTokens(theme.colors);
+  return null;
+}
 
 type JsonValue = boolean | null | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -108,6 +121,7 @@ export default function contribute(client: PluginClientContext) {
     schema: z.object({
       groupKey: z.string(),
       isTail: z.boolean().optional(),
+      endedAt: z.number().optional(),
       entries: z.array(
         z.object({
           id: z.string(),
@@ -121,7 +135,27 @@ export default function contribute(client: PluginClientContext) {
     Component: LiveStepTrailRenderer,
   });
 
+  const removeThemes = LUMEN_THEMES.map((theme) => client.addTheme(theme));
+
+  const removeThemeSync = client.addComposerItem({
+    id: "lumen-theme-sync",
+    Component: LumenThemeSyncItem,
+  });
+
+  const removeSettings = client.addSettingsScreen({
+    id: "lumen-settings",
+    title: "Lumen",
+    icon: "Sparkles",
+    Component: LumenSettingsScreen,
+  });
+
+  const removeBtw = createLumenBtwController(client);
+
   return () => {
+    removeBtw();
+    removeSettings();
+    removeThemeSync();
+    for (const removeTheme of removeThemes) removeTheme();
     removeStyles();
     removeToolTransformer();
     removeReasoningTransformer();

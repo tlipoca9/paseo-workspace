@@ -1,7 +1,7 @@
 {
   "id": "paseo-lumen",
   "name": "Lumen",
-  "description": "Fast, cohesive Paseo UI polish layer featuring StepTrail, refined tool callouts, and editorial reasoning traces.",
+  "description": "Fast, cohesive Paseo UI polish layer featuring StepTrail, refined tool callouts, editorial reasoning traces, and non-blocking /btw side questions.",
   "requirements": {
     "paseo": ">=0.17.4"
   },

@@ -1,10 +1,14 @@
 import React, { memo, useCallback, useMemo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { copyText } from "@getpaseo/plugin/client/react-native";
+import type { StructuredDiffLine } from "../diff";
 import type { LumenTokens } from "../theme";
 
 const isWeb = Platform.OS === "web";
 const DEFAULT_MAX_LINES = 100;
+const HEAD_TAIL_LIMIT = 80;
+const HEAD_PREVIEW_LINES = 14;
+const TAIL_PREVIEW_LINES = 60;
 
 const KEYWORDS = new Set([
   "import",
@@ -128,6 +132,10 @@ interface CodeBlockProps {
   text: string;
   language?: string;
   isDiff?: boolean;
+  diffLines?: readonly StructuredDiffLine[];
+  /** Visual accent for newly created files so they read unmistakably as new code, not Read. */
+  isNewFile?: boolean;
+  truncateMode?: "head" | "head-tail";
   showLineNumbers?: boolean;
   startLine?: number;
   headerLabel?: string;
@@ -139,6 +147,9 @@ export const CodeBlock = memo(function CodeBlock({
   text,
   language,
   isDiff = false,
+  diffLines,
+  isNewFile = false,
+  truncateMode = "head",
   showLineNumbers = false,
   startLine = 1,
   headerLabel,
@@ -148,9 +159,32 @@ export const CodeBlock = memo(function CodeBlock({
   const [copied, setCopied] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
-  const lines = useMemo(() => text.replace(/\r?\n$/, "").split("\n"), [text]);
-  const truncated = !showAll && lines.length > DEFAULT_MAX_LINES;
-  const visibleLines = truncated ? lines.slice(0, DEFAULT_MAX_LINES) : lines;
+  const lines = useMemo(
+    () => (diffLines ? [] : text.replace(/\r?\n$/, "").split("\n")),
+    [diffLines, text],
+  );
+  const totalLines = diffLines ? diffLines.length : lines.length;
+  const useHeadTail = !diffLines && !isDiff && truncateMode === "head-tail";
+  const truncated =
+    !showAll && (useHeadTail ? totalLines > HEAD_TAIL_LIMIT : totalLines > DEFAULT_MAX_LINES);
+  const visibleDiffLines = diffLines
+    ? truncated
+      ? diffLines.slice(0, DEFAULT_MAX_LINES)
+      : diffLines
+    : null;
+  const headLines = !diffLines
+    ? truncated
+      ? useHeadTail
+        ? lines.slice(0, HEAD_PREVIEW_LINES)
+        : lines.slice(0, DEFAULT_MAX_LINES)
+      : lines
+    : [];
+  const tailLines =
+    !diffLines && truncated && useHeadTail ? lines.slice(lines.length - TAIL_PREVIEW_LINES) : [];
+  const hiddenMiddleCount =
+    !diffLines && truncated && useHeadTail
+      ? lines.length - HEAD_PREVIEW_LINES - TAIL_PREVIEW_LINES
+      : 0;
 
   const handleCopy = useCallback(() => {
     void copyText(text)
@@ -186,52 +220,76 @@ export const CodeBlock = memo(function CodeBlock({
           paddingVertical: 5,
           borderBottomWidth: 1,
           borderBottomColor: tokens.borderSubtle,
-          backgroundColor: tokens.surfaceRaised,
+          backgroundColor: isNewFile ? tokens.diffAddBg : tokens.surfaceRaised,
         }}
       >
-        {headerLabel ? (
-          onHeaderPress ? (
-            <Pressable onPress={onHeaderPress} style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+          {isNewFile ? (
+            <View
+              style={{
+                paddingHorizontal: 5.5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: tokens.diffAddWordBg,
+                flexShrink: 0,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: "600",
+                  fontFamily: tokens.fontMono,
+                  color: tokens.diffAddFg,
+                }}
+              >
+                new file
+              </Text>
+            </View>
+          ) : null}
+          {headerLabel ? (
+            onHeaderPress ? (
+              <Pressable onPress={onHeaderPress} style={{ flex: 1, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                  style={{
+                    fontSize: 11,
+                    fontFamily: tokens.fontMono,
+                    color: tokens.starBlue,
+                    textDecorationLine: "underline",
+                  }}
+                >
+                  {headerLabel}
+                </Text>
+              </Pressable>
+            ) : (
               <Text
                 numberOfLines={1}
                 ellipsizeMode="middle"
                 style={{
+                  flex: 1,
+                  minWidth: 0,
                   fontSize: 11,
                   fontFamily: tokens.fontMono,
-                  color: tokens.starBlue,
-                  textDecorationLine: "underline",
+                  color: tokens.foregroundMuted,
                 }}
               >
                 {headerLabel}
               </Text>
-            </Pressable>
+            )
           ) : (
             <Text
-              numberOfLines={1}
-              ellipsizeMode="middle"
               style={{
-                flex: 1,
-                minWidth: 0,
-                fontSize: 11,
+                fontSize: 10.5,
                 fontFamily: tokens.fontMono,
-                color: tokens.foregroundMuted,
+                color: tokens.foregroundSubtle,
+                textTransform: "lowercase",
               }}
             >
-              {headerLabel}
+              {isDiff ? "diff" : language || "output"}
             </Text>
-          )
-        ) : (
-          <Text
-            style={{
-              fontSize: 10.5,
-              fontFamily: tokens.fontMono,
-              color: tokens.foregroundSubtle,
-              textTransform: "lowercase",
-            }}
-          >
-            {isDiff ? "diff" : language || "output"}
-          </Text>
-        )}
+          )}
+        </View>
         <Pressable
           onPress={handleCopy}
           style={[
@@ -259,34 +317,274 @@ export const CodeBlock = memo(function CodeBlock({
       </View>
 
       <View style={{ paddingVertical: 7, paddingHorizontal: 10, gap: 0.5 }}>
-        {visibleLines.map((line, i) => {
-          if (isDiff) {
-            const isAdd = line.startsWith("+") && !line.startsWith("+++");
-            const isDel = line.startsWith("-") && !line.startsWith("---");
-            const isHunk = line.startsWith("@@") || line.startsWith("diff ") || line.startsWith("+++") || line.startsWith("---");
-            const rowBg = isAdd
-              ? tokens.diffAddBg
-              : isDel
-                ? tokens.diffRemoveBg
-                : "transparent";
-            const markerColor = isAdd
-              ? tokens.diffAddFg
-              : isDel
-                ? tokens.diffRemoveFg
-                : isHunk
-                  ? tokens.diffHunkFg
+        {visibleDiffLines
+          ? visibleDiffLines.map((row, i) => {
+              if (row.type === "hunk") {
+                return (
+                  <View
+                    key={i}
+                    style={{
+                      backgroundColor: tokens.diffHunkBg,
+                      borderRadius: 4,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      marginTop: i > 0 ? 5 : 0,
+                      marginBottom: 2,
+                      marginHorizontal: -4,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        fontSize: 10.5,
+                        lineHeight: 16,
+                        fontFamily: tokens.fontMono,
+                        color: tokens.diffHunkFg,
+                      }}
+                    >
+                      {row.text}
+                    </Text>
+                  </View>
+                );
+              }
+              const isAdd = row.type === "add";
+              const isDel = row.type === "remove";
+              const isContext = row.type === "context";
+              const rowBg = isAdd
+                ? tokens.diffAddBg
+                : isDel
+                  ? tokens.diffRemoveBg
+                  : "transparent";
+              const wordBg = isAdd ? tokens.diffAddWordBg : tokens.diffRemoveWordBg;
+              const markerColor = isAdd
+                ? tokens.diffAddFg
+                : isDel
+                  ? tokens.diffRemoveFg
                   : tokens.foregroundSubtle;
-            return (
-              <View
-                key={i}
+              const sign = isAdd ? "+" : isDel ? "-" : " ";
+              const lineNum = isDel ? row.oldLine : (row.newLine ?? row.oldLine);
+              return (
+                <View
+                  key={i}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    backgroundColor: rowBg,
+                    borderLeftWidth: 2,
+                    borderLeftColor: isAdd
+                      ? tokens.diffAddFg
+                      : isDel
+                        ? tokens.diffRemoveFg
+                        : "transparent",
+                    borderRadius: 2,
+                    paddingLeft: 4,
+                    paddingRight: 4,
+                    marginHorizontal: -6,
+                    opacity: isContext ? 0.72 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      width: 32,
+                      paddingRight: 8,
+                      textAlign: "right",
+                      fontSize: 10.5,
+                      lineHeight: 17.5,
+                      fontFamily: tokens.fontMono,
+                      color: tokens.foregroundSubtle,
+                      opacity: 0.72,
+                      ...(isWeb ? ({ userSelect: "none" } as object) : {}),
+                    }}
+                  >
+                    {lineNum ?? ""}
+                  </Text>
+                  <Text
+                    selectable
+                    style={{
+                      flex: 1,
+                      fontSize: 11.5,
+                      lineHeight: 17.5,
+                      fontFamily: tokens.fontMono,
+                      color: tokens.foreground,
+                      ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        color: markerColor,
+                        fontWeight: isAdd || isDel ? "700" : "400",
+                      }}
+                    >
+                      {sign}{" "}
+                    </Text>
+                    {row.segments
+                      ? row.segments.map((seg, sIdx) =>
+                          seg.changed ? (
+                            <Text
+                              key={sIdx}
+                              selectable
+                              style={{
+                                backgroundColor: wordBg,
+                                borderRadius: 2,
+                              }}
+                            >
+                              {seg.text}
+                            </Text>
+                          ) : (
+                            <Text key={sIdx} selectable>
+                              {seg.text}
+                            </Text>
+                          ),
+                        )
+                      : highlightLine(row.text, language, tokens)}
+                  </Text>
+                </View>
+              );
+            })
+          : headLines.map((line, i) => {
+              if (isDiff) {
+                const isAdd = line.startsWith("+") && !line.startsWith("+++");
+                const isDel = line.startsWith("-") && !line.startsWith("---");
+                const isHunk =
+                  line.startsWith("@@") ||
+                  line.startsWith("diff ") ||
+                  line.startsWith("+++") ||
+                  line.startsWith("---");
+                const rowBg = isAdd
+                  ? tokens.diffAddBg
+                  : isDel
+                    ? tokens.diffRemoveBg
+                    : "transparent";
+                const markerColor = isAdd
+                  ? tokens.diffAddFg
+                  : isDel
+                    ? tokens.diffRemoveFg
+                    : isHunk
+                      ? tokens.diffHunkFg
+                      : tokens.foregroundSubtle;
+                return (
+                  <View
+                    key={i}
+                    style={{
+                      flexDirection: "row",
+                      backgroundColor: rowBg,
+                      borderRadius: 3,
+                      paddingHorizontal: 4,
+                      marginHorizontal: -4,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        flex: 1,
+                        fontSize: 11.5,
+                        lineHeight: 17.5,
+                        fontFamily: tokens.fontMono,
+                        color: isHunk ? tokens.diffHunkFg : tokens.foreground,
+                        ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
+                      }}
+                    >
+                      {isAdd || isDel ? (
+                        <>
+                          <Text selectable style={{ color: markerColor, fontWeight: "700" }}>
+                            {line[0]}
+                          </Text>
+                          {highlightLine(line.slice(1), language, tokens)}
+                        </>
+                      ) : isHunk ? (
+                        line
+                      ) : (
+                        highlightLine(line, language, tokens)
+                      )}
+                    </Text>
+                  </View>
+                );
+              }
+
+              return (
+                <View
+                  key={i}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    ...(isNewFile
+                      ? {
+                          borderLeftWidth: 2,
+                          borderLeftColor: tokens.diffAddFg,
+                          backgroundColor: tokens.diffAddBg,
+                          paddingLeft: 4,
+                          paddingRight: 4,
+                          marginHorizontal: -6,
+                        }
+                      : null),
+                  }}
+                >
+                  {showLineNumbers ? (
+                    <Text
+                      style={{
+                        width: 34,
+                        paddingRight: 10,
+                        textAlign: "right",
+                        fontSize: 11,
+                        lineHeight: 17.5,
+                        fontFamily: tokens.fontMono,
+                        color: tokens.foregroundSubtle,
+                        ...(isWeb ? ({ userSelect: "none" } as object) : {}),
+                      }}
+                    >
+                      {startLine + i}
+                    </Text>
+                  ) : null}
+                  <Text
+                    selectable
+                    style={{
+                      flex: 1,
+                      fontSize: 11.5,
+                      lineHeight: 17.5,
+                      fontFamily: tokens.fontMono,
+                      color: tokens.foreground,
+                      ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
+                    }}
+                  >
+                    {highlightLine(line, language, tokens)}
+                  </Text>
+                </View>
+              );
+            })}
+
+        {hiddenMiddleCount > 0 ? (
+          <>
+            <Pressable
+              onPress={() => setShowAll(true)}
+              style={[
+                {
+                  marginVertical: 5,
+                  paddingVertical: 4,
+                  paddingHorizontal: 10,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: tokens.borderSubtle,
+                  backgroundColor: tokens.surfaceRaised,
+                  alignItems: "center",
+                },
+                hoverVar as object,
+              ]}
+              {...(isWeb ? ({ className: "lumen-collapse" } as object) : {})}
+            >
+              <Text
                 style={{
-                  flexDirection: "row",
-                  backgroundColor: rowBg,
-                  borderRadius: 3,
-                  paddingHorizontal: 4,
-                  marginHorizontal: -4,
+                  fontSize: 10.5,
+                  fontWeight: "500",
+                  fontFamily: tokens.fontUi,
+                  color: tokens.starBlue,
                 }}
               >
+                ··· {hiddenMiddleCount} lines hidden (show all {totalLines} lines) ···
+              </Text>
+            </Pressable>
+            {tailLines.map((line, i) => (
+              <View key={`tail-${i}`} style={{ flexDirection: "row", alignItems: "flex-start" }}>
                 <Text
                   selectable
                   style={{
@@ -294,64 +592,19 @@ export const CodeBlock = memo(function CodeBlock({
                     fontSize: 11.5,
                     lineHeight: 17.5,
                     fontFamily: tokens.fontMono,
-                    color: isHunk ? tokens.diffHunkFg : tokens.foreground,
+                    color: tokens.foreground,
                     ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
                   }}
                 >
-                  {isAdd || isDel ? (
-                    <>
-                      <Text selectable style={{ color: markerColor, fontWeight: "700" }}>
-                        {line[0]}
-                      </Text>
-                      {highlightLine(line.slice(1), language, tokens)}
-                    </>
-                  ) : isHunk ? (
-                    line
-                  ) : (
-                    highlightLine(line, language, tokens)
-                  )}
+                  {highlightLine(line, language, tokens)}
                 </Text>
               </View>
-            );
-          }
-
-          return (
-            <View key={i} style={{ flexDirection: "row", alignItems: "flex-start" }}>
-              {showLineNumbers ? (
-                <Text
-                  style={{
-                    width: 34,
-                    paddingRight: 10,
-                    textAlign: "right",
-                    fontSize: 11,
-                    lineHeight: 17.5,
-                    fontFamily: tokens.fontMono,
-                    color: tokens.foregroundSubtle,
-                    ...(isWeb ? ({ userSelect: "none" } as object) : {}),
-                  }}
-                >
-                  {startLine + i}
-                </Text>
-              ) : null}
-              <Text
-                selectable
-                style={{
-                  flex: 1,
-                  fontSize: 11.5,
-                  lineHeight: 17.5,
-                  fontFamily: tokens.fontMono,
-                  color: tokens.foreground,
-                  ...({ overflowWrap: "anywhere", wordBreak: "break-word" } as Record<string, string>),
-                }}
-              >
-                {highlightLine(line, language, tokens)}
-              </Text>
-            </View>
-          );
-        })}
+            ))}
+          </>
+        ) : null}
       </View>
 
-      {truncated ? (
+      {truncated && hiddenMiddleCount === 0 ? (
         <Pressable
           onPress={() => setShowAll(true)}
           style={[
@@ -375,7 +628,7 @@ export const CodeBlock = memo(function CodeBlock({
               color: tokens.starBlue,
             }}
           >
-            Show all {lines.length} lines ({lines.length - DEFAULT_MAX_LINES} more)
+            Show all {totalLines} lines ({totalLines - DEFAULT_MAX_LINES} more)
           </Text>
         </Pressable>
       ) : null}
