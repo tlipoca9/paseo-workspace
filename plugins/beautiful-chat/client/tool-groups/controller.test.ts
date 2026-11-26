@@ -342,3 +342,19 @@ test("gemini groups show animated mascot while active and quiet star emblem when
   assert.equal(icon.querySelectorAll(".bc-mascot-layer").length, 0);
   assert.match(icon.style.backgroundImage, /data:image\/svg\+xml/);
 });
+
+test("expanding a group dispatches paseo:hold-row for the clicked history row", async () => {
+  const { doc, tool, settle } = chat();
+  const scroller = doc.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]')!;
+  const held: Array<{ rowId?: string; triggerEdge?: string }> = [];
+  scroller.addEventListener("paseo:hold-row", (event) => {
+    event.preventDefault();
+    held.push((event as CustomEvent<{ rowId?: string; triggerEdge?: string }>).detail);
+  });
+  tool("row-expand-1", "bash");
+  tool("row-expand-2", "read");
+  await settle();
+  doc.querySelector<HTMLButtonElement>("button[data-bc-tool-summary]")!.click();
+  await settle();
+  assert.deepEqual(held, [{ rowId: "row-expand-1", triggerEdge: "top" }]);
+});

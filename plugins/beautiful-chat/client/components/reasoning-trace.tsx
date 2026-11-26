@@ -14,6 +14,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 import type { ReasoningTraceData, ReasoningStep } from "../../shared/contracts";
 import { pickPersonaActionLine, splitTrailingEllipsis } from "../tool-groups/persona-copy";
 import { isGeminiActor } from "../tool-groups/mascot-assets";
+import { holdRowBeforeExpand } from "../tool-groups/scroll-anchor";
 import { AnimatedEllipsis } from "./animated-ellipsis";
 import { MascotAvatar } from "./mascot-avatar";
 import { SyntaxHighlightBlock } from "./syntax-highlight";
@@ -41,16 +42,7 @@ export function ReasoningTrace({
       if (next) {
         const el = wrapperRef.current as unknown;
         const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
-        const scroller = htmlEl?.closest<HTMLElement>('[data-testid="agent-chat-scroll"]') ?? null;
-        if (scroller && typeof WheelEvent === "function") {
-          scroller.dispatchEvent(
-            new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
-          );
-          if (scroller.scrollTop > 2) {
-            scroller.scrollTop = scroller.scrollTop - 2;
-            scroller.dispatchEvent(new Event("scroll"));
-          }
-        }
+        holdRowBeforeExpand(htmlEl);
       }
       return next;
     });

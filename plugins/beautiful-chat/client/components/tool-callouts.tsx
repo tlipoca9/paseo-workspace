@@ -13,6 +13,7 @@ import type { ExtendedThemeTokens } from "./theme-tokens";
 import { HubCallout } from "./hub-callout";
 import { PaseoToolCallout } from "./paseo-tool-callouts";
 import { SyntaxHighlightBlock, renderTerminalOutput } from "./syntax-highlight";
+import { holdRowBeforeExpand } from "../tool-groups/scroll-anchor";
 import { FileTypeLogo } from "./file-type-logo";
 import { ImagePreview } from "./image-preview";
 import { GitHubBody } from "./github-body";
@@ -750,19 +751,10 @@ export function ToolCallout({
   const containerRef = useRef<View>(null);
 
   const toggleExpanded = useCallback((next: boolean) => {
-    const el = containerRef.current as unknown;
-    const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
-    const scroller = htmlEl?.closest<HTMLElement>('[data-testid="agent-chat-scroll"]') ?? null;
-    if (next && scroller && typeof WheelEvent === "function") {
-      // Paseo's strategy-web disengages followOutput when upward wheel evidence
-      // coincides with a scrollTop decrease > 1px on the scroll container.
-      scroller.dispatchEvent(
-        new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
-      );
-      if (scroller.scrollTop > 2) {
-        scroller.scrollTop = scroller.scrollTop - 2;
-        scroller.dispatchEvent(new Event("scroll"));
-      }
+    if (next) {
+      const el = containerRef.current as unknown;
+      const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
+      holdRowBeforeExpand(htmlEl);
     }
     setExpanded(next);
   }, []);

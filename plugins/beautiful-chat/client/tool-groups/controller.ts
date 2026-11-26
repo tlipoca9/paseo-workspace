@@ -6,6 +6,7 @@ import {
   type GroupStatus,
 } from "./presentation.ts";
 import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
+import { holdRowBeforeExpand } from "./scroll-anchor.ts";
 
 export interface ToolGroupMetadata {
   scope: string;
@@ -155,16 +156,7 @@ export function createToolGroups(doc: Document) {
       first.summary = createSummary(doc, () => {
         const nextOpen = !expanded.get(first.element);
         if (nextOpen) {
-          const scroller = first.element.closest<HTMLElement>(CHAT);
-          if (scroller && typeof WheelEvent === "function") {
-            scroller.dispatchEvent(
-              new WheelEvent("wheel", { deltaY: -10, bubbles: true, cancelable: true }),
-            );
-            if (scroller.scrollTop > 2) {
-              scroller.scrollTop = scroller.scrollTop - 2;
-              scroller.dispatchEvent(new Event("scroll"));
-            }
-          }
+          holdRowBeforeExpand(first.element);
         }
         expanded.set(first.element, nextOpen);
         schedule();
