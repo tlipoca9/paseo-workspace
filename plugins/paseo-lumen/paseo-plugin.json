@@ -1,0 +1,9 @@
+{
+  "id": "paseo-lumen",
+  "name": "Lumen",
+  "description": "Fast, cohesive Paseo UI polish layer featuring StepTrail, refined tool callouts, and editorial reasoning traces.",
+  "requirements": {
+    "paseo": ">=0.17.4"
+  },
+  "build": [["npm", "ci", "--include=dev"]]
+}
