@@ -30,6 +30,7 @@ interface AgentMeta {
   provider: string | null;
   model: string | null;
   modeId: string | null;
+  thinkingOptionId: string | null;
 }
 
 interface AgentSessionEntry {
@@ -65,6 +66,8 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
   let openAgentId: string | null = null;
   /** `null` = not explicitly overridden yet (follows settings/main); `""` = explicit Follow main. */
   let explicitMode: BtwMode | null = null;
+  /** `null` = not explicitly overridden yet (follows settings/fast); `""` = explicit Fast; `"follow"` = Follow main; or option id. */
+  let explicitThinking: string | null = null;
   let currentTargetOverride = "";
   let pendingQuote = "";
   let cachedModels: BtwModelOption[] = [];
@@ -75,7 +78,13 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
   const overlay = new LumenBtwOverlay({
     onSubmit(question, _mode, targetOverride) {
       if (!openAgentId) return;
-      void askForAgent(openAgentId, question, explicitMode ?? undefined, targetOverride);
+      void askForAgent(
+        openAgentId,
+        question,
+        explicitMode ?? undefined,
+        targetOverride,
+        explicitThinking ?? undefined,
+      );
     },
     onCancel() {
       if (!openAgentId) return;
@@ -141,17 +150,38 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     },
     onTargetChange(target) {
       const prevProvider = currentTargetOverride.split("/")[0] || "";
-      const nextProvider = target.split("/")[0] || "";
+      const slash = target.indexOf("/");
+      const nextProvider = slash > 0 ? target.slice(0, slash) : target;
+      const nextModel = slash > 0 ? target.slice(slash + 1) : "";
       currentTargetOverride = target;
+      const entryMeta = sessions.get(openAgentId ?? "")?.meta;
+      const resolvedProvider = nextProvider || entryMeta?.provider || "";
+      const resolvedModel = nextModel || entryMeta?.model || "";
       // When switching to a different provider, keep `"chat-only"` or reset to Follow/default if
       // the previous mode isn't offered by the newly chosen provider.
       if (prevProvider !== nextProvider && explicitMode && explicitMode !== "chat-only") {
-        const targetProvider = nextProvider || sessions.get(openAgentId ?? "")?.meta.provider || "";
-        const modes = cachedProviderModes[targetProvider] ?? [];
+        const modes = cachedProviderModes[resolvedProvider] ?? [];
         if (modes.length > 0 && !modes.some((m) => m.id === explicitMode)) {
           explicitMode = "";
         }
       }
+      // If an explicit thinking level isn't supported by the newly selected model, fall back to Fast.
+      if (explicitThinking && explicitThinking !== "follow") {
+        const modelOpt = cachedModels.find(
+          (m) => m.provider === resolvedProvider && m.modelId === resolvedModel,
+        );
+        const options = modelOpt?.thinkingOptions ?? [];
+        if (
+          options.length === 0 ||
+          !options.some((opt) => opt.id.toLowerCase() === explicitThinking!.toLowerCase())
+        ) {
+          explicitThinking = "";
+        }
+      }
+      renderOverlay();
+    },
+    onThinkingChange(thinkingOptionId) {
+      explicitThinking = thinkingOptionId;
       renderOverlay();
     },
     onRequestCatalog() {
@@ -194,6 +224,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         ...entry.meta,
         ...meta,
         modeId: meta.modeId ?? entry.meta.modeId,
+        thinkingOptionId: meta.thinkingOptionId ?? entry.meta.thinkingOptionId,
       };
     }
     if (!entry.sub) {
@@ -310,14 +341,18 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     }
     const effectiveMode: BtwMode =
       explicitMode !== null ? explicitMode : (entry.snapshot?.activeMode ?? "");
+    const effectiveThinking =
+      explicitThinking !== null ? explicitThinking : (entry.snapshot?.activeThinkingOptionId ?? "");
     overlay.update({
       visible: true,
       agentLabel: entry.meta.title,
       mainProvider: entry.meta.provider,
       mainModel: entry.meta.model,
       mainModeId: entry.meta.modeId,
+      mainThinkingOptionId: entry.meta.thinkingOptionId,
       mode: effectiveMode,
       targetOverride: currentTargetOverride,
+      thinkingOptionId: effectiveThinking,
       quotedText: pendingQuote,
       models: cachedModels,
       providerModes: cachedProviderModes,
@@ -358,6 +393,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     question: string,
     mode: BtwMode | undefined,
     targetOverride: string,
+    thinkingOptionId?: string,
   ): Promise<void> {
     const clean = question.trim();
     if (!clean) return;
@@ -369,6 +405,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         question: clean,
         ...(mode !== undefined ? { mode } : {}),
         ...(targetOverride ? { target: targetOverride } : {}),
+        ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
         ...(history.length > 0 ? { history } : {}),
       });
       handleSnapshot(agentId, res.snapshot);
@@ -425,11 +462,19 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         .then((refreshed) => {
           const ag = refreshed?.agent;
           if (!ag || disposed) return;
+          const agAny = ag as unknown as Record<string, unknown>;
+          const agRuntime = agAny.runtimeInfo as Record<string, unknown> | undefined;
           existing.meta = {
             ...existing.meta,
             provider: ag.provider ?? existing.meta.provider,
             model: ag.model ?? existing.meta.model,
             modeId: ag.currentModeId ?? ag.runtimeInfo?.modeId ?? existing.meta.modeId,
+            thinkingOptionId:
+              (typeof agAny.thinkingOptionId === "string" ? agAny.thinkingOptionId : null) ??
+              (typeof agRuntime?.thinkingOptionId === "string"
+                ? agRuntime.thinkingOptionId
+                : null) ??
+              existing.meta.thinkingOptionId,
           };
           if (openAgentId === targetId) renderOverlay();
         })
@@ -441,6 +486,8 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
       const refreshed = await client.paseo.agents.ref(targetId).refresh();
       const agent = refreshed?.agent;
       if (!agent || !agent.workspaceId) return;
+      const agentAny = agent as unknown as Record<string, unknown>;
+      const runtimeInfo = agentAny.runtimeInfo as Record<string, unknown> | undefined;
       openForAgent(
         {
           agentId: agent.id,
@@ -449,6 +496,11 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
           provider: agent.provider ?? null,
           model: agent.model ?? null,
           modeId: agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null,
+          thinkingOptionId:
+            (typeof agentAny.thinkingOptionId === "string" ? agentAny.thinkingOptionId : null) ??
+            (typeof runtimeInfo?.thinkingOptionId === "string"
+              ? runtimeInfo.thinkingOptionId
+              : null),
         },
         opts,
       );
@@ -538,6 +590,9 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         modeId:
           (typeof agentAny.currentModeId === "string" ? agentAny.currentModeId : null) ??
           (typeof runtimeInfo?.modeId === "string" ? runtimeInfo.modeId : null),
+        thinkingOptionId:
+          (typeof agentAny.thinkingOptionId === "string" ? agentAny.thinkingOptionId : null) ??
+          (typeof runtimeInfo?.thinkingOptionId === "string" ? runtimeInfo.thinkingOptionId : null),
       };
       openForAgent(meta, {
         focus: !parsed.question,
@@ -545,7 +600,13 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
       });
       if (parsed.question) {
         const mode = parsed.modeOverride ?? explicitMode ?? undefined;
-        await askForAgent(meta.agentId, parsed.question, mode, currentTargetOverride);
+        await askForAgent(
+          meta.agentId,
+          parsed.question,
+          mode,
+          currentTargetOverride,
+          explicitThinking ?? undefined,
+        );
       }
     },
   });
@@ -569,6 +630,11 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
           modeId:
             (typeof agentAny.currentModeId === "string" ? agentAny.currentModeId : null) ??
             (typeof runtimeInfo?.modeId === "string" ? runtimeInfo.modeId : null),
+          thinkingOptionId:
+            (typeof agentAny.thinkingOptionId === "string" ? agentAny.thinkingOptionId : null) ??
+            (typeof runtimeInfo?.thinkingOptionId === "string"
+              ? runtimeInfo.thinkingOptionId
+              : null),
         },
         { focus: true },
       );

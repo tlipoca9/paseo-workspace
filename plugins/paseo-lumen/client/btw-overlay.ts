@@ -3,8 +3,14 @@ import type {
   BtwModeOption,
   BtwModelOption,
   BtwSnapshot,
+  BtwThinkingOption,
   BtwTurn,
 } from "../shared/btw-contracts";
+import {
+  formatBtwThinkingLabel,
+  pickFastThinkingOptionFromList,
+  resolveBtwThinkingOption,
+} from "../shared/btw-thinking";
 import { renderBtwMarkdown } from "./btw-markdown";
 import {
   GEMINI_BLINK_CLOSED_URI,
@@ -15,7 +21,7 @@ import {
 import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme";
 
 export interface BtwOverlayCallbacks {
-  onSubmit(question: string, mode: BtwMode, targetOverride: string): void;
+  onSubmit(question: string, mode: BtwMode, targetOverride: string, thinkingOptionId: string): void;
   onCancel(): void;
   onClear(): void;
   onClearQuote(): void;
@@ -24,6 +30,7 @@ export interface BtwOverlayCallbacks {
   onInsert(text: string): void;
   onModeChange(mode: BtwMode): void;
   onTargetChange(target: string): void;
+  onThinkingChange(thinkingOptionId: string): void;
   onRequestCatalog(): void;
 }
 
@@ -33,10 +40,13 @@ export interface BtwOverlayViewState {
   mainProvider: string | null;
   mainModel: string | null;
   mainModeId: string | null;
+  mainThinkingOptionId: string | null;
   /** `""` means follow main agent's active mode; or `"chat-only"` / provider-native modeId. */
   mode: BtwMode;
   /** `""` means follow main agent (or Settings default); `"provider/model"` overrides. */
   targetOverride: string;
+  /** `""` means fastest thinking for model; `"follow"` matches main; or explicit thinkingOptionId. */
+  thinkingOptionId: string;
   /** Optional quoted snippet from text selection or error diagnosis. */
   quotedText: string;
   models: BtwModelOption[];
@@ -202,6 +212,8 @@ export class LumenBtwOverlay {
   private modeLabelEl: HTMLSpanElement | null = null;
   private modelBtn: HTMLButtonElement | null = null;
   private modelLabelEl: HTMLSpanElement | null = null;
+  private thinkingBtn: HTMLButtonElement | null = null;
+  private thinkingLabelEl: HTMLSpanElement | null = null;
   private clearBtn: HTMLButtonElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
   private quoteBarEl: HTMLDivElement | null = null;
@@ -213,9 +225,12 @@ export class LumenBtwOverlay {
   private modelPopoverEl: HTMLDivElement | null = null;
   private modelPopoverSearch: HTMLInputElement | null = null;
   private modelPopoverList: HTMLDivElement | null = null;
+  private thinkingPopoverEl: HTMLDivElement | null = null;
+  private thinkingPopoverList: HTMLDivElement | null = null;
 
-  private activePopover: "none" | "mode" | "model" = "none";
+  private activePopover: "none" | "mode" | "model" | "thinking" = "none";
   private modelQuery = "";
+  private lastTurnsRenderKey: string | null = null;
   private rafAnchor: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private observedComposer: Element | null = null;
@@ -227,8 +242,10 @@ export class LumenBtwOverlay {
     mainProvider: null,
     mainModel: null,
     mainModeId: null,
+    mainThinkingOptionId: null,
     mode: "",
     targetOverride: "",
+    thinkingOptionId: "",
     quotedText: "",
     models: [],
     providerModes: {},
@@ -247,6 +264,51 @@ export class LumenBtwOverlay {
       return slash > 0 ? this.state.targetOverride.slice(0, slash) : this.state.targetOverride;
     }
     return this.state.mainProvider ?? this.state.snapshot?.activeProvider ?? "antigravity";
+  }
+
+  private resolveTargetModelId(): string {
+    if (this.state.targetOverride) {
+      const slash = this.state.targetOverride.indexOf("/");
+      return slash > 0 ? this.state.targetOverride.slice(slash + 1) : "";
+    }
+    return this.state.mainModel ?? this.state.snapshot?.activeModel ?? "";
+  }
+
+  private resolveActiveModelOption(): BtwModelOption | undefined {
+    const provider = this.resolveTargetProvider();
+    const modelId = this.resolveTargetModelId();
+    const providerModels = this.state.models.filter((m) => m.provider === provider);
+    if (providerModels.length === 0) return undefined;
+    if (modelId) {
+      const exact = providerModels.find((m) => m.modelId === modelId);
+      if (exact) return exact;
+    }
+    return providerModels.find((m) => m.isDefault) ?? providerModels[0];
+  }
+
+  private resolveThinkingDisplay(): {
+    visible: boolean;
+    label: string;
+    options: readonly BtwThinkingOption[];
+    modelOption: BtwModelOption | undefined;
+  } {
+    const modelOption = this.resolveActiveModelOption();
+    const options = modelOption?.thinkingOptions ?? [];
+    if (options.length === 0) {
+      return { visible: false, label: "", options: [], modelOption };
+    }
+    const resolved = resolveBtwThinkingOption({
+      requestedThinking: this.state.thinkingOptionId,
+      mainThinkingOptionId: this.state.mainThinkingOptionId,
+      options,
+      defaultThinkingOptionId: modelOption?.defaultThinkingOptionId,
+    });
+    return {
+      visible: true,
+      label: resolved.label ?? formatBtwThinkingLabel(options[0]!),
+      options,
+      modelOption,
+    };
   }
 
   private resolveModeDisplay(): { label: string; tier: "dangerous" | "safe" | "normal" } {
@@ -338,18 +400,20 @@ export class LumenBtwOverlay {
     headerRight.append(clearBtn, minBtn, closeBtn);
     header.append(headerLeft, headerRight);
 
-    // Mode popover (anchored above bottom composer controls)
+    // Mode popover (fixed outside card so card overflow:hidden never clips it)
     const modePopover = document.createElement("div");
     modePopover.className = "lumen-btw-popover";
     modePopover.style.display = "none";
+    modePopover.addEventListener("mousedown", (e) => e.stopPropagation());
     const modePopoverList = document.createElement("div");
     modePopoverList.className = "lumen-btw-popover-list";
     modePopover.append(modePopoverList);
 
-    // Model popover (anchored above bottom composer controls)
+    // Model popover (fixed outside card)
     const modelPopover = document.createElement("div");
     modelPopover.className = "lumen-btw-popover";
     modelPopover.style.display = "none";
+    modelPopover.addEventListener("mousedown", (e) => e.stopPropagation());
 
     const modelPopoverSearch = document.createElement("input");
     modelPopoverSearch.type = "text";
@@ -371,6 +435,15 @@ export class LumenBtwOverlay {
     const modelPopoverList = document.createElement("div");
     modelPopoverList.className = "lumen-btw-popover-list";
     modelPopover.append(modelPopoverSearch, modelPopoverList);
+
+    // Thinking effort popover (fixed outside card)
+    const thinkingPopover = document.createElement("div");
+    thinkingPopover.className = "lumen-btw-popover";
+    thinkingPopover.style.display = "none";
+    thinkingPopover.addEventListener("mousedown", (e) => e.stopPropagation());
+    const thinkingPopoverList = document.createElement("div");
+    thinkingPopoverList.className = "lumen-btw-popover-list";
+    thinkingPopover.append(thinkingPopoverList);
 
     // Body
     const body = document.createElement("div");
@@ -483,7 +556,29 @@ export class LumenBtwOverlay {
       this.togglePopover("model");
     });
 
-    controlsLeft.append(modeBtn, modelBtn);
+    const thinkingBtn = document.createElement("button");
+    thinkingBtn.type = "button";
+    thinkingBtn.className = "lumen-btw-picker-btn";
+    thinkingBtn.setAttribute("aria-expanded", "false");
+    thinkingBtn.title = "Choose thinking effort for /btw";
+    thinkingBtn.style.display = "none";
+    const thinkingGlyph = document.createElement("span");
+    thinkingGlyph.className = "lumen-btw-thinking-glyph";
+    thinkingGlyph.textContent = "✦";
+    const thinkingLabel = document.createElement("span");
+    thinkingLabel.className = "lumen-btw-picker-label";
+    thinkingLabel.textContent = "Low";
+    const thinkingCaret = document.createElement("span");
+    thinkingCaret.textContent = "▾";
+    thinkingCaret.style.opacity = "0.7";
+    thinkingCaret.style.fontSize = "10px";
+    thinkingBtn.append(thinkingGlyph, thinkingLabel, thinkingCaret);
+    thinkingBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.togglePopover("thinking");
+    });
+
+    controlsLeft.append(modeBtn, modelBtn, thinkingBtn);
 
     const sendBtn = document.createElement("button");
     sendBtn.type = "button";
@@ -501,8 +596,8 @@ export class LumenBtwOverlay {
 
     footer.append(quoteBar, inputRow, controlsBar);
 
-    card.append(header, modePopover, modelPopover, body, footer);
-    root.append(card);
+    card.append(header, body, footer);
+    root.append(card, modePopover, modelPopover, thinkingPopover);
     document.body.appendChild(root);
 
     this.root = root;
@@ -512,6 +607,8 @@ export class LumenBtwOverlay {
     this.modeLabelEl = modeLabel;
     this.modelBtn = modelBtn;
     this.modelLabelEl = modelLabel;
+    this.thinkingBtn = thinkingBtn;
+    this.thinkingLabelEl = thinkingLabel;
     this.clearBtn = clearBtn;
     this.bodyEl = body;
     this.quoteBarEl = quoteBar;
@@ -523,6 +620,8 @@ export class LumenBtwOverlay {
     this.modelPopoverEl = modelPopover;
     this.modelPopoverSearch = modelPopoverSearch;
     this.modelPopoverList = modelPopoverList;
+    this.thinkingPopoverEl = thinkingPopover;
+    this.thinkingPopoverList = thinkingPopoverList;
 
     window.addEventListener("resize", this.handleViewportChange, { passive: true });
     window.addEventListener("keydown", this.handleGlobalKeydown);
@@ -577,7 +676,12 @@ export class LumenBtwOverlay {
       this.callbacks.onClearQuote();
     }
     this.closePopovers();
-    this.callbacks.onSubmit(finalQuestion, this.state.mode, this.state.targetOverride);
+    this.callbacks.onSubmit(
+      finalQuestion,
+      this.state.mode,
+      this.state.targetOverride,
+      this.state.thinkingOptionId,
+    );
     this.syncSendButton();
   }
 
@@ -610,14 +714,54 @@ export class LumenBtwOverlay {
       (this.modePopoverEl?.contains(target) ||
         this.modeBtn?.contains(target) ||
         this.modelPopoverEl?.contains(target) ||
-        this.modelBtn?.contains(target))
+        this.modelBtn?.contains(target) ||
+        this.thinkingPopoverEl?.contains(target) ||
+        this.thinkingBtn?.contains(target))
     ) {
       return;
     }
     this.closePopovers();
   };
 
-  private togglePopover(which: "mode" | "model"): void {
+  private positionActivePopover(): void {
+    const entry =
+      this.activePopover === "mode"
+        ? { el: this.modePopoverEl, anchor: this.modeBtn, width: 320 }
+        : this.activePopover === "model"
+          ? { el: this.modelPopoverEl, anchor: this.modelBtn, width: 330 }
+          : this.activePopover === "thinking"
+            ? { el: this.thinkingPopoverEl, anchor: this.thinkingBtn, width: 256 }
+            : null;
+    if (!entry?.el || !entry.anchor) return;
+    const rect = entry.anchor.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 12;
+    const gap = 6;
+    const width = Math.min(entry.width, Math.max(200, vw - margin * 2));
+    const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+    const spaceAbove = rect.top - margin - gap;
+    const spaceBelow = vh - rect.bottom - margin - gap;
+
+    entry.el.style.width = `${Math.round(width)}px`;
+    entry.el.style.left = `${Math.round(left)}px`;
+
+    if (spaceAbove >= 160 || spaceAbove >= spaceBelow) {
+      const maxH = Math.max(120, Math.min(340, Math.floor(spaceAbove)));
+      entry.el.style.top = "auto";
+      entry.el.style.bottom = `${Math.round(vh - rect.top + gap)}px`;
+      entry.el.style.maxHeight = `${maxH}px`;
+    } else {
+      const maxH = Math.max(120, Math.min(340, Math.floor(spaceBelow)));
+      entry.el.style.bottom = "auto";
+      entry.el.style.top = `${Math.round(rect.bottom + gap)}px`;
+      entry.el.style.maxHeight = `${maxH}px`;
+    }
+  }
+
+  private togglePopover(which: "mode" | "model" | "thinking"): void {
     if (this.activePopover === which) {
       this.closePopovers();
       return;
@@ -631,12 +775,19 @@ export class LumenBtwOverlay {
       if (this.modePopoverEl) this.modePopoverEl.style.display = "flex";
       this.modeBtn?.setAttribute("aria-expanded", "true");
       this.renderModeList();
+      this.positionActivePopover();
+    } else if (which === "thinking") {
+      if (this.thinkingPopoverEl) this.thinkingPopoverEl.style.display = "flex";
+      this.thinkingBtn?.setAttribute("aria-expanded", "true");
+      this.renderThinkingList();
+      this.positionActivePopover();
     } else {
       this.modelQuery = "";
       if (this.modelPopoverSearch) this.modelPopoverSearch.value = "";
       if (this.modelPopoverEl) this.modelPopoverEl.style.display = "flex";
       this.modelBtn?.setAttribute("aria-expanded", "true");
       this.renderModelList();
+      this.positionActivePopover();
       requestAnimationFrame(() => this.modelPopoverSearch?.focus());
     }
   }
@@ -646,8 +797,10 @@ export class LumenBtwOverlay {
     this.activePopover = "none";
     if (this.modePopoverEl) this.modePopoverEl.style.display = "none";
     if (this.modelPopoverEl) this.modelPopoverEl.style.display = "none";
+    if (this.thinkingPopoverEl) this.thinkingPopoverEl.style.display = "none";
     this.modeBtn?.setAttribute("aria-expanded", "false");
     this.modelBtn?.setAttribute("aria-expanded", "false");
+    this.thinkingBtn?.setAttribute("aria-expanded", "false");
   }
 
   private renderModeList(): void {
@@ -687,7 +840,8 @@ export class LumenBtwOverlay {
       check.style.flexShrink = "0";
 
       btn.append(textCol, check);
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
         this.callbacks.onModeChange(opt.id);
         this.closePopovers();
         this.textarea?.focus();
@@ -747,7 +901,8 @@ export class LumenBtwOverlay {
         ? `Follow main (${shortModelName(this.state.mainModel)})`
         : "Follow main agent";
       followBtn.innerHTML = `<span>✦ ${mainHint}</span><span>${followSelected ? "✓" : ""}</span>`;
-      followBtn.addEventListener("click", () => {
+      followBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         this.callbacks.onTargetChange("");
         this.closePopovers();
         this.textarea?.focus();
@@ -812,13 +967,110 @@ export class LumenBtwOverlay {
         const checkSpan = document.createElement("span");
         checkSpan.textContent = selected ? "✓" : "";
         btn.append(nameSpan, checkSpan);
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
           this.callbacks.onTargetChange(value);
           this.closePopovers();
           this.textarea?.focus();
         });
         list.append(btn);
       }
+    }
+  }
+
+  private renderThinkingList(): void {
+    if (!this.thinkingPopoverList) return;
+    const list = this.thinkingPopoverList;
+    list.innerHTML = "";
+
+    const display = this.resolveThinkingDisplay();
+    const options = display.options;
+    const selected = this.state.thinkingOptionId.trim();
+
+    if (this.state.catalogLoading && options.length === 0) {
+      const loading = document.createElement("div");
+      loading.className = "lumen-btw-popover-group";
+      loading.textContent = "Loading thinking options…";
+      list.append(loading);
+      return;
+    }
+
+    if (options.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "lumen-btw-popover-group";
+      empty.textContent = "Model has no thinking options";
+      list.append(empty);
+      return;
+    }
+
+    const addOption = (opt: { id: string; label: string; desc?: string }) => {
+      const isSelected = selected.toLowerCase() === opt.id.toLowerCase();
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lumen-btw-popover-item";
+      btn.dataset.selected = String(isSelected);
+      btn.style.alignItems = "flex-start";
+
+      const textCol = document.createElement("div");
+      textCol.style.display = "flex";
+      textCol.style.flexDirection = "column";
+      textCol.style.minWidth = "0";
+      const title = document.createElement("span");
+      title.textContent = opt.label;
+      title.style.fontWeight = isSelected ? "600" : "500";
+      textCol.append(title);
+      if (opt.desc) {
+        const desc = document.createElement("span");
+        desc.className = "lumen-btw-popover-desc";
+        desc.textContent = opt.desc;
+        textCol.append(desc);
+      }
+
+      const check = document.createElement("span");
+      check.textContent = isSelected ? "✓" : "";
+      check.style.flexShrink = "0";
+
+      btn.append(textCol, check);
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.callbacks.onThinkingChange(opt.id);
+        this.closePopovers();
+        this.textarea?.focus();
+      });
+      list.append(btn);
+    };
+
+    const fastOpt = pickFastThinkingOptionFromList(options);
+    const fastLabel = fastOpt ? formatBtwThinkingLabel(fastOpt) : "Low";
+    addOption({
+      id: "",
+      label: `✦ Fast (${fastLabel})`,
+      desc: "Lowest thinking effort for snappy /btw answers",
+    });
+
+    const mainThinking = this.state.mainThinkingOptionId?.trim() ?? "";
+    const matchedMain = mainThinking
+      ? options.find((o) => o.id.toLowerCase() === mainThinking.toLowerCase())
+      : undefined;
+    if (matchedMain) {
+      addOption({
+        id: "follow",
+        label: `✦ Follow main (${formatBtwThinkingLabel(matchedMain)})`,
+        desc: "Match the main agent's active thinking level",
+      });
+    }
+
+    const heading = document.createElement("div");
+    heading.className = "lumen-btw-popover-group";
+    heading.textContent = "Thinking effort";
+    list.append(heading);
+
+    for (const opt of options) {
+      addOption({
+        id: opt.id,
+        label: formatBtwThinkingLabel(opt),
+        desc: opt.description,
+      });
     }
   }
 
@@ -851,10 +1103,11 @@ export class LumenBtwOverlay {
       this.observedComposer = activeEl;
     }
 
+    let bottom = 92;
     if (composerRect) {
       const width = Math.min(Math.max(composerRect.width, 360), Math.min(820, vw - 24));
       const left = Math.max(12, Math.min(composerRect.left, vw - width - 12));
-      const bottom = Math.max(16, vh - composerRect.top + 10);
+      bottom = Math.min(Math.max(16, vh - composerRect.top + 10), Math.max(16, vh - 220));
       this.root.style.left = `${Math.round(left)}px`;
       this.root.style.width = `${Math.round(width)}px`;
       this.root.style.bottom = `${Math.round(bottom)}px`;
@@ -863,7 +1116,15 @@ export class LumenBtwOverlay {
       const left = Math.max(16, (vw - width) / 2);
       this.root.style.left = `${Math.round(left)}px`;
       this.root.style.width = `${Math.round(width)}px`;
-      this.root.style.bottom = "92px";
+      this.root.style.bottom = `${bottom}px`;
+    }
+    if (this.card) {
+      const maxAvailable = Math.max(180, Math.floor(vh - bottom - 16));
+      const maxCardHeight = Math.min(520, Math.round(vh * 0.56), maxAvailable);
+      this.card.style.maxHeight = `${maxCardHeight}px`;
+    }
+    if (this.activePopover !== "none") {
+      this.positionActivePopover();
     }
   }
 
@@ -1001,6 +1262,7 @@ export class LumenBtwOverlay {
       } else if (turn.provider) {
         parts.push(turn.provider);
       }
+      if (turn.thinkingLabel) parts.push(turn.thinkingLabel);
       const modeText = turn.modeLabel || humanizeModeId(turn.mode);
       if (modeText) parts.push(modeText);
       meta.textContent = parts.join(" · ");
@@ -1058,6 +1320,20 @@ export class LumenBtwOverlay {
       }
     }
 
+    // Thinking picker button visibility & label
+    const thinkingDisplay = this.resolveThinkingDisplay();
+    if (this.thinkingBtn && this.thinkingLabelEl) {
+      if (thinkingDisplay.visible) {
+        this.thinkingBtn.style.display = "inline-flex";
+        this.thinkingLabelEl.textContent = thinkingDisplay.label;
+      } else {
+        this.thinkingBtn.style.display = "none";
+        if (this.activePopover === "thinking") {
+          this.closePopovers();
+        }
+      }
+    }
+
     const turns = this.state.snapshot?.turns ?? [];
     if (this.clearBtn) {
       this.clearBtn.disabled = turns.length === 0;
@@ -1065,11 +1341,27 @@ export class LumenBtwOverlay {
 
     if (this.activePopover === "mode") {
       this.renderModeList();
+      this.positionActivePopover();
     } else if (this.activePopover === "model") {
       this.renderModelList();
+      this.positionActivePopover();
+    } else if (this.activePopover === "thinking") {
+      this.renderThinkingList();
+      this.positionActivePopover();
     }
 
-    if (this.bodyEl) {
+    const turnsRenderKey =
+      turns.length === 0
+        ? "empty"
+        : turns
+            .map(
+              (t) =>
+                `${t.id}|${t.status}|${t.answer.length}|${t.activity ?? ""}|${t.error ?? ""}|${t.elapsedMs ?? ""}|${t.modeLabel ?? t.mode}|${t.thinkingLabel ?? ""}`,
+            )
+            .join(";");
+
+    if (this.bodyEl && (turnsRenderKey !== this.lastTurnsRenderKey || !wasVisible)) {
+      this.lastTurnsRenderKey = turnsRenderKey;
       const prevScrollTop = this.bodyEl.scrollTop;
       const distFromBottom =
         this.bodyEl.scrollHeight - this.bodyEl.clientHeight - this.bodyEl.scrollTop;
@@ -1081,9 +1373,11 @@ export class LumenBtwOverlay {
         empty.className = "lumen-btw-empty";
         empty.innerHTML =
           `<div class="lumen-btw-empty-title">Parallel side conversation without interrupting the main session</div>` +
-          `<div>Follows your main session context and keeps multi-turn memory even when you switch mode or model below.</div>` +
+          `<div>Follows your main session context and keeps multi-turn memory even when you switch mode, model, or thinking effort below.</div>` +
           `<div class="lumen-btw-empty-hints">` +
-          `<span class="lumen-btw-kbd">Mode ▾ (Chat / Plan / Auto / Full access)</span>` +
+          `<span class="lumen-btw-kbd">Mode ▾</span>` +
+          `<span class="lumen-btw-kbd">Model ▾</span>` +
+          `<span class="lumen-btw-kbd">Thinking ▾</span>` +
           `<span class="lumen-btw-kbd">⌘⇧B toggle</span>` +
           `<span class="lumen-btw-kbd">Esc hide</span>` +
           `</div>`;

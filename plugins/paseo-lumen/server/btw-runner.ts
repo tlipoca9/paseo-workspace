@@ -7,8 +7,10 @@ import {
   type BtwModelOption,
   type BtwSettingsValues,
   type BtwSnapshot,
+  type BtwThinkingOption,
   type BtwTurn,
 } from "../shared/btw-contracts";
+import { resolveBtwThinkingOption } from "../shared/btw-thinking";
 import {
   buildBtwSystemPrompt,
   buildFollowUpBtwPrompt,
@@ -45,7 +47,9 @@ interface CachedProviderMeta {
   models: Array<{
     id: string;
     label: string;
-    thinkingOptions?: Array<{ id: string; label: string }> | null;
+    isDefault?: boolean;
+    thinkingOptions?: BtwThinkingOption[] | null;
+    defaultThinkingOptionId?: string | null;
   }>;
 }
 
@@ -86,29 +90,32 @@ async function getProviderMeta(paseo: PaseoApi, provider: string): Promise<Cache
         ...(typeof extra.colorTier === "string" ? { colorTier: extra.colorTier } : {}),
       };
     }),
-    models: (modelsRes.models ?? []).map((m) => ({
-      id: m.id,
-      label: m.label,
-      thinkingOptions: m.thinkingOptions ?? null,
-    })),
+    models: (modelsRes.models ?? []).map((m) => {
+      const extra = m as unknown as Record<string, unknown>;
+      const rawThinking = Array.isArray(m.thinkingOptions) ? m.thinkingOptions : [];
+      return {
+        id: m.id,
+        label: m.label,
+        ...(typeof extra.isDefault === "boolean" ? { isDefault: extra.isDefault } : {}),
+        thinkingOptions: rawThinking.map((opt) => {
+          const optExtra = opt as unknown as Record<string, unknown>;
+          return {
+            id: opt.id,
+            label: opt.label,
+            ...(typeof optExtra.description === "string" && optExtra.description
+              ? { description: optExtra.description }
+              : {}),
+          };
+        }),
+        defaultThinkingOptionId:
+          typeof extra.defaultThinkingOptionId === "string"
+            ? extra.defaultThinkingOptionId
+            : null,
+      };
+    }),
   };
   providerMetaCache.set(provider, meta);
   return meta;
-}
-
-function pickFastThinkingOption(
-  meta: CachedProviderMeta,
-  modelId: string,
-): string | undefined {
-  const model = meta.models.find((m) => m.id === modelId);
-  const options = model?.thinkingOptions;
-  if (!options || options.length === 0) return undefined;
-  const preferredOrder = ["false", "off", "none", "minimal", "low"];
-  for (const candidate of preferredOrder) {
-    const match = options.find((opt) => opt.id.toLowerCase() === candidate);
-    if (match) return match.id;
-  }
-  return options[0]?.id;
 }
 
 function resolveModeForProvider(input: {
@@ -300,6 +307,11 @@ export async function listAvailableBtwCatalog(paseo: PaseoApi): Promise<{
             providerLabel,
             modelId: model.id,
             modelLabel: model.label || model.id,
+            ...(model.isDefault !== undefined ? { isDefault: model.isDefault } : {}),
+            ...(model.thinkingOptions ? { thinkingOptions: model.thinkingOptions } : {}),
+            ...(model.defaultThinkingOptionId !== undefined
+              ? { defaultThinkingOptionId: model.defaultThinkingOptionId }
+              : {}),
           });
         }
       } catch {
@@ -324,6 +336,7 @@ export function startBtwQuestion(input: {
   question: string;
   mode?: BtwMode;
   target?: string;
+  thinkingOptionId?: string;
   history?: readonly BtwHistoryEntry[];
 }): { turnId: string; snapshot: BtwSnapshot } {
   const { paseo, agentId, question } = input;
@@ -335,6 +348,7 @@ export function startBtwQuestion(input: {
   }
 
   const requestedMode = normalizeBtwMode(input.mode ?? settings.defaultMode ?? "");
+  const requestedThinking = (input.thinkingOptionId ?? settings.defaultThinking ?? "").trim();
 
   const prevState = getAgentState(agentId);
   if (prevState) {
@@ -367,6 +381,8 @@ export function startBtwQuestion(input: {
     error: null,
     provider: parsedTarget?.provider ?? null,
     model: parsedTarget?.model || null,
+    thinkingOptionId: null,
+    thinkingLabel: null,
     startedAt: Date.now(),
     finishedAt: null,
     elapsedMs: null,
@@ -378,6 +394,7 @@ export function startBtwQuestion(input: {
     agentId,
     turn,
     requestedMode,
+    requestedThinking,
     parsedTarget,
     clientHistory: input.history,
   }).catch((error) => {
@@ -689,10 +706,19 @@ async function executeTurn(input: {
   agentId: string;
   turn: BtwTurn;
   requestedMode: string;
+  requestedThinking: string;
   parsedTarget: { provider: string; model: string } | null;
   clientHistory?: readonly BtwHistoryEntry[];
 }): Promise<void> {
-  const { paseo, agentId, turn, requestedMode, parsedTarget, clientHistory } = input;
+  const {
+    paseo,
+    agentId,
+    turn,
+    requestedMode,
+    requestedThinking,
+    parsedTarget,
+    clientHistory,
+  } = input;
   const state = getOrCreateAgentState(agentId, requestedMode);
   turn.status = "running";
   turn.activity = "Reading context…";
@@ -711,6 +737,12 @@ async function executeTurn(input: {
   const model = parsedTarget ? parsedTarget.model : (main.model ?? "");
   const meta = await getProviderMeta(paseo, provider);
   const mainModeId = main.currentModeId ?? main.runtimeInfo?.modeId ?? null;
+  const mainAny = main as unknown as Record<string, unknown>;
+  const mainRuntime = mainAny.runtimeInfo as Record<string, unknown> | undefined;
+  const mainThinkingOptionId =
+    (typeof mainAny.thinkingOptionId === "string" ? mainAny.thinkingOptionId : null) ??
+    (typeof mainRuntime?.thinkingOptionId === "string" ? mainRuntime.thinkingOptionId : null);
+
   const resolvedMode = resolveModeForProvider({
     requestedMode,
     mainProvider: main.provider,
@@ -719,14 +751,30 @@ async function executeTurn(input: {
     meta,
   });
 
+  const modelDef =
+    (model ? meta.models.find((m) => m.id === model) : undefined) ??
+    meta.models.find((m) => m.isDefault) ??
+    meta.models[0];
+  const resolvedThinking = resolveBtwThinkingOption({
+    requestedThinking,
+    mainThinkingOptionId,
+    options: modelDef?.thinkingOptions,
+    defaultThinkingOptionId: modelDef?.defaultThinkingOptionId,
+  });
+  const resolvedThinkingId = resolvedThinking.thinkingOptionId ?? null;
+
   turn.provider = provider;
   turn.model = model || null;
   turn.mode = resolvedMode.effectiveMode;
   turn.modeLabel = resolvedMode.label;
+  turn.thinkingOptionId = resolvedThinkingId;
+  turn.thinkingLabel = resolvedThinking.label;
   state.activeProvider = provider;
   state.activeModel = model || null;
   state.activeMode = resolvedMode.effectiveMode;
   state.activeModeLabel = resolvedMode.label;
+  state.activeThinkingOptionId = resolvedThinkingId;
+  state.activeThinkingLabel = resolvedThinking.label;
 
   const existing = state.thread;
   const canReuse =
@@ -734,7 +782,8 @@ async function executeTurn(input: {
     !existing.busy &&
     existing.provider === provider &&
     existing.model === model &&
-    existing.mode === resolvedMode.effectiveMode;
+    existing.mode === resolvedMode.effectiveMode &&
+    existing.thinkingOptionId === resolvedThinkingId;
 
   const entries = await fetchMainTimelineEntries(paseo, agentId);
 
@@ -815,7 +864,7 @@ async function executeTurn(input: {
 
   const priorBtwTurns = collectPriorBtwHistory(state.turns, turn.id, clientHistory);
   const policy = classifyBtwModePolicy(resolvedMode.effectiveMode);
-  const thinkingOptionId = pickFastThinkingOption(meta, model);
+  const thinkingOptionId = resolvedThinking.thinkingOptionId;
   const systemPrompt = buildBtwSystemPrompt(resolvedMode.effectiveMode);
   const initialPrompt = buildInitialBtwPrompt({
     contextText: extracted.contextText,
@@ -854,6 +903,8 @@ async function executeTurn(input: {
     model,
     mode: resolvedMode.effectiveMode,
     modeLabel: resolvedMode.label,
+    thinkingOptionId: resolvedThinkingId,
+    thinkingLabel: resolvedThinking.label,
     busy: true,
     lastSyncedSeq: extracted.lastSeq,
     idleTimer: null,

@@ -7,6 +7,8 @@ export interface BtwThreadRuntime {
   model: string;
   mode: BtwMode;
   modeLabel: string | null;
+  thinkingOptionId: string | null;
+  thinkingLabel: string | null;
   busy: boolean;
   lastSyncedSeq: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -21,6 +23,8 @@ export interface AgentBtwState {
   activeModeLabel: string | null;
   activeProvider: string | null;
   activeModel: string | null;
+  activeThinkingOptionId: string | null;
+  activeThinkingLabel: string | null;
 }
 
 type Listener = (snapshot: BtwSnapshot) => void;
@@ -48,6 +52,8 @@ export function getOrCreateAgentState(agentId: string, defaultMode: BtwMode = ""
       activeModeLabel: null,
       activeProvider: null,
       activeModel: null,
+      activeThinkingOptionId: null,
+      activeThinkingLabel: null,
     };
     states.set(agentId, state);
   }
@@ -68,6 +74,8 @@ export function snapshotForAgent(agentId: string, defaultMode: BtwMode = ""): Bt
       activeModel: null,
       activeMode: defaultMode,
       activeModeLabel: null,
+      activeThinkingOptionId: null,
+      activeThinkingLabel: null,
       hasThread: false,
     };
   }
@@ -78,6 +86,8 @@ export function snapshotForAgent(agentId: string, defaultMode: BtwMode = ""): Bt
     activeModel: state.thread?.model ?? state.activeModel,
     activeMode: state.thread?.mode ?? state.activeMode,
     activeModeLabel: state.thread?.modeLabel ?? state.activeModeLabel,
+    activeThinkingOptionId: state.thread?.thinkingOptionId ?? state.activeThinkingOptionId,
+    activeThinkingLabel: state.thread?.thinkingLabel ?? state.activeThinkingLabel,
     hasThread: state.thread !== null,
   };
 }

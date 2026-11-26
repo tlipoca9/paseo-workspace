@@ -227,6 +227,59 @@ const LumenSettingsInner = memo(function LumenSettingsInner({ theme }: PluginSur
         </View>
       </View>
 
+      {/* Default Thinking Effort */}
+      <View style={cardStyle}>
+        <View style={{ gap: 2 }}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: tokens.foreground }}>
+            Default thinking effort
+          </Text>
+          <Text style={{ fontSize: 12.5, color: tokens.foregroundMuted }}>
+            Controls the default reasoning level for /btw turns. You can switch thinking effort
+            per turn in the /btw composer bar.
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {(
+            [
+              { id: "", label: "Fast (lowest)" },
+              { id: "follow", label: "Follow main" },
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra high" },
+            ] as const
+          ).map((opt) => {
+            const active = (values.defaultThinking ?? "") === opt.id;
+            return (
+              <Pressable
+                key={opt.id || "fast"}
+                onPress={() => commit({ defaultThinking: opt.id })}
+                disabled={!revision || settings.saving}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: active ? tokens.geminiBorderHover : tokens.borderSubtle,
+                  backgroundColor: active ? tokens.geminiSurface : "transparent",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? "600" : "400",
+                    color: active ? tokens.starBlue : tokens.foreground,
+                  }}
+                >
+                  {active ? "✦ " : ""}
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
       {/* Default Model / Provider */}
       <View style={cardStyle}>
         <View style={{ gap: 2 }}>

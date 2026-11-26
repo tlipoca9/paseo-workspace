@@ -14,6 +14,13 @@ export type BtwMode = z.infer<typeof btwModeSchema>;
 export const btwStatusSchema = z.enum(["pending", "running", "done", "error", "canceled"]);
 export type BtwTurnStatus = z.infer<typeof btwStatusSchema>;
 
+export const btwThinkingOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+});
+export type BtwThinkingOption = z.infer<typeof btwThinkingOptionSchema>;
+
 export const btwModeOptionSchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -34,6 +41,8 @@ export const btwTurnSchema = z.object({
   error: z.string().nullable(),
   provider: z.string().nullable(),
   model: z.string().nullable(),
+  thinkingOptionId: z.string().nullable().optional(),
+  thinkingLabel: z.string().nullable().optional(),
   startedAt: z.number(),
   finishedAt: z.number().nullable(),
   elapsedMs: z.number().nullable(),
@@ -47,6 +56,8 @@ export const btwSnapshotSchema = z.object({
   activeModel: z.string().nullable(),
   activeMode: btwModeSchema,
   activeModeLabel: z.string().nullable().optional(),
+  activeThinkingOptionId: z.string().nullable().optional(),
+  activeThinkingLabel: z.string().nullable().optional(),
   hasThread: z.boolean(),
 });
 export type BtwSnapshot = z.infer<typeof btwSnapshotSchema>;
@@ -56,6 +67,9 @@ export const btwModelOptionSchema = z.object({
   providerLabel: z.string(),
   modelId: z.string(),
   modelLabel: z.string(),
+  isDefault: z.boolean().optional(),
+  thinkingOptions: z.array(btwThinkingOptionSchema).optional(),
+  defaultThinkingOptionId: z.string().nullable().optional(),
 });
 export type BtwModelOption = z.infer<typeof btwModelOptionSchema>;
 
@@ -70,6 +84,8 @@ export const btwSettingsSchema = z.object({
   defaultMode: btwModeSchema.default(""),
   /** Format: `"provider/model"` or empty string to follow the main agent. */
   defaultTarget: z.string().default(""),
+  /** `""` uses fastest thinking for the model; `"follow"` matches main agent; or explicit option id (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`). */
+  defaultThinking: z.string().default(""),
   idleArchiveMinutes: z.number().int().min(1).max(120).default(10),
   contextTurns: z.number().int().min(2).max(24).default(10),
 });
@@ -78,6 +94,7 @@ export type BtwSettingsValues = z.infer<typeof btwSettingsSchema>;
 export const BTW_SETTINGS_DEFAULTS: BtwSettingsValues = {
   defaultMode: "",
   defaultTarget: "",
+  defaultThinking: "",
   idleArchiveMinutes: 10,
   contextTurns: 10,
 };
@@ -97,6 +114,8 @@ export const btwAskRpc = defineRpc({
     mode: btwModeSchema.optional(),
     /** Optional `"provider/model"` override; empty or omitted follows settings/main agent. */
     target: z.string().optional(),
+    /** `""` -> fastest thinking for model; `"follow"` -> main agent's thinking; or explicit model thinkingOptionId. */
+    thinkingOptionId: z.string().optional(),
     /** Client-side fallback history so multi-turn memory survives even across plugin reloads. */
     history: z.array(btwHistoryEntrySchema).optional(),
   }),

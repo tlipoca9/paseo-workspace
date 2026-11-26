@@ -771,23 +771,27 @@ const LUMEN_CSS = `
   color: var(--lumen-btw-fg-subtle);
   margin-top: 1px;
 }
+.lumen-btw-thinking-glyph {
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--lumen-btw-star-blue);
+  flex-shrink: 0;
+}
 .lumen-btw-popover {
-  position: absolute;
-  bottom: 52px;
-  left: 11px;
-  width: min(330px, calc(100% - 22px));
-  max-height: 270px;
+  position: fixed;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   border-radius: 11px;
   border: 1px solid var(--lumen-btw-border);
   background: var(--lumen-btw-popover-bg);
   box-shadow: var(--lumen-btw-shadow);
-  z-index: 20;
+  z-index: 9520;
   overflow: hidden;
 }
 .lumen-btw-popover-search {
   width: 100%;
+  flex-shrink: 0;
   border: none;
   border-bottom: 1px solid var(--lumen-btw-divider);
   background: transparent;
@@ -801,13 +805,17 @@ const LUMEN_CSS = `
   color: var(--lumen-btw-fg-subtle);
 }
 .lumen-btw-popover-list {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .lumen-btw-popover-group {
+  flex-shrink: 0;
   font-size: 10px;
   font-weight: 650;
   text-transform: uppercase;
@@ -817,6 +825,8 @@ const LUMEN_CSS = `
 }
 .lumen-btw-popover-item {
   appearance: none;
+  flex-shrink: 0;
+  width: 100%;
   border: none;
   background: transparent;
   color: var(--lumen-btw-fg);
@@ -880,6 +890,7 @@ const LUMEN_CSS = `
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
 }
 .lumen-btw-turn + .lumen-btw-turn {
   padding-top: 12px;
@@ -924,11 +935,14 @@ const LUMEN_CSS = `
 .lumen-btw-answer-wrap {
   padding-left: 15px;
   border-left: 1.5px solid var(--lumen-btw-rail);
+  min-width: 0;
 }
 .lumen-btw-md {
   font-size: 13px;
   line-height: 1.56;
   color: var(--lumen-btw-fg);
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 .lumen-btw-md > *:first-child { margin-top: 0; }
@@ -977,6 +991,7 @@ const LUMEN_CSS = `
   border-radius: 5px;
   background: var(--lumen-btw-code-bg);
   border: 1px solid var(--lumen-btw-divider);
+  overflow-wrap: anywhere;
 }
 .lumen-btw-codeblock {
   margin: 7px 0;
@@ -1023,6 +1038,8 @@ const LUMEN_CSS = `
   border: none;
   background: transparent;
   font-size: inherit;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .lumen-btw-caret {
   display: inline-block;

@@ -91,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
       question: input.question,
       mode: input.mode,
       target: input.target,
+      thinkingOptionId: input.thinkingOptionId,
       history: input.history,
     });
   });
