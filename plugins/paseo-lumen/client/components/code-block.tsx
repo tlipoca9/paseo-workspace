@@ -2,6 +2,7 @@ import React, { memo, useCallback, useMemo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { copyText } from "@getpaseo/plugin/client/react-native";
 import type { StructuredDiffLine } from "../diff";
+import { computeLineNumberGutterWidth, maxDiffLineNumber } from "../line-gutter";
 import type { LumenTokens } from "../theme";
 
 const isWeb = Platform.OS === "web";
@@ -185,6 +186,18 @@ export const CodeBlock = memo(function CodeBlock({
     !diffLines && truncated && useHeadTail
       ? lines.length - HEAD_PREVIEW_LINES - TAIL_PREVIEW_LINES
       : 0;
+  const tailStartLine = startLine + lines.length - tailLines.length;
+  const diffGutterWidth = useMemo(
+    () => (diffLines ? computeLineNumberGutterWidth(maxDiffLineNumber(diffLines), 10.5, 8) : 0),
+    [diffLines],
+  );
+  const codeGutterWidth = useMemo(
+    () =>
+      showLineNumbers
+        ? computeLineNumberGutterWidth(startLine + Math.max(0, lines.length - 1), 11, 10)
+        : 0,
+    [showLineNumbers, startLine, lines.length],
+  );
 
   const handleCopy = useCallback(() => {
     void copyText(text)
@@ -384,16 +397,19 @@ export const CodeBlock = memo(function CodeBlock({
                   }}
                 >
                   <Text
+                    numberOfLines={1}
                     style={{
-                      width: 32,
+                      minWidth: diffGutterWidth,
+                      flexShrink: 0,
                       paddingRight: 8,
                       textAlign: "right",
                       fontSize: 10.5,
                       lineHeight: 17.5,
                       fontFamily: tokens.fontMono,
+                      fontVariant: ["tabular-nums"],
                       color: tokens.foregroundSubtle,
                       opacity: 0.72,
-                      ...(isWeb ? ({ userSelect: "none" } as object) : {}),
+                      ...(isWeb ? ({ userSelect: "none", whiteSpace: "nowrap" } as object) : {}),
                     }}
                   >
                     {lineNum ?? ""}
@@ -402,6 +418,7 @@ export const CodeBlock = memo(function CodeBlock({
                     selectable
                     style={{
                       flex: 1,
+                      minWidth: 0,
                       fontSize: 11.5,
                       lineHeight: 17.5,
                       fontFamily: tokens.fontMono,
@@ -522,15 +539,18 @@ export const CodeBlock = memo(function CodeBlock({
                 >
                   {showLineNumbers ? (
                     <Text
+                      numberOfLines={1}
                       style={{
-                        width: 34,
+                        minWidth: codeGutterWidth,
+                        flexShrink: 0,
                         paddingRight: 10,
                         textAlign: "right",
                         fontSize: 11,
                         lineHeight: 17.5,
                         fontFamily: tokens.fontMono,
+                        fontVariant: ["tabular-nums"],
                         color: tokens.foregroundSubtle,
-                        ...(isWeb ? ({ userSelect: "none" } as object) : {}),
+                        ...(isWeb ? ({ userSelect: "none", whiteSpace: "nowrap" } as object) : {}),
                       }}
                     >
                       {startLine + i}
@@ -540,6 +560,7 @@ export const CodeBlock = memo(function CodeBlock({
                     selectable
                     style={{
                       flex: 1,
+                      minWidth: 0,
                       fontSize: 11.5,
                       lineHeight: 17.5,
                       fontFamily: tokens.fontMono,
@@ -585,10 +606,30 @@ export const CodeBlock = memo(function CodeBlock({
             </Pressable>
             {tailLines.map((line, i) => (
               <View key={`tail-${i}`} style={{ flexDirection: "row", alignItems: "flex-start" }}>
+                {showLineNumbers ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      minWidth: codeGutterWidth,
+                      flexShrink: 0,
+                      paddingRight: 10,
+                      textAlign: "right",
+                      fontSize: 11,
+                      lineHeight: 17.5,
+                      fontFamily: tokens.fontMono,
+                      fontVariant: ["tabular-nums"],
+                      color: tokens.foregroundSubtle,
+                      ...(isWeb ? ({ userSelect: "none", whiteSpace: "nowrap" } as object) : {}),
+                    }}
+                  >
+                    {tailStartLine + i}
+                  </Text>
+                ) : null}
                 <Text
                   selectable
                   style={{
                     flex: 1,
+                    minWidth: 0,
                     fontSize: 11.5,
                     lineHeight: 17.5,
                     fontFamily: tokens.fontMono,
