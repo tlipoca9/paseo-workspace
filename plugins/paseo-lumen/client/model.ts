@@ -1,6 +1,7 @@
 import { computeLineDiff, parseUnifiedDiffToStructured, type StructuredDiffLine } from "./diff.ts";
 import { isGeminiActor } from "./mascot-assets.ts";
 import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
+import { parseShellOutputEnvelope } from "../shared/shell-output.ts";
 
 export interface LiveToolCallPayload {
   name: string;
@@ -85,6 +86,7 @@ export interface NormalizedToolCall {
   commandExtraLines?: number;
   cwd?: string;
   exitCode?: number | null;
+  truncatedFilePath?: string;
   code?: string;
   language?: string;
   /** Semantic badge for file creation/full write (distinguished from incremental diff +/-). */
@@ -518,14 +520,22 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
       .map((l) => l.trim())
       .filter(Boolean);
     const firstLine = cmdLines[0] ?? (isGit ? "git" : "command");
-    const output = asString(detail.output) ?? extractTextFromOutput(detail.output);
+    const rawOutput = asString(detail.output) ?? extractTextFromOutput(detail.output);
+    const parsedOutput = parseShellOutputEnvelope(rawOutput);
+    const output = parsedOutput.output;
     const exitCode =
-      typeof detail.exitCode === "number" || detail.exitCode === null
-        ? (detail.exitCode as number | null)
-        : undefined;
+      typeof detail.exitCode === "number"
+        ? detail.exitCode
+        : parsedOutput.exitCode !== undefined
+          ? parsedOutput.exitCode
+          : detail.exitCode === null
+            ? null
+            : undefined;
+    const shellDurationMs = durationMs ?? parsedOutput.durationMs;
     const commandExtraLines = cmdLines.length > 1 ? cmdLines.length - 1 : 0;
     const hasExpandableBody = Boolean(
       output?.trim() ||
+        parsedOutput.truncatedFilePath ||
         error ||
         commandExtraLines > 0 ||
         firstLine.length > 64 ||
@@ -541,12 +551,13 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
       target: `$ ${firstLine}`,
       subpath: cdHint,
       status,
-      durationMs,
+      durationMs: shellDurationMs,
       positiveOutcome,
       command,
       commandExtraLines,
       cwd: asString(detail.cwd),
       exitCode,
+      truncatedFilePath: parsedOutput.truncatedFilePath,
       output,
       error,
       language: "bash",
@@ -1246,6 +1257,10 @@ export function computeStepTrailTiming(
 
   for (const entry of entries) {
     const detail = asRecord(entry.data.detail);
+    const shellFallbackDur =
+      asString(detail?.type)?.toLowerCase() === "shell"
+        ? (parseShellOutputEnvelope(asString(detail?.output)).durationMs ?? 0)
+        : 0;
     const dur =
       typeof detail?.durationMs === "number" && Number.isFinite(detail.durationMs) && detail.durationMs > 0
         ? detail.durationMs
@@ -1253,7 +1268,7 @@ export function computeStepTrailTiming(
             Number.isFinite(detail.durationSeconds) &&
             detail.durationSeconds > 0
           ? detail.durationSeconds * 1000
-          : 0;
+          : shellFallbackDur;
     sumToolDurationMs += dur;
 
     const ts = typeof entry.timestamp === "number" && Number.isFinite(entry.timestamp) && entry.timestamp > 0

@@ -1,4 +1,5 @@
 import type { BtwHistoryEntry, BtwMode } from "../shared/btw-contracts.ts";
+import { parseShellOutputEnvelope } from "../shared/shell-output.ts";
 
 export interface TimelineEntryLike {
   seq?: number;
@@ -78,10 +79,12 @@ export function summarizeToolCallForContext(item: Record<string, unknown>): stri
 
   if (detailType === "shell") {
     const cmd = (asString(detail.command) ?? "").split("\n")[0]?.trim() ?? "command";
-    const exitCode = typeof detail.exitCode === "number" ? ` exit=${detail.exitCode}` : "";
-    const out = asString(detail.output);
+    const parsed = parseShellOutputEnvelope(asString(detail.output));
+    const resolvedExitCode = typeof detail.exitCode === "number" ? detail.exitCode : parsed.exitCode;
+    const exitCode = typeof resolvedExitCode === "number" ? ` exit=${resolvedExitCode}` : "";
+    const out = parsed.output;
     const tail =
-      status === "failed" || (typeof detail.exitCode === "number" && detail.exitCode !== 0)
+      status === "failed" || (typeof resolvedExitCode === "number" && resolvedExitCode !== 0)
         ? out
           ? ` | output: ${clip(out.split("\n").slice(-5).join(" / "), MAX_TOOL_OUTPUT_CHARS)}`
           : ""

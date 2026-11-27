@@ -48,6 +48,71 @@ test("formatShellDisplayCommand strips leading cd prefix and surfaces directory 
   assert.equal(gitRes.command, 'cd "/repo/paseo" && git status --short');
 });
 
+test("normalizeToolCall unwraps Antigravity shell output envelopes into clean output, duration, and exitCode", () => {
+  const withOutput = normalizeToolCall({
+    name: "run_command",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command: "npm test",
+      output: [
+        "Created At: 2026-11-28T02:00:54+08:00",
+        "Completed At: 2026-11-28T02:00:58+08:00",
+        "Command exited with code 0.",
+        "",
+        "Command output:",
+        "ℹ pass 19",
+        "ℹ fail 0",
+      ].join("\n"),
+    },
+  });
+  assert.equal(withOutput.output, "ℹ pass 19\nℹ fail 0");
+  assert.equal(withOutput.exitCode, 0);
+  assert.equal(withOutput.durationMs, 4000);
+  assert.equal(withOutput.positiveOutcome, "19 passed");
+  assert.equal(withOutput.hasExpandableBody, true);
+
+  const noOutputShort = normalizeToolCall({
+    name: "run_command",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command: "mkdir -p dist",
+      output: [
+        "Created At: 2026-11-28T02:00:54+08:00",
+        "Completed At: 2026-11-28T02:00:55+08:00",
+        "Command exited with code 0.",
+        "",
+        "No output from the command.",
+      ].join("\n"),
+      exitCode: 0,
+    },
+  });
+  assert.equal(noOutputShort.output, undefined);
+  assert.equal(noOutputShort.durationMs, 1000);
+  assert.equal(noOutputShort.hasExpandableBody, false);
+
+  const noOutputLong = normalizeToolCall({
+    name: "run_command",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command:
+        "cd /Users/dev/workspace/plugins/paseo-lumen && mkdir -p dist/very/long/nested/output/directory/name",
+      output: [
+        "Created At: 2026-11-28T02:00:54+08:00",
+        "Completed At: 2026-11-28T02:00:55+08:00",
+        "Command exited with code 0.",
+        "",
+        "No output from the command.",
+      ].join("\n"),
+      exitCode: 0,
+    },
+  });
+  assert.equal(noOutputLong.output, undefined);
+  assert.equal(noOutputLong.hasExpandableBody, true);
+});
+
 test("normalizeToolCall computes compact real diffs, Create, Delete, and all tool variants", () => {
   const gitCall = normalizeToolCall({
     name: "bash",

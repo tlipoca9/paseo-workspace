@@ -774,6 +774,48 @@ export const ToolCard = memo(function ToolCard({
                   </Text>
                 </Pressable>
               </View>
+              {tool.truncatedFilePath ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    borderTopWidth: 1,
+                    borderTopColor: tokens.borderSubtle,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    backgroundColor: tokens.surfaceRaised,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontSize: 10.5,
+                      fontFamily: tokens.fontUi,
+                      color: tokens.foregroundMuted,
+                    }}
+                  >
+                    Output truncated by provider
+                  </Text>
+                  {onRevealPath ? (
+                    <Pressable onPress={() => onRevealPath(tool.truncatedFilePath!)}>
+                      <Text
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: "500",
+                          fontFamily: tokens.fontUi,
+                          color: tokens.accent,
+                        }}
+                      >
+                        Open full output
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
               {tool.output?.trim() ? (
                 <View
                   style={{
