@@ -124,9 +124,34 @@ const tokenCache = new WeakMap<PluginThemeColors, LumenTokens>();
 let latestTokens: LumenTokens | null = null;
 const tokenListeners = new Set<(tokens: LumenTokens) => void>();
 
+function syncDocumentTableVars(tokens: LumenTokens): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement.style;
+  root.setProperty("--lumen-tbl-bg", tokens.surface0);
+  root.setProperty("--lumen-tbl-head-bg", tokens.surface2);
+  root.setProperty(
+    "--lumen-tbl-row-alt",
+    tokens.isDark ? "rgba(255, 255, 255, 0.018)" : "rgba(15, 23, 42, 0.018)",
+  );
+  root.setProperty(
+    "--lumen-tbl-row-hover",
+    tokens.isDark ? "rgba(137, 180, 255, 0.065)" : "rgba(47, 102, 208, 0.05)",
+  );
+  root.setProperty("--lumen-tbl-border", tokens.borderSubtle);
+  root.setProperty("--lumen-tbl-border-strong", tokens.border);
+  root.setProperty("--lumen-tbl-fg", tokens.foreground);
+  root.setProperty("--lumen-tbl-head-fg", tokens.foreground);
+  root.setProperty("--lumen-tbl-muted", tokens.foregroundMuted);
+  root.setProperty("--lumen-tbl-code-bg", tokens.surfaceRaised);
+  root.setProperty("--lumen-tbl-code-border", tokens.borderSubtle);
+  root.setProperty("--lumen-tbl-font-ui", tokens.fontUi);
+  root.setProperty("--lumen-tbl-font-mono", tokens.fontMono);
+}
+
 function notifyLatestTokens(tokens: LumenTokens): void {
   if (latestTokens === tokens) return;
   latestTokens = tokens;
+  syncDocumentTableVars(tokens);
   for (const listener of tokenListeners) {
     try {
       listener(tokens);
@@ -1246,6 +1271,121 @@ const LUMEN_CSS = `
   color: var(--lumen-btw-star-lavender);
 }
 
+/* ── Polish Paseo native Markdown tables (editorial hierarchy + responsive sticky scroll) ── */
+:root {
+  --lumen-tbl-bg: #0f1117;
+  --lumen-tbl-head-bg: #181c26;
+  --lumen-tbl-row-alt: rgba(255, 255, 255, 0.018);
+  --lumen-tbl-row-hover: rgba(137, 180, 255, 0.065);
+  --lumen-tbl-border: rgba(255, 255, 255, 0.09);
+  --lumen-tbl-border-strong: rgba(255, 255, 255, 0.16);
+  --lumen-tbl-fg: #e6ebf5;
+  --lumen-tbl-head-fg: #f3f6fc;
+  --lumen-tbl-muted: #98a2b3;
+  --lumen-tbl-code-bg: rgba(255, 255, 255, 0.06);
+  --lumen-tbl-code-border: rgba(255, 255, 255, 0.10);
+  --lumen-tbl-font-ui: var(--paseo-ui-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --lumen-tbl-font-mono: var(--paseo-mono-font, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+.enrm-text div:has(> table) {
+  position: relative;
+  max-inline-size: 100% !important;
+  max-block-size: min(560px, 72vh);
+  overflow-x: auto !important;
+  overflow-y: auto !important;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--lumen-tbl-border);
+  border-radius: 10px !important;
+  background-color: var(--lumen-tbl-bg);
+  scrollbar-width: thin;
+}
+.enrm-text table {
+  border-collapse: separate !important;
+  border-spacing: 0 !important;
+  border: none !important;
+  width: max-content !important;
+  min-width: 100% !important;
+  font-family: var(--lumen-tbl-font-ui) !important;
+  font-size: 13px !important;
+  line-height: 1.55 !important;
+  font-variant-numeric: tabular-nums;
+  color: var(--lumen-tbl-fg) !important;
+}
+.enrm-text thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: var(--lumen-tbl-head-bg) !important;
+  color: var(--lumen-tbl-head-fg) !important;
+  font-family: var(--lumen-tbl-font-ui) !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+  vertical-align: bottom !important;
+  padding: 10px 14px !important;
+  border: none !important;
+  border-bottom: 1px solid var(--lumen-tbl-border-strong) !important;
+}
+.enrm-text tbody tr {
+  background-color: var(--lumen-tbl-bg) !important;
+}
+.enrm-text tbody tr:nth-child(even) {
+  background-color: var(--lumen-tbl-row-alt) !important;
+}
+.enrm-text tbody td {
+  vertical-align: top !important;
+  padding: 10px 14px !important;
+  min-inline-size: 128px;
+  max-inline-size: 320px;
+  border: none !important;
+  border-bottom: 1px solid var(--lumen-tbl-border) !important;
+  overflow-wrap: break-word;
+  word-break: normal;
+  transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.enrm-text tbody tr:last-child td {
+  border-bottom: none !important;
+}
+.enrm-text tbody tr:hover td {
+  background-color: var(--lumen-tbl-row-hover) !important;
+}
+.enrm-text thead th:first-child,
+.enrm-text tbody td:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  min-inline-size: 132px;
+  max-inline-size: 220px;
+  border-inline-end: 1px solid var(--lumen-tbl-border) !important;
+}
+.enrm-text thead th:first-child {
+  z-index: 3;
+}
+.enrm-text tbody td:first-child {
+  z-index: 1;
+  font-weight: 500;
+  background-color: var(--lumen-tbl-bg) !important;
+}
+.enrm-text tbody tr:nth-child(even) td:first-child {
+  background-color: color-mix(in srgb, var(--lumen-tbl-bg) 97%, var(--lumen-tbl-fg) 3%) !important;
+}
+.enrm-text tbody tr:hover td:first-child {
+  background-color: color-mix(in srgb, var(--lumen-tbl-bg) 92%, #89b4ff 8%) !important;
+}
+.enrm-text td code,
+.enrm-text th code {
+  white-space: nowrap !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  font-family: var(--lumen-tbl-font-mono) !important;
+  font-size: 0.88em !important;
+  padding: 1px 5px !important;
+  border-radius: 4px !important;
+  background-color: var(--lumen-tbl-code-bg) !important;
+  border: 1px solid var(--lumen-tbl-code-border) !important;
+}
+
 /* ── Polish Paseo native left ChatOutlineRail in Lumen starlight style ── */
 [data-testid="chat-outline-rail"] [role="tab"][aria-selected="true"] > div {
   background: linear-gradient(90deg, #89B4FF 0%, #AE8EFF 100%) !important;
@@ -1274,7 +1414,8 @@ const LUMEN_CSS = `
   .lumen-collapse,
   .lumen-btw-card,
   .lumen-btw-activity-dot,
-  .lumen-btw-caret {
+  .lumen-btw-caret,
+  .enrm-text tbody td {
     animation: none !important;
     transition: none !important;
   }
