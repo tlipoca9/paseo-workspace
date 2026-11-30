@@ -72,8 +72,10 @@ const KEYWORDS = new Set([
 const TOKEN_RE =
   /(\/\/.*$|#.*$|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b)/g;
 
+const MAX_HIGHLIGHT_LINE_LENGTH = 4000;
+
 function highlightLine(line: string, language: string | undefined, tokens: LumenTokens): React.ReactNode {
-  if (!language || language === "plain" || line.length > 400) return line;
+  if (!language || language === "plain" || line.length > MAX_HIGHLIGHT_LINE_LENGTH) return line;
   const trimmed = line.trimStart();
   if (
     trimmed.startsWith("//") ||
