@@ -42,6 +42,25 @@ test("summarizeToolCallForContext captures shell exit errors, edit diffs, read p
     },
   });
   assert.equal(search, '[Tool grep] "ResizeObserver" (2 files) -> a.ts, b.ts');
+
+  const cursorMcp = summarizeToolCallForContext({
+    name: "other",
+    status: "completed",
+    metadata: { kind: "other", title: "paseo: om_recall" },
+    detail: {
+      type: "unknown",
+      input: { providerIdentifier: "paseo", toolName: "om_recall", args: { id: "7d6a14914cb7" } },
+    },
+  });
+  assert.equal(cursorMcp, "[Tool paseo:om_recall]");
+
+  const cursorOther = summarizeToolCallForContext({
+    name: "other",
+    status: "running",
+    metadata: { kind: "other", title: "Watching: build" },
+    detail: { type: "unknown", input: null },
+  });
+  assert.equal(cursorOther, "[Tool Watching: build (running)]");
 });
 
 test("extractMainSessionContext includes tool digests, running activity, and supports delta afterSeq", () => {

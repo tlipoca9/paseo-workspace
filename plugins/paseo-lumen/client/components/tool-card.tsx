@@ -478,7 +478,11 @@ export const ToolCard = memo(function ToolCard({
           {tool.subpath ? (
             <Text
               numberOfLines={1}
-              ellipsizeMode="head"
+              ellipsizeMode={
+                tool.category === "read" || tool.category === "edit" || tool.category === "write"
+                  ? "head"
+                  : "tail"
+              }
               style={{
                 fontSize: 11,
                 fontFamily: tokens.fontMono,

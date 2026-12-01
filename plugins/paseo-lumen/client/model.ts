@@ -7,6 +7,7 @@ export interface LiveToolCallPayload {
   name: string;
   status: string;
   detail?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
   agentMessage?: Record<string, unknown>;
   callId?: string;
   error?: string | null;
@@ -453,6 +454,194 @@ function formatMcpName(rawName: string): { server: string; tool: string } {
   return { server: "mcp", tool: rawName };
 }
 
+const DOT_MCP_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*\.[a-zA-Z0-9_.-]+$/;
+const FILE_EXTENSION_PATTERN =
+  /\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|go|rs|sh|yml|yaml|toml|sql|css|html|txt)$/i;
+const COLON_MCP_TITLE_PATTERN = /^([a-zA-Z0-9._-]+):\s+([a-zA-Z0-9._:/-]+)$/;
+const NON_MCP_TITLE_PREFIXES = new Set(["watching", "task", "fetch", "search", "reflect"]);
+
+interface ResolvedMcpTool {
+  server: string;
+  tool: string;
+  params?: Record<string, unknown>;
+}
+
+function resolveMcpToolIdentity(input: {
+  rawName: string;
+  lowerName: string;
+  detailType: string;
+  inputRec?: Record<string, unknown>;
+  metaTitle?: string;
+}): ResolvedMcpTool | null {
+  const { rawName, lowerName, detailType, inputRec, metaTitle } = input;
+  if (lowerName.startsWith("mcp__") || lowerName.startsWith("mcp_")) {
+    const { server, tool } = formatMcpName(rawName);
+    return { server, tool, params: inputRec };
+  }
+
+  // Cursor ACP wraps MCP tool calls as kind="other" with { providerIdentifier, toolName, args }.
+  const providerId = asString(inputRec?.providerIdentifier);
+  const mcpToolName = asString(inputRec?.toolName);
+  if (providerId && mcpToolName) {
+    const wrappedArgs = asRecord(inputRec?.args);
+    let params = wrappedArgs;
+    if (!params && inputRec) {
+      const rest = Object.fromEntries(
+        Object.entries(inputRec).filter(
+          ([key]) => key !== "providerIdentifier" && key !== "toolName" && key !== "args",
+        ),
+      );
+      if (Object.keys(rest).length > 0) params = rest;
+    }
+    return { server: providerId, tool: mcpToolName, params };
+  }
+
+  // Dot-namespaced MCP tools (e.g. Antigravity's `paseo.create_agent`).
+  if (
+    (detailType === "unknown" || detailType === "") &&
+    DOT_MCP_NAME_PATTERN.test(rawName) &&
+    !FILE_EXTENSION_PATTERN.test(rawName)
+  ) {
+    const dot = rawName.indexOf(".");
+    return {
+      server: rawName.slice(0, dot),
+      tool: rawName.slice(dot + 1),
+      params: inputRec,
+    };
+  }
+
+  // Pending/permission Cursor ACP MCP calls before rawInput arrives carry `metadata.title: "<server>: <tool>"`.
+  if (lowerName === "other" && metaTitle) {
+    const match = COLON_MCP_TITLE_PATTERN.exec(metaTitle);
+    if (match && !NON_MCP_TITLE_PREFIXES.has(match[1]!.toLowerCase())) {
+      return { server: match[1]!, tool: match[2]!, params: inputRec };
+    }
+  }
+
+  return null;
+}
+
+const COMPACT_ARG_HINT_KEYS = [
+  "file_path",
+  "filePath",
+  "path",
+  "query",
+  "search",
+  "pattern",
+  "url",
+  "title",
+  "name",
+  "id",
+  "agentId",
+  "agent_id",
+  "provider",
+  "model",
+  "merge_request_iid",
+  "merge_request_id",
+  "iid",
+  "project_id",
+  "projectId",
+  "ref",
+  "ref_name",
+  "sha",
+  "command",
+  "initialPrompt",
+  "prompt",
+] as const;
+
+function formatCompactHintValue(key: string, value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const cleaned = value.replace(/\s+/g, " ").trim();
+    if (!cleaned) return undefined;
+    if ((key === "file_path" || key === "filePath" || key === "path") && cleaned.includes("/")) {
+      const segments = cleaned.split("/").filter(Boolean);
+      if (cleaned.length > 44 && segments.length > 2) {
+        return `…/${segments.slice(-2).join("/")}`;
+      }
+    }
+    return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return key.toLowerCase().endsWith("iid") ? `#${value}` : String(value);
+  }
+  return undefined;
+}
+
+const IGNORED_FALLBACK_HINT_KEYS = new Set([
+  "limit",
+  "per_page",
+  "perPage",
+  "page",
+  "offset",
+  "sinceHours",
+  "since_hours",
+  "timeout",
+  "timeoutMs",
+]);
+
+function extractCompactArgHint(params?: Record<string, unknown>): string | undefined {
+  if (!params) return undefined;
+  for (const key of COMPACT_ARG_HINT_KEYS) {
+    const formatted = formatCompactHintValue(key, params[key]);
+    if (formatted) return formatted;
+  }
+  for (const [key, value] of Object.entries(params)) {
+    if (key.startsWith("_") || IGNORED_FALLBACK_HINT_KEYS.has(key)) continue;
+    const formatted = formatCompactHintValue(key, value);
+    if (formatted) return formatted;
+  }
+  return undefined;
+}
+
+function splitTitledOther(metaTitle: string): { verb: string; target: string } {
+  const match = /^([A-Za-z][A-Za-z0-9 _-]{1,18}):\s+(.+)$/.exec(metaTitle);
+  if (match) {
+    return { verb: match[1]!.trim(), target: match[2]!.trim() };
+  }
+  return { verb: "Tool", target: metaTitle };
+}
+
+function summarizeChecklistEntries(
+  items: unknown[],
+): { activeTitle?: string; summary: string } | undefined {
+  const normalized = items
+    .map((entry) => asRecord(entry))
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry));
+  if (normalized.length === 0) return undefined;
+  let completed = 0;
+  let activeTitle: string | undefined;
+  let firstTitle: string | undefined;
+  for (const item of normalized) {
+    const status = asString(item.status)?.toLowerCase();
+    const title = asString(item.title) ?? asString(item.content);
+    if (!firstTitle && title) firstTitle = title;
+    if (status === "completed" || status === "done") completed += 1;
+    else if (!activeTitle && (status === "in_progress" || status === "running") && title) {
+      activeTitle = title;
+    }
+  }
+  const lead = activeTitle ?? firstTitle;
+  const countTag = completed > 0 ? `${completed}/${normalized.length}` : `${normalized.length} items`;
+  return {
+    activeTitle: lead,
+    summary: lead ? `${lead} (${countTag})` : countTag,
+  };
+}
+
+function isCursorTaskTool(lowerName: string, inputToolName?: string, metaTitle?: string): boolean {
+  return (
+    inputToolName === "task" ||
+    (lowerName === "other" && Boolean(metaTitle && /^task:\s*/i.test(metaTitle)))
+  );
+}
+
+function isCursorPlanTool(lowerName: string, inputToolName?: string, metaTitle?: string): boolean {
+  return (
+    inputToolName === "createplan" ||
+    (lowerName === "other" && Boolean(metaTitle && /^create plan(?::|\s|$)/i.test(metaTitle)))
+  );
+}
+
 export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall {
   const rawName = (data.name || "").trim();
   const lowerName = rawName.toLowerCase();
@@ -461,6 +650,10 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
   const status = normalizeStatus(data.status);
   const error = asString(data.error) ?? undefined;
   const durationMs = typeof detail.durationMs === "number" ? detail.durationMs : undefined;
+  const metaTitle = asString(asRecord(data.metadata)?.title)?.trim();
+  const rawInputRec =
+    asRecord(detail.input) ?? asRecord(detail.arguments) ?? asRecord(detail.args);
+  const inputToolName = asString(rawInputRec?._toolName)?.toLowerCase();
 
   // Subagent notification card (rendered ungrouped outside Activity Group)
   if (lowerName === "agent_message" || Boolean(data.agentMessage)) {
@@ -770,11 +963,30 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
   }
 
   // Subagent
-  if (detailType === "sub_agent" || lowerName === "task" || lowerName === "invoke_subagent") {
-    const inputRec = asRecord(detail.input) ?? {};
-    const subAgentType = asString(detail.subAgentType) ?? asString(inputRec.TypeName);
+  if (
+    detailType === "sub_agent" ||
+    lowerName === "task" ||
+    lowerName === "invoke_subagent" ||
+    isCursorTaskTool(lowerName, inputToolName, metaTitle)
+  ) {
+    const inputRec = rawInputRec ?? {};
+    const outputRec = asRecord(detail.output);
+    const subAgentType =
+      asString(detail.subAgentType) ??
+      asString(inputRec.subagentType) ??
+      asString(inputRec.subAgentType) ??
+      asString(inputRec.TypeName);
+    const metaTaskDescription =
+      metaTitle && /^task:\s*/i.test(metaTitle)
+        ? metaTitle.replace(/^task:\s*/i, "").trim() || undefined
+        : undefined;
     const description =
-      asString(detail.description) ?? asString(inputRec.Role) ?? asString(inputRec.Prompt);
+      asString(detail.description) ??
+      asString(inputRec.description) ??
+      metaTaskDescription ??
+      asString(inputRec.Role) ??
+      asString(inputRec.Prompt) ??
+      asString(inputRec.prompt);
     const actions = Array.isArray(detail.actions)
       ? detail.actions.flatMap((entry): SubagentActionItem[] => {
           const rec = asRecord(entry);
@@ -783,14 +995,21 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
           return [{ toolName, summary: asString(rec?.summary) }];
         })
       : undefined;
-    const output = asString(detail.log) ?? extractTextFromOutput(detail.output);
+    const promptBody = asString(inputRec.prompt) ?? asString(inputRec.Prompt);
+    const output =
+      asString(detail.log) ??
+      extractTextFromOutput(detail.output) ??
+      (promptBody && promptBody !== description ? promptBody : undefined);
+    const subagentDurationMs =
+      durationMs ??
+      (typeof outputRec?.durationMs === "number" ? outputRec.durationMs : undefined);
     const target = description || subAgentType || "Subagent";
     return {
       category: "task",
       verb: subAgentType && subAgentType !== target ? `Agent · ${subAgentType}` : "Agent",
       target,
       status,
-      durationMs,
+      durationMs: subagentDurationMs,
       subagentDescription: description,
       subagentActions: actions,
       output,
@@ -833,13 +1052,20 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
   }
 
   // Plan
-  if (detailType === "plan") {
-    const text = asString(detail.text) ?? "";
+  if (detailType === "plan" || isCursorPlanTool(lowerName, inputToolName, metaTitle)) {
+    const text = asString(detail.text) ?? asString(rawInputRec?.plan) ?? "";
+    const metaPlanName =
+      metaTitle && /^create plan:\s*/i.test(metaTitle)
+        ? metaTitle.replace(/^create plan:\s*/i, "").trim() || undefined
+        : undefined;
     const firstLine =
-      text
+      asString(rawInputRec?.name) ??
+      metaPlanName ??
+      (text
         .split("\n")
         .map((l) => l.replace(/^#+\s*/, "").trim())
-        .find(Boolean) ?? "Execution plan";
+        .find(Boolean) ??
+        "Execution plan");
     return {
       category: "plan",
       verb: "Plan",
@@ -871,11 +1097,6 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
   }
 
   // MCP or generic unknown tool
-  const isMcp = lowerName.startsWith("mcp__") || lowerName.startsWith("mcp_");
-  const inputRec = asRecord(detail.input) ?? asRecord(detail.arguments) ?? asRecord(detail.args);
-  const { rows: paramRows, rawJson: rawInputJson } = inputRec
-    ? extractParamRows(inputRec)
-    : { rows: [] };
   const rawOutput = detail.output ?? detail.result;
   let output = extractTextFromOutput(rawOutput);
   if (!output && rawOutput !== undefined && rawOutput !== null && rawOutput !== "") {
@@ -886,12 +1107,23 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
     }
   }
 
-  if (isMcp) {
-    const { server, tool } = formatMcpName(rawName);
+  const resolvedMcp = resolveMcpToolIdentity({
+    rawName,
+    lowerName,
+    detailType,
+    inputRec: rawInputRec,
+    metaTitle,
+  });
+  if (resolvedMcp) {
+    const { rows: paramRows, rawJson: rawInputJson } = resolvedMcp.params
+      ? extractParamRows(resolvedMcp.params)
+      : { rows: [] };
+    const hint = extractCompactArgHint(resolvedMcp.params);
     return {
       category: "mcp",
-      verb: `MCP · ${server}`,
-      target: tool,
+      verb: `MCP · ${resolvedMcp.server}`,
+      target: resolvedMcp.tool,
+      subpath: hint,
       status,
       durationMs,
       paramRows: paramRows.length > 0 ? paramRows : undefined,
@@ -904,10 +1136,54 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
     };
   }
 
+  const displayInputRec =
+    rawInputRec && "_toolName" in rawInputRec
+      ? Object.fromEntries(Object.entries(rawInputRec).filter(([key]) => key !== "_toolName"))
+      : rawInputRec;
+  const { rows: paramRows, rawJson: rawInputJson } =
+    displayInputRec && Object.keys(displayInputRec).length > 0
+      ? extractParamRows(displayInputRec)
+      : { rows: [] };
+
+  // Checklist / progress tools (Cursor `updateTodos`, Antigravity `update_steps`)
+  if (inputToolName === "updatetodos" || lowerName === "update_steps") {
+    const checklist = Array.isArray(displayInputRec?.todos)
+      ? summarizeChecklistEntries(displayInputRec.todos)
+      : Array.isArray(displayInputRec?.steps)
+        ? summarizeChecklistEntries(displayInputRec.steps)
+        : undefined;
+    const strippedMeta = metaTitle?.replace(/^update todos:\s*/i, "").trim();
+    return {
+      category: "other",
+      verb: lowerName === "update_steps" ? "Steps" : "Todos",
+      target: checklist?.summary || strippedMeta || rawName || "Todos",
+      status,
+      durationMs,
+      paramRows: paramRows.length > 0 ? paramRows : undefined,
+      rawInputJson,
+      output,
+      error,
+      hasExpandableBody: Boolean(paramRows.length > 0 || rawInputJson || output?.trim() || error),
+    };
+  }
+
+  let verb = "Tool";
+  let target = rawName || "tool";
+  if ((lowerName === "other" || !rawName) && metaTitle) {
+    const split = splitTitledOther(metaTitle);
+    verb = split.verb;
+    target = split.target;
+  } else if ((lowerName === "other" || !rawName) && inputToolName) {
+    target = asString(rawInputRec?._toolName) ?? inputToolName;
+  }
+  const otherHint =
+    verb === "Tool" && target === rawName ? extractCompactArgHint(displayInputRec) : undefined;
+
   return {
     category: "other",
-    verb: "Tool",
-    target: rawName || "tool",
+    verb,
+    target,
+    subpath: otherHint,
     status,
     durationMs,
     paramRows: paramRows.length > 0 ? paramRows : undefined,
@@ -920,10 +1196,13 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
 
 export function classifyEntryToolKind(entry: StepTrailEntry): string {
   if (entry.kind === "lumen-reasoning") return "reasoning";
-  const name = typeof entry.data.name === "string" ? entry.data.name.toLowerCase() : "";
+  const rawName = typeof entry.data.name === "string" ? entry.data.name.trim() : "";
+  const name = rawName.toLowerCase();
   const detail = asRecord(entry.data.detail);
   const detailType = typeof detail?.type === "string" ? detail.type.toLowerCase() : "";
-  const input = asRecord(detail?.input);
+  const input = asRecord(detail?.input) ?? asRecord(detail?.arguments) ?? asRecord(detail?.args);
+  const inputToolName = asString(input?._toolName)?.toLowerCase();
+  const metaTitle = asString(asRecord(entry.data.metadata)?.title)?.trim();
   const command = asString(detail?.command) ?? asString(input?.command) ?? "";
   if (detailType === "shell" || name === "bash" || name === "shell" || name === "run_command") {
     const { display } = formatShellDisplayCommand(command);
@@ -936,10 +1215,27 @@ export function classifyEntryToolKind(entry: StepTrailEntry): string {
     return "search";
   }
   if (detailType === "fetch" || name === "fetch" || name === "web_fetch") return "fetch";
-  if (detailType === "sub_agent" || name === "task" || name === "invoke_subagent") return "task";
+  if (
+    detailType === "sub_agent" ||
+    name === "task" ||
+    name === "invoke_subagent" ||
+    isCursorTaskTool(name, inputToolName, metaTitle)
+  ) {
+    return "task";
+  }
   if (detailType === "worktree_setup") return "worktree";
-  if (detailType === "plan") return "plan";
-  if (name.startsWith("mcp__") || name.startsWith("mcp_")) return "mcp";
+  if (detailType === "plan" || isCursorPlanTool(name, inputToolName, metaTitle)) return "plan";
+  if (
+    resolveMcpToolIdentity({
+      rawName,
+      lowerName: name,
+      detailType,
+      inputRec: input,
+      metaTitle,
+    })
+  ) {
+    return "mcp";
+  }
   return detailType || name || "tool";
 }
 

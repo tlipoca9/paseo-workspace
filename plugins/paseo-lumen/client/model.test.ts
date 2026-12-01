@@ -442,3 +442,158 @@ test("computeStepTrailTiming and formatStepTrailDuration report overall trail el
   assert.equal(singleSealed.durationMs, 9_500);
   assert.equal(formatStepTrailDuration(singleSealed.durationMs), "9.5s");
 });
+
+test("normalizeToolCall resolves Cursor ACP kind=other tools and dot-namespaced MCP calls", () => {
+  // Cursor ACP mcpToolCall with providerIdentifier + toolName + args
+  const cursorMcp = normalizeToolCall({
+    name: "other",
+    status: "completed",
+    metadata: { kind: "other", title: "gongfeng: get_blob_content" },
+    detail: {
+      type: "unknown",
+      input: {
+        providerIdentifier: "gongfeng",
+        toolName: "get_blob_content",
+        args: {
+          project_id: "1586288",
+          file_path: "sandhub/internal/repository/database/migrations/20260813000001_create_tasks.up.sql",
+          sha: "develop",
+        },
+      },
+      output: { success: true },
+    },
+  });
+  assert.equal(cursorMcp.category, "mcp");
+  assert.equal(cursorMcp.verb, "MCP · gongfeng");
+  assert.equal(cursorMcp.target, "get_blob_content");
+  assert.equal(cursorMcp.subpath, "…/migrations/20260813000001_create_tasks.up.sql");
+  assert.equal(cursorMcp.paramRows?.length, 3);
+  assert.equal(cursorMcp.rawInputJson, undefined);
+
+  // Pending Cursor ACP MCP call where only metadata.title is available
+  const pendingMcp = normalizeToolCall({
+    name: "other",
+    status: "running",
+    metadata: { kind: "other", title: "paseo: om_recall" },
+    detail: { type: "unknown", input: null, output: null },
+  });
+  assert.equal(pendingMcp.category, "mcp");
+  assert.equal(pendingMcp.verb, "MCP · paseo");
+  assert.equal(pendingMcp.target, "om_recall");
+
+  // Dot-namespaced MCP call (e.g. Antigravity paseo.create_agent)
+  const dotMcp = normalizeToolCall({
+    name: "paseo.get_agent_status",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: { agentId: "ebc4048b-8189-416e-930c-6b7f7b8a65dc" },
+      output: '{"status":"running"}',
+    },
+  });
+  assert.equal(dotMcp.category, "mcp");
+  assert.equal(dotMcp.verb, "MCP · paseo");
+  assert.equal(dotMcp.target, "get_agent_status");
+  assert.equal(dotMcp.subpath, "ebc4048b-8189-416e-930c-6b7f7b8a65dc");
+
+  // Cursor ACP taskToolCall
+  const cursorTask = normalizeToolCall({
+    name: "other",
+    status: "completed",
+    metadata: { kind: "other", title: "Task: Audit ACP tool calls" },
+    detail: {
+      type: "unknown",
+      input: {
+        _toolName: "task",
+        description: "Audit ACP tool calls",
+        subagentType: "explore",
+        prompt: "Inspect all ACP tool mappings",
+      },
+      output: { durationMs: 4200, isBackground: false },
+    },
+  });
+  assert.equal(cursorTask.category, "task");
+  assert.equal(cursorTask.verb, "Agent · explore");
+  assert.equal(cursorTask.target, "Audit ACP tool calls");
+  assert.equal(cursorTask.durationMs, 4200);
+
+  // Cursor ACP createPlanToolCall
+  const cursorPlan = normalizeToolCall({
+    name: "other",
+    status: "completed",
+    metadata: { kind: "other", title: "Create Plan: Improve collapsed tools" },
+    detail: {
+      type: "unknown",
+      input: { _toolName: "createPlan", name: "Improve collapsed tools", plan: "# Plan\n1. Fix model" },
+      output: null,
+    },
+  });
+  assert.equal(cursorPlan.category, "plan");
+  assert.equal(cursorPlan.verb, "Plan");
+  assert.equal(cursorPlan.target, "Improve collapsed tools");
+  assert.equal(cursorPlan.output, "# Plan\n1. Fix model");
+
+  // Cursor ACP updateTodosToolCall & generic titled kind=other fallback
+  const cursorTodos = normalizeToolCall({
+    name: "other",
+    status: "completed",
+    metadata: { kind: "other", title: "Update TODOs: Fix parser, Add tests" },
+    detail: {
+      type: "unknown",
+      input: {
+        _toolName: "updateTodos",
+        todos: [
+          { content: "Fix parser", status: "completed" },
+          { content: "Add tests", status: "in_progress" },
+        ],
+      },
+      output: null,
+    },
+  });
+  assert.equal(cursorTodos.verb, "Todos");
+  assert.equal(cursorTodos.target, "Add tests (1/2)");
+
+  const cursorWatch = normalizeToolCall({
+    name: "other",
+    status: "running",
+    metadata: { kind: "other", title: "Watching: dev server" },
+    detail: { type: "unknown", input: { shells: [{ shellId: 1, reason: "dev server" }] }, output: null },
+  });
+  assert.equal(cursorWatch.verb, "Watching");
+  assert.equal(cursorWatch.target, "dev server");
+
+  // StepTrail entry classification matches resolved tool kinds
+  assert.equal(
+    summarizeTrailEntry({
+      id: "m1",
+      sourceId: "sm1",
+      kind: "lumen-tool-call",
+      timestamp: 1,
+      data: {
+        name: "other",
+        status: "running",
+        metadata: { kind: "other", title: "paseo: om_recall" },
+        detail: {
+          type: "unknown",
+          input: { providerIdentifier: "paseo", toolName: "om_recall", args: { id: "7d6a14914cb7" } },
+        },
+      },
+    }).toolKind,
+    "mcp",
+  );
+  assert.equal(
+    summarizeTrailEntry({
+      id: "t1",
+      sourceId: "st1",
+      kind: "lumen-tool-call",
+      timestamp: 2,
+      data: {
+        name: "other",
+        status: "running",
+        metadata: { kind: "other", title: "Task: Explore" },
+        detail: { type: "unknown", input: { _toolName: "task", description: "Explore" } },
+      },
+    }).toolKind,
+    "task",
+  );
+});

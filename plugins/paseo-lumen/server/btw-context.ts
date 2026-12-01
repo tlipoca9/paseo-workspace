@@ -144,7 +144,15 @@ export function summarizeToolCallForContext(item: Record<string, unknown>): stri
   }
 
   const errPart = error ? ` | error: ${clip(error, 160)}` : "";
-  return `[Tool ${name}${statusTag}]${errPart}`;
+  const inputRec = asRecord(detail.input);
+  const providerId = asString(inputRec?.providerIdentifier);
+  const mcpToolName = asString(inputRec?.toolName);
+  if (providerId && mcpToolName) {
+    return `[Tool ${providerId}:${mcpToolName}${statusTag}]${errPart}`;
+  }
+  const metaTitle = asString(asRecord(item.metadata)?.title)?.trim();
+  const displayName = name.toLowerCase() === "other" && metaTitle ? clip(metaTitle, 100) : name;
+  return `[Tool ${displayName}${statusTag}]${errPart}`;
 }
 
 function isLowSignalReadTool(item: Record<string, unknown>): boolean {
