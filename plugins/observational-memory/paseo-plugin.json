@@ -1,0 +1,8 @@
+{
+  "id": "observational-memory",
+  "name": "观察记忆 (Observational Memory)",
+  "description": "后台自动提炼对话观察与长期结论，在上下文达到阈值时无感刷新会话并注入记忆摘要，支持 om_recall 溯源回查、外部 CLI Hook 桥接与动态 Worker 模型路由。",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      {
+        "command": "node ~/.agents/scripts/paseo-om-hook.mjs cursor/post-tool-use",
+        "timeout": 3
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "node ~/.agents/scripts/paseo-om-hook.mjs cursor/pre-compact",
+        "timeout": 3
+      }
+    ]
+  }
+}

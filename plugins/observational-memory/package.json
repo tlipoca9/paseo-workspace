@@ -1,0 +1,32 @@
+{
+  "name": "paseo-observational-memory",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Observational Memory plugin for Paseo (Observer/Reflector/Dropper V3 pipeline, same-provider rollover handoff, om_recall tool, and dynamic worker model routing)",
+  "license": "MIT",
+  "files": [
+    "paseo-plugin.json",
+    "tsconfig.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test server/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "file:../../../../github.com/tlipoca9/paseo/packages/client",
+    "@getpaseo/plugin": "file:../../../../github.com/tlipoca9/paseo/packages/plugin",
+    "@getpaseo/protocol": "file:../../../../github.com/tlipoca9/paseo/packages/protocol",
+    "@types/node": "^24.6.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "4.4.3"
+  }
+}

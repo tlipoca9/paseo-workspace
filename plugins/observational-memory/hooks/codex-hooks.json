@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ~/.agents/scripts/paseo-om-hook.mjs codex/session-start",
+            "timeoutSec": 3
+          }
+        ]
+      }
+    ]
+  }
+}
