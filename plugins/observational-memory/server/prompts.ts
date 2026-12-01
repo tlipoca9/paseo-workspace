@@ -7,7 +7,8 @@ import { formatSourceBlock } from "./serialize.ts";
 const JSON_CONTRACT_FOOTER = `
 Output contract (CRITICAL):
 - Do NOT call any tools, do NOT inspect files, and do NOT run shell commands. You have everything you need in this prompt.
-- Respond ONLY with a single JSON object wrapped inside <om-json> and </om-json> tags.
+- Respond ONLY with a single strictly valid JSON object wrapped inside <om-json> and </om-json> tags.
+- Escape every double quote inside string values as \\" and separate every array element and object property with a comma.
 - No extra commentary before or after the <om-json>...</om-json> block.`;
 
 export const OBSERVER_SYSTEM = `You are the observation agent for a coding assistant.
@@ -307,29 +308,419 @@ const dropperResponseSchema = z.object({
   dropObservationIds: z.array(z.string()).default([]),
 });
 
+function skipCommentIfPresent(text: string, index: number): number {
+  if (text[index] === "/" && text[index + 1] === "/") {
+    let i = index + 2;
+    while (i < text.length && text[i] !== "\n") {
+      i += 1;
+    }
+    return i;
+  }
+  if (text[index] === "/" && text[index + 1] === "*") {
+    const end = text.indexOf("*/", index + 2);
+    return end === -1 ? text.length : end + 2;
+  }
+  return index;
+}
+
+function findNextSignificantOutsideString(
+  text: string,
+  startIndex: number,
+): { index: number; char: string; sawNewline: boolean } {
+  let sawNewline = false;
+  let i = startIndex;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n" || ch === "\r") {
+      sawNewline = true;
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    const afterComment = skipCommentIfPresent(text, i);
+    if (afterComment !== i) {
+      if (text.slice(i, afterComment).includes("\n")) {
+        sawNewline = true;
+      }
+      i = afterComment;
+      continue;
+    }
+    return { index: i, char: ch, sawNewline };
+  }
+  return { index: text.length, char: "", sawNewline };
+}
+
+function isWordBoundary(text: string, index: number): boolean {
+  if (index >= text.length) return true;
+  return !/[A-Za-z0-9_$]/.test(text[index]!);
+}
+
+function startsJsonValue(text: string, index: number): boolean {
+  if (index >= text.length) return false;
+  const ch = text[index]!;
+  if (ch === "{" || ch === "[" || ch === '"' || ch === "-" || (ch >= "0" && ch <= "9")) {
+    return true;
+  }
+  if (text.startsWith("true", index) && isWordBoundary(text, index + 4)) return true;
+  if (text.startsWith("null", index) && isWordBoundary(text, index + 4)) return true;
+  if (text.startsWith("false", index) && isWordBoundary(text, index + 5)) return true;
+  return false;
+}
+
+function looksLikeObjectKey(text: string, quoteIndex: number): boolean {
+  if (text[quoteIndex] !== '"') return false;
+  let i = quoteIndex + 1;
+  let escaped = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (escaped) {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const after = findNextSignificantOutsideString(text, i + 1);
+      return after.char === ":";
+    }
+    if (ch === "\n" || ch === "\r") {
+      return false;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function looksLikeStringArrayItemBoundary(text: string, quoteIndex: number): boolean {
+  if (text[quoteIndex] !== '"') return false;
+  // Check if the opening quote at `quoteIndex` starts a JSON string followed by `,`, `]`, or another item.
+  let i = quoteIndex + 1;
+  let escaped = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (escaped) {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const after = findNextSignificantOutsideString(text, i + 1);
+      return after.char === "," || after.char === "]" || after.char === '"';
+    }
+    if (ch === "\n" || ch === "\r") {
+      return false;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/**
+ * Best-effort, string-aware JSON syntax repair for common LLM formatting mistakes:
+ * - unescaped internal double quotes inside string values
+ * - raw newlines/tabs/control chars inside string values
+ * - JS-style comments outside strings
+ * - trailing commas before `]` or `}`
+ * - missing commas between adjacent array elements or object properties
+ */
+export function repairJsonSyntax(raw: string): string {
+  const out: string[] = [];
+  const containers: Array<{ type: "{" | "["; expectingKey: boolean }> = [];
+  let inString = false;
+  let stringRole: "key" | "value" = "value";
+  let escaped = false;
+  let lastToken: "value" | "punct" | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+
+    if (inString) {
+      if (escaped) {
+        out.push(ch);
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out.push(ch);
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        const next = findNextSignificantOutsideString(raw, i + 1);
+        const top = containers[containers.length - 1] ?? null;
+        const parent = containers[containers.length - 2] ?? null;
+        let shouldClose = false;
+
+        if (next.index >= raw.length) {
+          shouldClose = true;
+        } else if (next.char === ":") {
+          shouldClose = stringRole === "key";
+        } else if (next.char === ",") {
+          if (stringRole === "value") {
+            const afterComma = findNextSignificantOutsideString(raw, next.index + 1);
+            if (top?.type === "{") {
+              shouldClose =
+                afterComma.char === "}" ||
+                (afterComma.char === '"' && looksLikeObjectKey(raw, afterComma.index));
+            } else if (top?.type === "[") {
+              shouldClose = afterComma.char === "]" || startsJsonValue(raw, afterComma.index);
+            }
+          }
+        } else if (next.char === "}") {
+          if (top?.type === "{" && stringRole === "value") {
+            const afterBrace = findNextSignificantOutsideString(raw, next.index + 1);
+            shouldClose =
+              afterBrace.index >= raw.length ||
+              afterBrace.char === "," ||
+              afterBrace.char === "}" ||
+              afterBrace.char === "]" ||
+              (parent?.type === "[" && startsJsonValue(raw, afterBrace.index)) ||
+              (parent?.type === "{" &&
+                afterBrace.char === '"' &&
+                looksLikeObjectKey(raw, afterBrace.index));
+          }
+        } else if (next.char === "]") {
+          if (top?.type === "[" && stringRole === "value") {
+            const afterBracket = findNextSignificantOutsideString(raw, next.index + 1);
+            shouldClose =
+              afterBracket.index >= raw.length ||
+              afterBracket.char === "," ||
+              afterBracket.char === "}" ||
+              afterBracket.char === "]" ||
+              (parent?.type === "{" &&
+                afterBracket.char === '"' &&
+                looksLikeObjectKey(raw, afterBracket.index)) ||
+              (parent?.type === "[" && startsJsonValue(raw, afterBracket.index));
+          }
+        } else if (next.char === '"' && stringRole === "value") {
+          if (top?.type === "{") {
+            shouldClose = next.sawNewline && looksLikeObjectKey(raw, next.index);
+          } else if (top?.type === "[") {
+            shouldClose = looksLikeStringArrayItemBoundary(raw, next.index);
+          }
+        }
+
+        if (shouldClose) {
+          out.push('"');
+          inString = false;
+          lastToken = "value";
+        } else {
+          out.push('\\"');
+        }
+        continue;
+      }
+      if (ch === "\n") {
+        out.push("\\n");
+        continue;
+      }
+      if (ch === "\r") {
+        out.push("\\r");
+        continue;
+      }
+      if (ch === "\t") {
+        out.push("\\t");
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        out.push(`\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        continue;
+      }
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      out.push(ch);
+      continue;
+    }
+
+    const afterComment = skipCommentIfPresent(raw, i);
+    if (afterComment !== i) {
+      i = afterComment - 1;
+      continue;
+    }
+
+    const top = containers[containers.length - 1] ?? null;
+
+    if (ch === ",") {
+      const next = findNextSignificantOutsideString(raw, i + 1);
+      if (next.char === "}" || next.char === "]") {
+        // Drop trailing comma before closing bracket/brace.
+        continue;
+      }
+      out.push(ch);
+      lastToken = "punct";
+      if (top?.type === "{") {
+        top.expectingKey = true;
+      }
+      continue;
+    }
+
+    if (lastToken === "value" && startsJsonValue(raw, i)) {
+      out.push(",");
+      lastToken = "punct";
+      if (top?.type === "{") {
+        top.expectingKey = true;
+      }
+    }
+
+    if (ch === '"') {
+      out.push(ch);
+      inString = true;
+      stringRole = top?.type === "{" && top.expectingKey ? "key" : "value";
+      continue;
+    }
+
+    if (ch === "{") {
+      containers.push({ type: "{", expectingKey: true });
+      out.push(ch);
+      lastToken = "punct";
+      continue;
+    }
+
+    if (ch === "[") {
+      containers.push({ type: "[", expectingKey: false });
+      out.push(ch);
+      lastToken = "punct";
+      continue;
+    }
+
+    if (ch === "}" || ch === "]") {
+      if (containers.length > 0) {
+        containers.pop();
+      }
+      out.push(ch);
+      lastToken = "value";
+      continue;
+    }
+
+    if (ch === ":") {
+      out.push(ch);
+      lastToken = "punct";
+      if (top?.type === "{") {
+        top.expectingKey = false;
+      }
+      continue;
+    }
+
+    // Consume number or primitive literal (`true`, `false`, `null`) as one value token.
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      let end = i + 1;
+      while (end < raw.length && /[0-9eE.+\-]/.test(raw[end]!)) {
+        end += 1;
+      }
+      out.push(raw.slice(i, end));
+      i = end - 1;
+      lastToken = "value";
+      continue;
+    }
+
+    if (
+      (raw.startsWith("true", i) || raw.startsWith("null", i)) &&
+      isWordBoundary(raw, i + 4)
+    ) {
+      out.push(raw.slice(i, i + 4));
+      i += 3;
+      lastToken = "value";
+      continue;
+    }
+
+    if (raw.startsWith("false", i) && isWordBoundary(raw, i + 5)) {
+      out.push(raw.slice(i, i + 5));
+      i += 4;
+      lastToken = "value";
+      continue;
+    }
+
+    out.push(ch);
+  }
+
+  return out.join("");
+}
+
+function collectJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  };
+
+  // Prefer the last <om-json> block first in case the model emitted an example earlier.
+  const tagMatches = [...text.matchAll(/<om-json>\s*([\s\S]*?)\s*<\/om-json>/gi)];
+  for (let i = tagMatches.length - 1; i >= 0; i -= 1) {
+    add(tagMatches[i]?.[1]);
+  }
+
+  // Handle an unclosed trailing <om-json> tag if the closing tag was omitted.
+  if (tagMatches.length === 0) {
+    const openTag = text.match(/<om-json>\s*([\s\S]+)$/i);
+    if (openTag?.[1]) {
+      add(openTag[1]);
+    }
+  }
+
+  const fenceMatches = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)];
+  for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+    add(fenceMatches[i]?.[1]);
+  }
+
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    add(text.slice(firstBrace, lastBrace + 1));
+  }
+
+  return candidates;
+}
+
 export function extractOmJsonPayload(rawText: string): unknown {
   const text = rawText.trim();
   if (!text) {
     throw new Error("Worker returned empty response");
   }
 
-  const tagMatch = text.match(/<om-json>\s*([\s\S]*?)\s*<\/om-json>/i);
-  if (tagMatch?.[1]) {
-    return JSON.parse(tagMatch[1].trim());
+  const candidates = collectJsonCandidates(text);
+  if (candidates.length === 0) {
+    throw new Error("Worker response did not contain a valid <om-json> payload");
   }
 
-  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  if (fenceMatch?.[1]) {
-    return JSON.parse(fenceMatch[1].trim());
+  let firstError: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate);
+    } catch (err) {
+      if (firstError === null) {
+        firstError = err;
+      }
+    }
   }
 
-  const firstBrace = text.indexOf("{");
-  const lastBrace = text.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return JSON.parse(text.slice(firstBrace, lastBrace + 1));
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(repairJsonSyntax(candidate));
+    } catch {
+      // Keep trying remaining candidates before surfacing the original parse error.
+    }
   }
 
-  throw new Error("Worker response did not contain a valid <om-json> payload");
+  throw firstError instanceof Error
+    ? firstError
+    : new Error("Worker response did not contain a valid <om-json> payload");
 }
 
 function normalizeSingleLine(content: string): string {

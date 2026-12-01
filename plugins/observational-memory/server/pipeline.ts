@@ -29,7 +29,52 @@ import {
   resolveWorkerMemoryMaxTokens,
 } from "./tokens.ts";
 import type { DropRecord, ObservationRecord, ReflectionRecord } from "./types.ts";
-import type { OmWorkerRunner } from "./worker-runner.ts";
+import type {
+  OmWorkerRunner,
+  WorkerExecutionRequest,
+  WorkerExecutionResult,
+} from "./worker-runner.ts";
+
+const MAX_WORKER_PARSE_RETRIES = 1;
+
+async function runAndParseWorkerOutput<T>(input: {
+  runner: OmWorkerRunner;
+  request: WorkerExecutionRequest;
+  parse: (rawText: string) => T;
+}): Promise<{ execution: WorkerExecutionResult; parsed: T }> {
+  let attempt = 0;
+  let lastParseError: unknown = null;
+
+  while (true) {
+    const userPrompt =
+      attempt === 0
+        ? input.request.userPrompt
+        : [
+            input.request.userPrompt,
+            [
+              "## Retry Notice (Strict JSON Required)",
+              `Your previous response could not be parsed (${lastParseError instanceof Error ? lastParseError.message : String(lastParseError)}).`,
+              'Return ONLY a single strictly valid JSON object wrapped inside <om-json>...</om-json>. Escape every internal double quote as \\" and separate all array items and object properties with commas.',
+            ].join("\n"),
+          ].join("\n\n");
+
+    const execution = await input.runner.run({
+      ...input.request,
+      userPrompt,
+    });
+
+    try {
+      const parsed = input.parse(execution.text);
+      return { execution, parsed };
+    } catch (parseErr) {
+      if (attempt >= MAX_WORKER_PARSE_RETRIES) {
+        throw parseErr;
+      }
+      lastParseError = parseErr;
+      attempt += 1;
+    }
+  }
+}
 
 export interface PipelineHooks {
   onActivityChange?: (agentId: string, activity: OmWorkerActivity) => void;
@@ -140,23 +185,24 @@ export async function runObserverPass(input: {
 
   hooks?.onActivityChange?.(agentId, "observing");
   try {
-    const execution = await runner.run({
-      role: "observer",
-      parentAgentId: agentId,
-      workspaceId: meta.workspaceId,
-      cwd: meta.cwd || process.cwd(),
-      systemPrompt: OBSERVER_SYSTEM,
-      userPrompt,
-      route,
-    });
-
     const validSourceIds = new Set(chunk.map((item) => item.entryId));
     const fallbackTimestamp = chunk[chunk.length - 1]?.timestamp ?? formatLocalTimestamp();
-    const { proposals, rejectedCount } = parseObserverOutput(
-      execution.text,
-      validSourceIds,
-      fallbackTimestamp,
-    );
+    const {
+      execution,
+      parsed: { proposals, rejectedCount },
+    } = await runAndParseWorkerOutput({
+      runner,
+      request: {
+        role: "observer",
+        parentAgentId: agentId,
+        workspaceId: meta.workspaceId,
+        cwd: meta.cwd || process.cwd(),
+        systemPrompt: OBSERVER_SYSTEM,
+        userPrompt,
+        route,
+      },
+      parse: (rawText) => parseObserverOutput(rawText, validSourceIds, fallbackTimestamp),
+    });
 
     const chunkEndSeq = chunk[chunk.length - 1]!.seqEnd;
     const nowIso = new Date().toISOString();
@@ -311,19 +357,21 @@ export async function runReflectorAndDropperPass(input: {
 
   hooks?.onActivityChange?.(agentId, "reflecting");
   try {
-    const execution = await runner.run({
-      role: "reflector",
-      parentAgentId: agentId,
-      workspaceId: meta.workspaceId,
-      cwd: meta.cwd || process.cwd(),
-      systemPrompt: REFLECTOR_SYSTEM,
-      userPrompt: reflectorPrompt,
-      route: reflectorRoute,
+    const validObsIds = new Set(boundedForReflector.observations.map((obs) => obs.id));
+    const { execution, parsed } = await runAndParseWorkerOutput({
+      runner,
+      request: {
+        role: "reflector",
+        parentAgentId: agentId,
+        workspaceId: meta.workspaceId,
+        cwd: meta.cwd || process.cwd(),
+        systemPrompt: REFLECTOR_SYSTEM,
+        userPrompt: reflectorPrompt,
+        route: reflectorRoute,
+      },
+      parse: (rawText) => parseReflectorOutput(rawText, validObsIds),
     });
     usedTarget = execution.usedTarget;
-
-    const validObsIds = new Set(boundedForReflector.observations.map((obs) => obs.id));
-    const parsed = parseReflectorOutput(execution.text, validObsIds);
     rejectedReflections = parsed.rejectedCount;
 
     const nowIso = new Date().toISOString();
@@ -392,17 +440,19 @@ export async function runReflectorAndDropperPass(input: {
         });
 
         hooks?.onActivityChange?.(agentId, "dropping");
-        const dropExec = await runner.run({
-          role: "dropper",
-          parentAgentId: agentId,
-          workspaceId: meta.workspaceId,
-          cwd: meta.cwd || process.cwd(),
-          systemPrompt: DROPPER_SYSTEM,
-          userPrompt: dropperPrompt,
-          route: dropperRoute,
+        const { parsed: proposedDropIds } = await runAndParseWorkerOutput({
+          runner,
+          request: {
+            role: "dropper",
+            parentAgentId: agentId,
+            workspaceId: meta.workspaceId,
+            cwd: meta.cwd || process.cwd(),
+            systemPrompt: DROPPER_SYSTEM,
+            userPrompt: dropperPrompt,
+            route: dropperRoute,
+          },
+          parse: parseDropperOutput,
         });
-
-        const proposedDropIds = parseDropperOutput(dropExec.text);
         const selectedDropIds = selectDropCandidates({
           proposedIds: proposedDropIds,
           activeObservations: updatedFull.observations,

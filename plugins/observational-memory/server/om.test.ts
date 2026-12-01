@@ -21,7 +21,12 @@ import {
   renderSummaryWithBudget,
   selectDropCandidates,
 } from "./projection.ts";
-import { parseObserverOutput, parseReflectorOutput } from "./prompts.ts";
+import { runObserverPass, runReflectorAndDropperPass } from "./pipeline.ts";
+import {
+  extractOmJsonPayload,
+  parseObserverOutput,
+  parseReflectorOutput,
+} from "./prompts.ts";
 import { createObservationalMemoryRuntime } from "./runtime.ts";
 import { hashRecordId, observationLineTokens, reflectionLineTokens } from "./tokens.ts";
 import type { ObservationRecord, ReflectionRecord } from "./types.ts";
@@ -300,6 +305,224 @@ describe("prompts output parsing & provenance validation", () => {
     const parsedRef = parseReflectorOutput(rawReflector, new Set(["a1b2c3d4e5f6"]));
     assert.equal(parsedRef.proposals.length, 1);
     assert.equal(parsedRef.rejectedCount, 1);
+  });
+
+  it("repairs common malformed LLM JSON (missing commas, trailing commas, unescaped quotes, comments, raw newlines)", () => {
+    const rawMalformed = `<om-json>
+    {
+      // LLM omitted comma between array objects and between properties, added trailing commas, and left internal quotes unescaped.
+      "observations": [
+        {
+          "content": "User fixed "Redirect" mapping, said "hello", wrote "key": ["a", "b"], and checked {"x": "y"} ok."
+          "timestamp": "2026-12-01 12:15",
+          "relevance": "high",
+          "sourceEntryIds": ["seq:1" "seq:2",],
+        }
+        {
+          "content": "User confirmed "Redirect"
+\tworks in packaged app",
+          "timestamp": "2026-12-01 12:16",
+          "relevance": "critical",
+          "sourceEntryIds": ["seq:2"]
+        },
+      ], /* trailing comma before closing brace */
+    }
+    </om-json>`;
+
+    const parsed = parseObserverOutput(rawMalformed, new Set(["seq:1", "seq:2"]), "2026-12-01 12:00");
+    assert.equal(parsed.rejectedCount, 0);
+    assert.equal(parsed.proposals.length, 2);
+    assert.equal(
+      parsed.proposals[0]?.content,
+      'User fixed "Redirect" mapping, said "hello", wrote "key": ["a", "b"], and checked {"x": "y"} ok.',
+    );
+    assert.deepEqual(parsed.proposals[0]?.sourceEntryIds, ["seq:1", "seq:2"]);
+    assert.equal(parsed.proposals[1]?.content, 'User confirmed "Redirect" works in packaged app');
+    assert.equal(parsed.proposals[1]?.relevance, "critical");
+  });
+
+  it("prefers the last valid <om-json> block, tolerates an unclosed trailing tag, and throws on truncated JSON", () => {
+    const multipleBlocks = `Example:
+<om-json>{"observations": [{"content": "broken</om-json>
+Final answer:
+<om-json>{"observations": [{"content": "Final fact", "timestamp": "2026-12-01 12:20", "relevance": "medium", "sourceEntryIds": ["seq:1"]}]}</om-json>`;
+    const parsedMulti = parseObserverOutput(multipleBlocks, new Set(["seq:1"]), "2026-12-01 12:00");
+    assert.equal(parsedMulti.proposals.length, 1);
+    assert.equal(parsedMulti.proposals[0]?.content, "Final fact");
+
+    const unclosedTag = `<om-json>\n{"observations": [{"content": "No closing tag", "timestamp": "2026-12-01 12:21", "relevance": "low", "sourceEntryIds": ["seq:1"]}]}`;
+    const parsedUnclosed = parseObserverOutput(unclosedTag, new Set(["seq:1"]), "2026-12-01 12:00");
+    assert.equal(parsedUnclosed.proposals.length, 1);
+    assert.equal(parsedUnclosed.proposals[0]?.content, "No closing tag");
+
+    assert.throws(() => extractOmJsonPayload('<om-json>{"observations": [{"content": "cut off'), SyntaxError);
+  });
+});
+
+describe("worker parse-failure retry in pipeline", () => {
+  function seedObserverStore(): {
+    store: ObservationalMemoryLedgerStore;
+    settings: ObservationalMemorySettings;
+  } {
+    const store = new ObservationalMemoryLedgerStore(":memory:");
+    store.ensureAgentMeta("agent-retry", {
+      workspaceId: "ws-retry",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      cwd: "/tmp/retry",
+    });
+    store.upsertSourceEntries([
+      {
+        agentId: "agent-retry",
+        entryId: "seq:1",
+        seqStart: 1,
+        seqEnd: 1,
+        kind: "user_message",
+        turnId: "turn-1",
+        timestamp: "2026-12-01 12:30",
+        serializedText: "[User @ 2026-12-01 12:30]: Keep PostgreSQL 16 and verify JSON repair retry.",
+        rawText: "[User @ 2026-12-01 12:30]: Keep PostgreSQL 16 and verify JSON repair retry.",
+        tokenCount: 80,
+      },
+    ]);
+    return {
+      store,
+      settings: {
+        ...OM_SETTINGS_DEFAULTS,
+        observeAfterTokens: 20,
+        reflectAfterTokens: 20,
+        observationsPoolTargetTokens: 10,
+      },
+    };
+  }
+
+  it("retries Observer once with parse error feedback on truncated JSON and succeeds on retry", async () => {
+    const { store, settings } = seedObserverStore();
+    const calls: WorkerExecutionRequest[] = [];
+    const runner: OmWorkerRunner = {
+      async run(req) {
+        calls.push(req);
+        if (calls.length === 1) {
+          return {
+            text: '<om-json>{"observations": [{"content": "truncated',
+            usedTarget: req.route.target,
+            usedFallback: false,
+          };
+        }
+        return {
+          text: `<om-json>${JSON.stringify({
+            observations: [
+              {
+                content: "User wants PostgreSQL 16 kept and JSON repair retry verified.",
+                timestamp: "2026-12-01 12:30",
+                relevance: "high",
+                sourceEntryIds: ["seq:1"],
+              },
+            ],
+          })}</om-json>`,
+          usedTarget: req.route.target,
+          usedFallback: false,
+        };
+      },
+      dispose() {},
+    };
+
+    const result = await runObserverPass({ store, runner, settings, agentId: "agent-retry" });
+    assert.equal(result.ran, true);
+    assert.equal(result.recorded, 1);
+    assert.equal(calls.length, 2);
+    assert.ok(!calls[0]!.userPrompt.includes("Retry Notice"));
+    assert.ok(calls[1]!.userPrompt.includes("Retry Notice (Strict JSON Required)"));
+    assert.equal(store.getAgentMeta("agent-retry")?.lastError, null);
+  });
+
+  it("stops after 1 retry on persistent invalid JSON and does not retry runner errors", async () => {
+    const { store, settings } = seedObserverStore();
+    let parseFailCalls = 0;
+    const brokenJsonRunner: OmWorkerRunner = {
+      async run(req) {
+        parseFailCalls += 1;
+        return {
+          text: '<om-json>{"observations": [{"content": "still broken',
+          usedTarget: req.route.target,
+          usedFallback: false,
+        };
+      },
+      dispose() {},
+    };
+
+    await assert.rejects(() => runObserverPass({ store, runner: brokenJsonRunner, settings, agentId: "agent-retry" }));
+    assert.equal(parseFailCalls, 2);
+    assert.ok(store.getAgentMeta("agent-retry")?.lastError?.startsWith("Observer failed:"));
+
+    let runnerErrCalls = 0;
+    const crashingRunner: OmWorkerRunner = {
+      async run() {
+        runnerErrCalls += 1;
+        throw new Error("provider timeout");
+      },
+      dispose() {},
+    };
+
+    await assert.rejects(
+      () => runObserverPass({ store, runner: crashingRunner, settings, agentId: "agent-retry" }),
+      /provider timeout/,
+    );
+    assert.equal(runnerErrCalls, 1);
+    assert.equal(store.getAgentMeta("agent-retry")?.lastError, "Observer failed: provider timeout");
+  });
+
+  it("retries Reflector and Dropper once on unparseable JSON outputs", async () => {
+    const { store, settings } = seedObserverStore();
+    const obs1 = makeObservation("111111111111", 1, "Durable preference: use PostgreSQL 16.", "critical");
+    const obs2 = makeObservation("222222222222", 2, "Routine status check completed cleanly.", "low");
+    obs1.agentId = "agent-retry";
+    obs2.agentId = "agent-retry";
+    store.appendObservations([obs1, obs2]);
+    store.updateAgentMeta("agent-retry", { observedUpToSeq: 2, syncedUpToSeq: 2 });
+
+    const roleCounts: Record<string, number> = { reflector: 0, dropper: 0 };
+    const runner: OmWorkerRunner = {
+      async run(req) {
+        roleCounts[req.role] = (roleCounts[req.role] ?? 0) + 1;
+        if (roleCounts[req.role] === 1) {
+          return {
+            text: "<om-json>{broken",
+            usedTarget: req.route.target,
+            usedFallback: false,
+          };
+        }
+        assert.ok(req.userPrompt.includes("Retry Notice (Strict JSON Required)"));
+        if (req.role === "reflector") {
+          return {
+            text: `<om-json>${JSON.stringify({
+              reflections: [
+                {
+                  content: "PostgreSQL 16 is the required database.",
+                  supportingObservationIds: [obs1.id],
+                },
+              ],
+            })}</om-json>`,
+            usedTarget: req.route.target,
+            usedFallback: false,
+          };
+        }
+        return {
+          text: `<om-json>${JSON.stringify({ dropObservationIds: [obs2.id] })}</om-json>`,
+          usedTarget: req.route.target,
+          usedFallback: false,
+        };
+      },
+      dispose() {},
+    };
+
+    const result = await runReflectorAndDropperPass({ store, runner, settings, agentId: "agent-retry" });
+    assert.equal(result.ran, true);
+    assert.equal(result.recordedReflections, 1);
+    assert.equal(result.droppedObservations, 1);
+    assert.equal(roleCounts.reflector, 2);
+    assert.equal(roleCounts.dropper, 2);
+    assert.equal(store.getAgentMeta("agent-retry")?.lastError, null);
   });
 });
 
