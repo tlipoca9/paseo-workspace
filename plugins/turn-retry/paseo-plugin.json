@@ -1,0 +1,8 @@
+{
+  "id": "turn-retry",
+  "name": "Turn Retry",
+  "description": "Automatically retries transient Cursor RetriableError turn interruptions in place with exponential backoff, failing the turn if retries are exhausted.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

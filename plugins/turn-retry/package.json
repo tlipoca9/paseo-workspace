@@ -1,0 +1,26 @@
+{
+  "name": "paseo-turn-retry",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Automatic in-turn retry plugin for transient Cursor RetriableError interruptions",
+  "license": "MIT",
+  "files": [
+    "paseo-plugin.json",
+    "tsconfig.json",
+    "index.server.ts",
+    "server/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test server/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "file:../../../../github.com/tlipoca9/paseo/packages/client",
+    "@getpaseo/plugin": "file:../../../../github.com/tlipoca9/paseo/packages/plugin",
+    "@getpaseo/protocol": "file:../../../../github.com/tlipoca9/paseo/packages/protocol",
+    "@types/node": "^22.15.3",
+    "typescript": "^5.9.3",
+    "zod": "4.4.3"
+  }
+}
