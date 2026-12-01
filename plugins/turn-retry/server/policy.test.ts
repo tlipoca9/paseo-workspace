@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PluginTurnFinishEvent } from "@getpaseo/plugin/server";
 import {
+  DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT,
   DEFAULT_ANTIGRAVITY_RESUME_PROMPT,
   TURN_RETRY_DEFAULTS,
   computeExponentialBackoffMs,
   evaluateTurnFinish,
+  extractAntigravityModelNotFoundNotice,
   extractTrailingRetriableError,
   formatResumeClock,
   parseResetDurationMs,
@@ -327,6 +329,110 @@ describe("evaluateTurnFinish (Antigravity 5h quota)", () => {
       evaluateTurnFinish(makeAgyEvent({ attempt: 0 }), {
         ...TURN_RETRY_DEFAULTS,
         antigravityQuotaResumeEnabled: false,
+      }),
+      { action: "finish" },
+    );
+  });
+});
+
+describe("evaluateTurnFinish (Antigravity stale model catalog reload)", () => {
+  const modelErrorText =
+    "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n";
+
+  it("requests reloadSession with 2s -> 4s backoff and fails after cap (default 2)", () => {
+    const first = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 0, lastAssistantText: modelErrorText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(first.action, "continue");
+    assert.equal(first.reloadSession, true);
+    assert.equal(first.delayMs, 2_000);
+    assert.equal(first.prompt, DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT);
+    assert.equal(
+      first.statusLabel,
+      "Antigravity 模型状态异常，正在重启会话进程并自动继续（第 1/2 次）",
+    );
+
+    const second = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 1, lastAssistantText: modelErrorText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(second.action, "continue");
+    assert.equal(second.reloadSession, true);
+    assert.equal(second.delayMs, 4_000);
+    assert.equal(
+      second.statusLabel,
+      "Antigravity 模型状态异常，正在重启会话进程并自动继续（第 2/2 次）",
+    );
+
+    const exhausted = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 2, lastAssistantText: modelErrorText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(exhausted.action, "fail");
+    assert.equal(exhausted.code, "antigravity_model_reload_exhausted");
+    assert.match(exhausted.error, /after 2 session reloads:/);
+  });
+
+  it("matches trailing warning lines and failed turn errors with generating and executing", () => {
+    const trailing = evaluateTurnFinish(
+      makeAgyEvent({
+        attempt: 0,
+        lastAssistantText:
+          "Checked the files.\n\n⚠ generating and executing failed: unknown model key MODEL_PLACEHOLDER_M901: model not found",
+      }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(trailing.action, "continue");
+    assert.equal(trailing.reloadSession, true);
+
+    const failed = evaluateTurnFinish(
+      makeAgyEvent({
+        attempt: 0,
+        outcome: {
+          kind: "failed",
+          error: {
+            message:
+              "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+          },
+        },
+        lastAssistantText: null,
+      }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(failed.action, "continue");
+    assert.equal(failed.reloadSession, true);
+  });
+
+  it("ignores prose/fenced code quotes and respects antigravityModelReloadEnabled", () => {
+    assert.equal(
+      extractAntigravityModelNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText:
+            'In the logs we saw `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found` earlier.',
+        }),
+      ),
+      null,
+    );
+
+    assert.equal(
+      extractAntigravityModelNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText: [
+            "Error snippet:",
+            "```text",
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found",
+            "```",
+          ].join("\n"),
+        }),
+      ),
+      null,
+    );
+
+    assert.deepEqual(
+      evaluateTurnFinish(makeAgyEvent({ attempt: 0, lastAssistantText: modelErrorText }), {
+        ...TURN_RETRY_DEFAULTS,
+        antigravityModelReloadEnabled: false,
       }),
       { action: "finish" },
     );

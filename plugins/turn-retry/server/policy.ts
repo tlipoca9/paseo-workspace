@@ -11,6 +11,17 @@ export const DEFAULT_CONTINUATION_PROMPT =
 export const DEFAULT_ANTIGRAVITY_RESUME_PROMPT =
   "Antigravity 5 小时配额已恢复，请从刚才中断的地方继续完成未完成的任务。";
 
+export const DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT =
+  "Antigravity 会话进程因模型目录状态异常已自动重启，请从刚才中断的地方继续完成未完成的任务，不要重复已完成的工作。";
+
+export type TurnRetryContinueDecision = Extract<PluginTurnFinishDecision, { action: "continue" }> & {
+  reloadSession?: boolean;
+};
+
+export type TurnRetryDecision =
+  | Exclude<PluginTurnFinishDecision, { action: "continue" }>
+  | TurnRetryContinueDecision;
+
 export const MAX_BACKOFF_MS = 60_000;
 export const MAX_ANTIGRAVITY_WAIT_MINUTES = 360;
 
@@ -31,6 +42,13 @@ export const turnRetrySettingsSchema = z.object({
     .string()
     .refine((value) => value.trim().length > 0, "antigravityResumePrompt must be non-empty")
     .default(DEFAULT_ANTIGRAVITY_RESUME_PROMPT),
+  antigravityModelReloadEnabled: z.boolean().default(true),
+  antigravityMaxModelReloads: z.number().int().min(0).max(5).default(2),
+  antigravityModelReloadBaseDelayMs: z.number().int().min(0).max(30_000).default(2_000),
+  antigravityModelReloadPrompt: z
+    .string()
+    .refine((value) => value.trim().length > 0, "antigravityModelReloadPrompt must be non-empty")
+    .default(DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT),
 });
 
 export type TurnRetryConfig = z.infer<typeof turnRetrySettingsSchema>;
@@ -46,6 +64,10 @@ export const TURN_RETRY_DEFAULTS: TurnRetryConfig = {
   antigravityBufferSeconds: 30,
   antigravityMaxWaitMinutes: 360,
   antigravityResumePrompt: DEFAULT_ANTIGRAVITY_RESUME_PROMPT,
+  antigravityModelReloadEnabled: true,
+  antigravityMaxModelReloads: 2,
+  antigravityModelReloadBaseDelayMs: 2_000,
+  antigravityModelReloadPrompt: DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT,
 };
 
 export const turnRetrySettingsDefinition = defineSettings({
@@ -255,11 +277,104 @@ export function formatResumeClock(resumeAtMs: number, nowMs: number): string {
   return `${pad2(target.getMonth() + 1)}-${pad2(target.getDate())} ${clock}`;
 }
 
+// ---------------------------------------------------------------------------
+// Antigravity stale-process model catalog recovery (`MODEL_PLACEHOLDER_...`)
+// ---------------------------------------------------------------------------
+
+const ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN =
+  /\b(?:failed to construct executor|generating and executing)\b[\s\S]{0,160}\bunknown model key\s+MODEL_PLACEHOLDER_[A-Z0-9_]+\s*:\s*model not found\b/i;
+
+const ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX =
+  /^(?:⚠\s*)?(?:failed to construct executor\b|generating and executing\b)/i;
+
+const ANTIGRAVITY_TRAILING_WARNING_LINE_PREFIX = /^⚠\s*/;
+
+function extractStandaloneAssistantModelNotFoundNotice(
+  lastAssistantText: string | null,
+): string | null {
+  if (!lastAssistantText) return null;
+  const trimmed = lastAssistantText.trim();
+  if (!trimmed) return null;
+
+  if (
+    trimmed.length <= 400 &&
+    ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX.test(trimmed) &&
+    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(trimmed)
+  ) {
+    return trimmed.slice(0, 240);
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lastLine = lines[lines.length - 1];
+  if (
+    lastLine &&
+    lastLine.length <= 400 &&
+    ANTIGRAVITY_TRAILING_WARNING_LINE_PREFIX.test(lastLine) &&
+    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(lastLine)
+  ) {
+    return lastLine.slice(0, 240);
+  }
+
+  return null;
+}
+
+export function extractAntigravityModelNotFoundNotice(
+  event: PluginTurnFinishEvent,
+): string | null {
+  if (event.outcome.kind === "failed") {
+    const errorBlob = [event.outcome.error.code ?? "", event.outcome.error.message]
+      .join(" ")
+      .trim();
+    return ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(errorBlob) ? errorBlob.slice(0, 240) : null;
+  }
+  return extractStandaloneAssistantModelNotFoundNotice(event.lastAssistantText);
+}
+
+function evaluateAntigravityModelReload(
+  event: PluginTurnFinishEvent,
+  config: TurnRetryConfig,
+): TurnRetryDecision | null {
+  if (!config.antigravityModelReloadEnabled || config.antigravityMaxModelReloads <= 0) {
+    return null;
+  }
+  const modelNotice = extractAntigravityModelNotFoundNotice(event);
+  if (!modelNotice) {
+    return null;
+  }
+  if (event.attempt < config.antigravityMaxModelReloads) {
+    const nextAttempt = event.attempt + 1;
+    const delayMs = computeExponentialBackoffMs(
+      event.attempt,
+      config.antigravityModelReloadBaseDelayMs,
+    );
+    return {
+      action: "continue",
+      prompt: config.antigravityModelReloadPrompt,
+      delayMs,
+      reloadSession: true,
+      statusLabel: `Antigravity 模型状态异常，正在重启会话进程并自动继续（第 ${nextAttempt}/${config.antigravityMaxModelReloads} 次）`,
+    };
+  }
+  return {
+    action: "fail",
+    error: `Antigravity model catalog recovery exhausted after ${config.antigravityMaxModelReloads} session reloads: ${modelNotice}`,
+    code: "antigravity_model_reload_exhausted",
+  };
+}
+
 function evaluateAntigravityTurnFinish(
   event: PluginTurnFinishEvent,
   config: TurnRetryConfig,
   nowMs: number,
-): PluginTurnFinishDecision {
+): TurnRetryDecision {
+  const modelReloadDecision = evaluateAntigravityModelReload(event, config);
+  if (modelReloadDecision) {
+    return modelReloadDecision;
+  }
+
   if (!config.antigravityQuotaResumeEnabled || config.antigravityMaxResumes <= 0) {
     return { action: "finish" };
   }
@@ -302,7 +417,7 @@ export function evaluateTurnFinish(
   event: PluginTurnFinishEvent,
   config: TurnRetryConfig,
   options?: { nowMs?: number },
-): PluginTurnFinishDecision {
+): TurnRetryDecision {
   if (!config.enabled) {
     return { action: "finish" };
   }
