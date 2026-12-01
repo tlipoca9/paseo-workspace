@@ -46,12 +46,14 @@ const ToolCallBody = memo(function ToolCallBody({
   data,
   tokens,
   geminiStyle,
+  agentRunning,
   inTrail = false,
 }: {
   agentId: string;
   data: LiveToolCallPayload;
   tokens: LumenTokens;
   geminiStyle: boolean;
+  agentRunning: boolean;
   inTrail?: boolean;
 }) {
   const revealPath = useRpc(revealPathRpc);
@@ -77,6 +79,7 @@ const ToolCallBody = memo(function ToolCallBody({
       tool={normalized}
       tokens={tokens}
       geminiStyle={geminiStyle}
+      agentRunning={agentRunning}
       quietFailure={inTrail}
       subtle={
         inTrail &&
@@ -94,14 +97,16 @@ const ReasoningBody = memo(function ReasoningBody({
   data,
   tokens,
   actor,
+  agentRunning,
   standalone = false,
 }: {
   data: LiveReasoningPayload;
   tokens: LumenTokens;
   actor: string;
+  agentRunning: boolean;
   standalone?: boolean;
 }) {
-  const streaming = data.phase === "streaming";
+  const streaming = data.phase === "streaming" && agentRunning;
   const revealed = useRevealedText(data.text || "", streaming ? "streaming" : "complete");
   return (
     <ReasoningCard
@@ -109,6 +114,7 @@ const ReasoningBody = memo(function ReasoningBody({
       streaming={streaming}
       actor={actor}
       tokens={tokens}
+      agentRunning={agentRunning}
       standalone={standalone}
     />
   );
@@ -120,6 +126,7 @@ const LiveToolCallRendererMemo = memo(function LiveToolCallRendererMemo({
   theme,
 }: PluginTimelineItemProps<LiveToolCallPayload>) {
   const tokens = getLumenTokens(theme.colors);
+  const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   return (
     <View
@@ -131,6 +138,7 @@ const LiveToolCallRendererMemo = memo(function LiveToolCallRendererMemo({
         data={item.data}
         tokens={tokens}
         geminiStyle={isGeminiActor(actor)}
+        agentRunning={agentRunning}
       />
     </View>
   );
@@ -147,13 +155,20 @@ const LiveReasoningRendererMemo = memo(function LiveReasoningRendererMemo({
   theme,
 }: PluginTimelineItemProps<LiveReasoningPayload>) {
   const tokens = getLumenTokens(theme.colors);
+  const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   return (
     <View
       style={{ marginVertical: 3 }}
       {...(Platform.OS === "web" ? ({ dataSet: { lumenAgentId: agentId } } as object) : {})}
     >
-      <ReasoningBody data={item.data} tokens={tokens} actor={actor} standalone />
+      <ReasoningBody
+        data={item.data}
+        tokens={tokens}
+        actor={actor}
+        agentRunning={agentRunning}
+        standalone
+      />
     </View>
   );
 });
@@ -221,6 +236,7 @@ const LiveStepTrailRendererMemo = memo(function LiveStepTrailRendererMemo({
             data={entry.data as unknown as LiveReasoningPayload}
             tokens={tokens}
             actor={actor}
+            agentRunning={agentRunning}
           />
         );
       }
@@ -230,11 +246,12 @@ const LiveStepTrailRendererMemo = memo(function LiveStepTrailRendererMemo({
           data={entry.data as unknown as LiveToolCallPayload}
           tokens={tokens}
           geminiStyle={geminiStyle}
+          agentRunning={agentRunning}
           inTrail
         />
       );
     },
-    [entries, agentId, tokens, actor, geminiStyle],
+    [entries, agentId, tokens, actor, geminiStyle, agentRunning],
   );
 
   const renderFilesView = useCallback(

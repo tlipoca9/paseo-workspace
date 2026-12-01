@@ -11,6 +11,7 @@ import {
   pickFastThinkingOptionFromList,
   resolveBtwThinkingOption,
 } from "../shared/btw-thinking";
+import { getSharedLumenAnimationGate } from "./animation-gate";
 import { renderBtwMarkdown } from "./btw-markdown";
 import {
   GEMINI_BLINK_CLOSED_URI,
@@ -56,30 +57,6 @@ export interface BtwOverlayViewState {
 }
 
 const ROOT_ID = "paseo-lumen-btw-root";
-
-function parseHexToRgb(color: string): [number, number, number] | null {
-  const m = color.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
-  if (!m) return null;
-  const raw = m[1]!;
-  if (raw.length === 3) {
-    return [
-      parseInt(raw[0]! + raw[0]!, 16),
-      parseInt(raw[1]! + raw[1]!, 16),
-      parseInt(raw[2]! + raw[2]!, 16),
-    ];
-  }
-  return [
-    parseInt(raw.slice(0, 2), 16),
-    parseInt(raw.slice(2, 4), 16),
-    parseInt(raw.slice(4, 6), 16),
-  ];
-}
-
-function rgbaFromColor(color: string, alpha: number, fallback: string): string {
-  const rgb = parseHexToRgb(color);
-  if (!rgb) return fallback;
-  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
-}
 
 function formatElapsed(ms: number): string {
   const sec = Math.max(0, ms) / 1000;
@@ -166,10 +143,7 @@ function applyThemeVars(root: HTMLElement, tokens: LumenTokens): void {
   s.setProperty("--lumen-btw-star-blue", tokens.starBlue);
   s.setProperty("--lumen-btw-star-lavender", tokens.starLavender);
   s.setProperty("--lumen-btw-star-rose", tokens.starRose);
-  s.setProperty(
-    "--lumen-btw-bg",
-    rgbaFromColor(tokens.surface0, tokens.isDark ? 0.95 : 0.97, tokens.surface0),
-  );
+  s.setProperty("--lumen-btw-bg", tokens.surface0);
   s.setProperty("--lumen-btw-popover-bg", tokens.surface1);
   s.setProperty(
     "--lumen-btw-header-bg",
@@ -236,6 +210,9 @@ export class LumenBtwOverlay {
   private observedComposer: Element | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private unsubTheme: (() => void) | null = null;
+  private unsubAnimationGate: (() => void) | null = null;
+  private unsubHostMotion: (() => void) | null = null;
+  private isDormant = false;
   private state: BtwOverlayViewState = {
     visible: false,
     agentLabel: "",
@@ -342,6 +319,8 @@ export class LumenBtwOverlay {
     if (typeof document === "undefined") return false;
     if (this.root && document.body.contains(this.root)) return true;
 
+    this.unsubAnimationGate?.();
+    this.unsubAnimationGate = null;
     document.getElementById(ROOT_ID)?.remove();
 
     const root = document.createElement("div");
@@ -352,6 +331,7 @@ export class LumenBtwOverlay {
 
     const card = document.createElement("div");
     card.className = "lumen-btw-card";
+    card.dataset.lumenAnimating = "false";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-label", "Lumen side thread (/btw)");
 
@@ -365,6 +345,7 @@ export class LumenBtwOverlay {
     const mascot = document.createElement("div");
     mascot.className = "lumen-btw-mascot";
     mascot.dataset.running = "false";
+    mascot.dataset.lumenAnimating = "false";
     this.populateMascot(mascot, false);
 
     const badge = document.createElement("span");
@@ -1141,23 +1122,71 @@ export class LumenBtwOverlay {
     }
   }
 
-  private syncTickTimer(running: boolean): void {
-    if (running && !this.tickTimer) {
+  private applyAnimatingAttr(animating: boolean): void {
+    const attrValue = animating ? "true" : "false";
+    if (this.card) {
+      this.card.dataset.lumenAnimating = attrValue;
+    }
+    if (this.mascotEl) {
+      this.mascotEl.dataset.lumenAnimating = attrValue;
+    }
+  }
+
+  private refreshElapsedLabels(): void {
+    if (!this.bodyEl || !this.state.visible) return;
+    const nodes = this.bodyEl.querySelectorAll<HTMLElement>("[data-lumen-started]");
+    const now = Date.now();
+    for (const node of nodes) {
+      const started = Number(node.dataset.lumenStarted);
+      if (Number.isFinite(started)) {
+        node.textContent = formatElapsed(now - started);
+      }
+    }
+  }
+
+  private syncTickTimer(shouldTick: boolean): void {
+    if (shouldTick && !this.tickTimer) {
       this.tickTimer = setInterval(() => {
-        if (!this.bodyEl || !this.state.visible) return;
-        const nodes = this.bodyEl.querySelectorAll<HTMLElement>("[data-lumen-started]");
-        const now = Date.now();
-        for (const node of nodes) {
-          const started = Number(node.dataset.lumenStarted);
-          if (Number.isFinite(started)) {
-            node.textContent = formatElapsed(now - started);
-          }
-        }
+        if (!this.bodyEl || !this.state.visible || this.isDormant) return;
+        this.refreshElapsedLabels();
       }, 200);
-    } else if (!running && this.tickTimer) {
+    } else if (!shouldTick && this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+  }
+
+  private syncAnimationGate(running: boolean): void {
+    if (this.state.visible && running && this.card) {
+      const gate = getSharedLumenAnimationGate();
+      if (!this.unsubHostMotion) {
+        this.isDormant = gate.getHostMotionState().isDormant;
+        this.unsubHostMotion = gate.subscribeHostMotion((hostState) => {
+          this.isDormant = hostState.isDormant;
+          const active = this.state.visible && this.isRunning();
+          this.syncTickTimer(active && !this.isDormant);
+          if (active && !this.isDormant) {
+            this.refreshElapsedLabels();
+          }
+        });
+      }
+      if (!this.unsubAnimationGate) {
+        this.applyAnimatingAttr(gate.isTargetAnimating(this.card));
+        this.unsubAnimationGate = gate.subscribeRunningTarget(this.card, (shouldAnimate) => {
+          this.applyAnimatingAttr(shouldAnimate);
+        });
+      }
+      this.syncTickTimer(!this.isDormant);
+      return;
+    }
+
+    this.unsubAnimationGate?.();
+    this.unsubAnimationGate = null;
+    this.unsubHostMotion?.();
+    this.unsubHostMotion = null;
+    this.isDormant = false;
+    this.applyAnimatingAttr(false);
+    this.syncTickTimer(false);
   }
 
   private renderTurnNode(turn: BtwTurn): HTMLDivElement {
@@ -1281,7 +1310,7 @@ export class LumenBtwOverlay {
     if (!this.state.visible) {
       if (this.root) this.root.style.display = "none";
       this.closePopovers();
-      this.syncTickTimer(false);
+      this.syncAnimationGate(false);
       return;
     }
 
@@ -1292,7 +1321,7 @@ export class LumenBtwOverlay {
     }
 
     const running = this.isRunning();
-    this.syncTickTimer(running);
+    this.syncAnimationGate(running);
 
     if (this.mascotEl && this.mascotEl.dataset.running !== String(running)) {
       this.mascotEl.dataset.running = String(running);
@@ -1426,7 +1455,7 @@ export class LumenBtwOverlay {
   }
 
   public destroy(): void {
-    this.syncTickTimer(false);
+    this.syncAnimationGate(false);
     if (this.rafAnchor !== null) {
       cancelAnimationFrame(this.rafAnchor);
       this.rafAnchor = null;

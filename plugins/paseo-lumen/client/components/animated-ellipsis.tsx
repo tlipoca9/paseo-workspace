@@ -30,7 +30,12 @@ export const AnimatedEllipsis = memo(function AnimatedEllipsis({
     );
   }
   return (
-    <span className="lumen-ellipsis" aria-hidden="true" style={inlineStyle}>
+    <span
+      className="lumen-ellipsis"
+      data-lumen-animating="true"
+      aria-hidden="true"
+      style={inlineStyle}
+    >
       <span>.</span>
       <span>.</span>
       <span>.</span>

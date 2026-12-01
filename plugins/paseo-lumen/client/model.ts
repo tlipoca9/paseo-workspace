@@ -1282,7 +1282,7 @@ export function buildStepTrailPresentation(input: {
   let canceledCount = 0;
 
   for (const entry of entries) {
-    if (isActiveStatus(entry.status)) runningCount += 1;
+    if (agentRunning && isActiveStatus(entry.status)) runningCount += 1;
     else if (entry.status === "canceled") canceledCount += 1;
   }
 
@@ -1295,13 +1295,15 @@ export function buildStepTrailPresentation(input: {
 
   let headline = `${actor} 的行动记录`;
   let foundRunning = false;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i]!;
-    if (!isActiveStatus(entry.status)) continue;
-    const action = normalizeToolActionKind(entry.toolKind);
-    headline = pickPersonaActionLine(actor, action, `${seed}:${i}`);
-    foundRunning = true;
-    break;
+  if (agentRunning) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (!isActiveStatus(entry.status)) continue;
+      const action = normalizeToolActionKind(entry.toolKind);
+      headline = pickPersonaActionLine(actor, action, `${seed}:${i}`);
+      foundRunning = true;
+      break;
+    }
   }
   if (!foundRunning && tailActive) {
     headline = pickPersonaActionLine(actor, "thinking", `${seed}:${count}`);

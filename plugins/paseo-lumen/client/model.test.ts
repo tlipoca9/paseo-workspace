@@ -296,6 +296,33 @@ test("buildStepTrailPresentation keeps summaries minimal, tracks touched files, 
   assert.equal(idleWithFailed.mascotMode, "gemini-idle");
   // Intermediate failures are intentionally silent in the StepTrail header
   assert.deepEqual(idleWithFailed.statuses, []);
+
+  // Historical trails in a completed/idle agent never animate even with stale running entries
+  const staleHistorical = buildStepTrailPresentation({
+    entries,
+    actor: "Gemini",
+    isTail: false,
+    agentRunning: false,
+    seed: "s1",
+  });
+  assert.equal(staleHistorical.isActive, false);
+  assert.equal(staleHistorical.mascotMode, "gemini-idle");
+  assert.deepEqual(staleHistorical.statuses, []);
+  assert.equal(staleHistorical.headline, "Gemini 的行动记录");
+
+  // Completed non-tail historical trails stay idle even while the agent is actively running a later turn
+  const completedEarlierTurn = buildStepTrailPresentation({
+    entries: [
+      { id: "1", sourceId: "s1", kind: "lumen-tool-call", toolKind: "read", status: "completed" },
+    ],
+    actor: "Gemini",
+    isTail: false,
+    agentRunning: true,
+    seed: "s1",
+  });
+  assert.equal(completedEarlierTurn.isActive, false);
+  assert.equal(completedEarlierTurn.mascotMode, "gemini-idle");
+  assert.deepEqual(completedEarlierTurn.statuses, []);
 });
 
 test("helpers format paths, diffs, and reasoning previews cleanly", () => {

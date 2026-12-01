@@ -359,7 +359,7 @@ export function getLumenTokens(colors: PluginThemeColors): LumenTokens {
 
 const STYLE_ELEMENT_ID = "paseo-lumen-styles";
 
-const LUMEN_CSS = `
+export const LUMEN_CSS = `
 .lumen-contain {
   contain: layout style;
 }
@@ -417,20 +417,32 @@ const LUMEN_CSS = `
   background-size: 100% 100%;
   background-position: center;
   pointer-events: none;
-  will-change: transform, opacity;
 }
 .lumen-mascot-f1 {
   transform-origin: 50% 96%;
-  animation: lumen-mascot-motion 3.4s ease-in-out infinite;
 }
 .lumen-mascot-f2 {
   transform-origin: 50% 96%;
   opacity: 0;
-  animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f2 3.4s ease-in-out infinite;
 }
 .lumen-mascot-f3 {
   transform-origin: 50% 96%;
   opacity: 0;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-layer,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-layer {
+  will-change: transform, opacity;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f1,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f1 {
+  animation: lumen-mascot-motion 3.4s ease-in-out infinite;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f2,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f2 {
+  animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f2 3.4s ease-in-out infinite;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f3,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f3 {
   animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f3 3.4s ease-in-out infinite;
 }
 .lumen-mascot-idle {
@@ -458,6 +470,9 @@ const LUMEN_CSS = `
   border-radius: 999px;
   display: inline-block;
   flex-shrink: 0;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-dot-pulse[data-lumen-animating="true"],
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-activity-dot {
   animation: lumen-pulse 1.4s ease-in-out infinite;
 }
 .lumen-node-active {
@@ -469,6 +484,8 @@ const LUMEN_CSS = `
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-node-active[data-lumen-animating="true"] {
   animation: lumen-node-glow 1.6s ease-in-out infinite;
 }
 .lumen-chevron {
@@ -499,12 +516,14 @@ const LUMEN_CSS = `
 }
 .lumen-ellipsis > span {
   display: inline-block;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span {
   animation: lumen-ellipsis-wave 1.35s ease-in-out infinite;
 }
-.lumen-ellipsis > span:nth-child(2) {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(2) {
   animation-delay: 0.18s;
 }
-.lumen-ellipsis > span:nth-child(3) {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(3) {
   animation-delay: 0.36s;
 }
 @keyframes lumen-mascot-motion {
@@ -568,8 +587,6 @@ const LUMEN_CSS = `
   border-radius: 14px;
   border: 1px solid var(--lumen-btw-border);
   background: var(--lumen-btw-bg);
-  backdrop-filter: blur(18px) saturate(135%);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
   box-shadow: var(--lumen-btw-shadow);
   overflow: hidden;
   animation: lumen-btw-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -954,7 +971,6 @@ const LUMEN_CSS = `
   border-radius: 999px;
   background: var(--lumen-btw-star-lavender);
   box-shadow: 0 0 8px var(--lumen-btw-star-lavender);
-  animation: lumen-pulse 1.4s ease-in-out infinite;
   flex-shrink: 0;
 }
 .lumen-btw-answer-wrap {
@@ -1074,6 +1090,8 @@ const LUMEN_CSS = `
   background: var(--lumen-btw-star-lavender);
   vertical-align: -2px;
   margin-left: 3px;
+}
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-caret {
   animation: lumen-btw-caret 1s steps(1) infinite;
 }
 .lumen-btw-error {
@@ -1252,8 +1270,6 @@ const LUMEN_CSS = `
   border-radius: 999px;
   border: 1px solid var(--lumen-btw-pill-border);
   background: var(--lumen-btw-bg);
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
   color: var(--lumen-btw-fg);
   font-family: var(--lumen-btw-font-ui);
   font-size: 11.5px;
@@ -1397,11 +1413,65 @@ const LUMEN_CSS = `
 }
 [data-testid="chat-outline-preview"] {
   border-color: rgba(174, 142, 255, 0.34) !important;
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(174, 142, 255, 0.14) !important;
 }
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-layer,
+:root[data-paseo-dormant="true"] .lumen-mascot-layer {
+  will-change: auto !important;
+}
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f1,
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f2,
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f3,
+:root[data-paseo-ambient-motion="off"] .lumen-dot-pulse,
+:root[data-paseo-ambient-motion="off"] .lumen-node-active,
+:root[data-paseo-ambient-motion="off"] .lumen-ellipsis > span,
+:root[data-paseo-ambient-motion="off"] .lumen-btw-activity-dot,
+:root[data-paseo-ambient-motion="off"] .lumen-btw-caret {
+  animation: none !important;
+}
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f1,
+:root[data-paseo-ambient-motion="off"] .lumen-ellipsis > span,
+:root[data-paseo-dormant="true"] .lumen-mascot-f1,
+:root[data-paseo-dormant="true"] .lumen-ellipsis > span {
+  opacity: 1 !important;
+  transform: none !important;
+}
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f2,
+:root[data-paseo-ambient-motion="off"] .lumen-mascot-f3,
+:root[data-paseo-dormant="true"] .lumen-mascot-f2,
+:root[data-paseo-dormant="true"] .lumen-mascot-f3 {
+  opacity: 0 !important;
+}
+:root[data-paseo-dormant="true"] .lumen-mascot-f1,
+:root[data-paseo-dormant="true"] .lumen-mascot-f2,
+:root[data-paseo-dormant="true"] .lumen-mascot-f3,
+:root[data-paseo-dormant="true"] .lumen-dot-pulse,
+:root[data-paseo-dormant="true"] .lumen-node-active,
+:root[data-paseo-dormant="true"] .lumen-ellipsis > span,
+:root[data-paseo-dormant="true"] .lumen-chevron,
+:root[data-paseo-dormant="true"] .lumen-summary,
+:root[data-paseo-dormant="true"] .lumen-step-card,
+:root[data-paseo-dormant="true"] .lumen-collapse,
+:root[data-paseo-dormant="true"] .lumen-copy-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-card,
+:root[data-paseo-dormant="true"] .lumen-btw-model-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-seg-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-icon-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-picker-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-action-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-textarea,
+:root[data-paseo-dormant="true"] .lumen-btw-send-btn,
+:root[data-paseo-dormant="true"] .lumen-btw-activity-dot,
+:root[data-paseo-dormant="true"] .lumen-btw-caret,
+:root[data-paseo-dormant="true"] .lumen-sel-pill,
+:root[data-paseo-dormant="true"] .enrm-text tbody td {
+  animation: none !important;
+  transition: none !important;
+}
 @media (prefers-reduced-motion: reduce) {
+  .lumen-mascot-layer {
+    will-change: auto !important;
+  }
   .lumen-mascot-f1,
   .lumen-mascot-f2,
   .lumen-mascot-f3,
@@ -1412,9 +1482,11 @@ const LUMEN_CSS = `
   .lumen-summary,
   .lumen-step-card,
   .lumen-collapse,
+  .lumen-copy-btn,
   .lumen-btw-card,
   .lumen-btw-activity-dot,
   .lumen-btw-caret,
+  .lumen-sel-pill,
   .enrm-text tbody td {
     animation: none !important;
     transition: none !important;
