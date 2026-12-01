@@ -74,7 +74,7 @@ describe("LUMEN_CSS static backdrop blur removal", () => {
 });
 
 describe("LUMEN_CSS triple-gated infinite animations & idle will-change removal", () => {
-  const ROOT_ACTIVE_GUARD = `:root:not([${PASEO_DORMANT_ATTR}="true"]):not([${PASEO_AMBIENT_MOTION_ATTR}="off"])`;
+  const ROOT_ACTIVE_GUARD = `:root:not([${PASEO_DORMANT_ATTR}="true"]):not([${PASEO_AMBIENT_MOTION_ATTR}="false"])`;
   const ANIMATING_ATTR_SELECTOR = `[${LUMEN_ANIMATING_ATTR}="true"]`;
 
   it("never puts permanent will-change on idle .lumen-mascot-layer", () => {
@@ -179,17 +179,17 @@ describe("LUMEN_CSS triple-gated infinite animations & idle will-change removal"
       ".lumen-copy-btn",
     ];
 
-    const ambientOffPrefix = `:root[${PASEO_AMBIENT_MOTION_ATTR}="off"]`;
+    const ambientDisabledPrefix = `:root[${PASEO_AMBIENT_MOTION_ATTR}="false"]`;
     const dormantPrefix = `:root[${PASEO_DORMANT_ATTR}="true"]`;
 
     for (const target of infiniteTargets) {
       const ambientStop = rules.some(
         (r) =>
           r.media === null &&
-          r.selector === `${ambientOffPrefix} ${target}` &&
+          r.selector === `${ambientDisabledPrefix} ${target}` &&
           /animation\s*:\s*none\s*!important/i.test(r.body),
       );
-      assert.ok(ambientStop, `expected ambient-motion-off stop rule for ${target}`);
+      assert.ok(ambientStop, `expected ambient-motion=false stop rule for ${target}`);
 
       const dormantStop = rules.some(
         (r) =>
@@ -201,18 +201,18 @@ describe("LUMEN_CSS triple-gated infinite animations & idle will-change removal"
       assert.ok(dormantStop, `expected dormancy stop rule for ${target}`);
     }
 
-    // Ambient-motion-off must NOT freeze short interactive transitions
+    // data-paseo-ambient-motion="false" must NOT freeze short interactive transitions
     for (const interactive of interactiveTransitions) {
       const ambientFreezesTransition = rules.some(
         (r) =>
           r.media === null &&
-          r.selector === `${ambientOffPrefix} ${interactive}` &&
+          r.selector === `${ambientDisabledPrefix} ${interactive}` &&
           /transition\s*:\s*none/i.test(r.body),
       );
       assert.equal(
         ambientFreezesTransition,
         false,
-        `ambient-motion-off should not freeze interactive transition on ${interactive}`,
+        `ambient-motion=false should not freeze interactive transition on ${interactive}`,
       );
 
       const dormantFreezesTransition = rules.some(
@@ -227,15 +227,15 @@ describe("LUMEN_CSS triple-gated infinite animations & idle will-change removal"
       );
     }
 
-    // Mascot layer will-change resets to auto under ambient-off, dormancy, and prefers-reduced-motion
+    // Mascot layer will-change resets to auto under ambient-motion=false, dormancy, and prefers-reduced-motion
     assert.ok(
       rules.some(
         (r) =>
           r.media === null &&
-          r.selector === `${ambientOffPrefix} .lumen-mascot-layer` &&
+          r.selector === `${ambientDisabledPrefix} .lumen-mascot-layer` &&
           /will-change\s*:\s*auto\s*!important/i.test(r.body),
       ),
-      "ambient-motion-off must reset .lumen-mascot-layer will-change to auto",
+      "ambient-motion=false must reset .lumen-mascot-layer will-change to auto",
     );
     assert.ok(
       rules.some(

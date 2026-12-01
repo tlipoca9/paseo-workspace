@@ -429,20 +429,20 @@ export const LUMEN_CSS = `
   transform-origin: 50% 96%;
   opacity: 0;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-layer,
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-layer {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-layer,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-layer {
   will-change: transform, opacity;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f1,
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f1 {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f1,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f1 {
   animation: lumen-mascot-motion 3.4s ease-in-out infinite;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f2,
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f2 {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f2,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f2 {
   animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f2 3.4s ease-in-out infinite;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f3,
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f3 {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-mascot-active[data-lumen-animating="true"] > .lumen-mascot-f3,
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-mascot[data-running="true"] > .lumen-mascot-f3 {
   animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f3 3.4s ease-in-out infinite;
 }
 .lumen-mascot-idle {
@@ -471,8 +471,8 @@ export const LUMEN_CSS = `
   display: inline-block;
   flex-shrink: 0;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-dot-pulse[data-lumen-animating="true"],
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-activity-dot {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-dot-pulse[data-lumen-animating="true"],
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-activity-dot {
   animation: lumen-pulse 1.4s ease-in-out infinite;
 }
 .lumen-node-active {
@@ -485,7 +485,7 @@ export const LUMEN_CSS = `
   justify-content: center;
   box-sizing: border-box;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-node-active[data-lumen-animating="true"] {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-node-active[data-lumen-animating="true"] {
   animation: lumen-node-glow 1.6s ease-in-out infinite;
 }
 .lumen-chevron {
@@ -517,13 +517,13 @@ export const LUMEN_CSS = `
 .lumen-ellipsis > span {
   display: inline-block;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-ellipsis[data-lumen-animating="true"] > span {
   animation: lumen-ellipsis-wave 1.35s ease-in-out infinite;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(2) {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(2) {
   animation-delay: 0.18s;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(3) {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-ellipsis[data-lumen-animating="true"] > span:nth-child(3) {
   animation-delay: 0.36s;
 }
 @keyframes lumen-mascot-motion {
@@ -1091,7 +1091,7 @@ export const LUMEN_CSS = `
   vertical-align: -2px;
   margin-left: 3px;
 }
-:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="off"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-caret {
+:root:not([data-paseo-dormant="true"]):not([data-paseo-ambient-motion="false"]) .lumen-btw-card[data-lumen-animating="true"] .lumen-btw-caret {
   animation: lumen-btw-caret 1s steps(1) infinite;
 }
 .lumen-btw-error {
@@ -1415,29 +1415,29 @@ export const LUMEN_CSS = `
   border-color: rgba(174, 142, 255, 0.34) !important;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(174, 142, 255, 0.14) !important;
 }
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-layer,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-layer,
 :root[data-paseo-dormant="true"] .lumen-mascot-layer {
   will-change: auto !important;
 }
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f1,
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f2,
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f3,
-:root[data-paseo-ambient-motion="off"] .lumen-dot-pulse,
-:root[data-paseo-ambient-motion="off"] .lumen-node-active,
-:root[data-paseo-ambient-motion="off"] .lumen-ellipsis > span,
-:root[data-paseo-ambient-motion="off"] .lumen-btw-activity-dot,
-:root[data-paseo-ambient-motion="off"] .lumen-btw-caret {
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f1,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f2,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f3,
+:root[data-paseo-ambient-motion="false"] .lumen-dot-pulse,
+:root[data-paseo-ambient-motion="false"] .lumen-node-active,
+:root[data-paseo-ambient-motion="false"] .lumen-ellipsis > span,
+:root[data-paseo-ambient-motion="false"] .lumen-btw-activity-dot,
+:root[data-paseo-ambient-motion="false"] .lumen-btw-caret {
   animation: none !important;
 }
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f1,
-:root[data-paseo-ambient-motion="off"] .lumen-ellipsis > span,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f1,
+:root[data-paseo-ambient-motion="false"] .lumen-ellipsis > span,
 :root[data-paseo-dormant="true"] .lumen-mascot-f1,
 :root[data-paseo-dormant="true"] .lumen-ellipsis > span {
   opacity: 1 !important;
   transform: none !important;
 }
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f2,
-:root[data-paseo-ambient-motion="off"] .lumen-mascot-f3,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f2,
+:root[data-paseo-ambient-motion="false"] .lumen-mascot-f3,
 :root[data-paseo-dormant="true"] .lumen-mascot-f2,
 :root[data-paseo-dormant="true"] .lumen-mascot-f3 {
   opacity: 0 !important;

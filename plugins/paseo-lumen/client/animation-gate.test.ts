@@ -35,7 +35,7 @@ describe("readHostMotionState", () => {
       readHostMotionState(
         createAttributeReader({
           [PASEO_DORMANT_ATTR]: "false",
-          [PASEO_AMBIENT_MOTION_ATTR]: "on",
+          [PASEO_AMBIENT_MOTION_ATTR]: "true",
         }),
       ),
       {
@@ -45,12 +45,12 @@ describe("readHostMotionState", () => {
     );
   });
 
-  it("blocks ambient motion when data-paseo-ambient-motion is off without forcing dormancy", () => {
+  it("blocks ambient motion when data-paseo-ambient-motion is false without forcing dormancy", () => {
     assert.deepEqual(
       readHostMotionState(
         createAttributeReader({
           [PASEO_DORMANT_ATTR]: "false",
-          [PASEO_AMBIENT_MOTION_ATTR]: "off",
+          [PASEO_AMBIENT_MOTION_ATTR]: "false",
         }),
       ),
       {
@@ -65,7 +65,7 @@ describe("readHostMotionState", () => {
       readHostMotionState(
         createAttributeReader({
           [PASEO_DORMANT_ATTR]: "true",
-          [PASEO_AMBIENT_MOTION_ATTR]: "on",
+          [PASEO_AMBIENT_MOTION_ATTR]: "true",
         }),
       ),
       {
@@ -295,19 +295,19 @@ describe("createLumenAnimationGate shared IntersectionObserver contract", () => 
     assert.deepEqual(visibleEvents, [true]);
     assert.deepEqual(offscreenEvents, []);
 
-    // Ambient motion turned off -> visible card stops animating; host listener sees non-dormant ambient-off
-    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "off");
+    // Ambient motion turned false -> visible card stops animating; host listener sees non-dormant ambient disabled
+    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "false");
     assert.deepEqual(visibleEvents, [true, false]);
     assert.deepEqual(offscreenEvents, []);
     assert.deepEqual(hostEvents, [{ isDormant: false, isAmbientMotionAllowed: false }]);
 
     // Redundant mutation with no state change emits nothing
-    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "off");
+    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "false");
     assert.equal(visibleEvents.length, 2);
     assert.equal(hostEvents.length, 1);
 
     // Ambient motion restored -> only visible card resumes; offscreen card stays false
-    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "on");
+    harness.setHostAttribute(PASEO_AMBIENT_MOTION_ATTR, "true");
     assert.deepEqual(visibleEvents, [true, false, true]);
     assert.deepEqual(offscreenEvents, []);
     assert.deepEqual(hostEvents, [

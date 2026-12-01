@@ -58,10 +58,10 @@ export function readHostMotionState(root: AttributeReader | null): HostMotionSta
     return { isDormant: false, isAmbientMotionAllowed: true };
   }
   const isDormant = root.getAttribute(PASEO_DORMANT_ATTR) === "true";
-  const isAmbientMotionOff = root.getAttribute(PASEO_AMBIENT_MOTION_ATTR) === "off";
+  const isAmbientMotionDisabled = root.getAttribute(PASEO_AMBIENT_MOTION_ATTR) === "false";
   return {
     isDormant,
-    isAmbientMotionAllowed: !isDormant && !isAmbientMotionOff,
+    isAmbientMotionAllowed: !isDormant && !isAmbientMotionDisabled,
   };
 }
 
