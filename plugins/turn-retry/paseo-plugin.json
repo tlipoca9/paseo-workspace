@@ -1,7 +1,7 @@
 {
   "id": "turn-retry",
   "name": "Turn Retry",
-  "description": "Automatically retries transient Cursor RetriableError turn interruptions in place with exponential backoff, failing the turn if retries are exhausted.",
+  "description": "Automatically continues interrupted turns in place: exponential backoff retry for Cursor RetriableError and 5h quota auto-wait/resume for Antigravity.",
   "requirements": {
     "paseo": ">=0.18.2"
   }

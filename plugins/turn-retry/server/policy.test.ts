@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PluginTurnFinishEvent } from "@getpaseo/plugin/server";
 import {
+  DEFAULT_ANTIGRAVITY_RESUME_PROMPT,
   TURN_RETRY_DEFAULTS,
   computeExponentialBackoffMs,
   evaluateTurnFinish,
   extractTrailingRetriableError,
+  formatResumeClock,
+  parseResetDurationMs,
 } from "./policy.ts";
 
 function makeEvent(overrides: Partial<PluginTurnFinishEvent> = {}): PluginTurnFinishEvent {
@@ -29,6 +32,29 @@ function makeEvent(overrides: Partial<PluginTurnFinishEvent> = {}): PluginTurnFi
         ? overrides.lastAssistantText
         : "Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)",
   };
+}
+
+function makeAgyEvent(overrides: Partial<PluginTurnFinishEvent> = {}): PluginTurnFinishEvent {
+  return makeEvent({
+    agent: {
+      id: "agent-agy-1",
+      workspaceId: "wks-1",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd: "/tmp/work",
+      title: "Antigravity Agent",
+      background: false,
+      metadata: {},
+      ...overrides.agent,
+    },
+    outcome: overrides.outcome ?? { kind: "completed" },
+    attempt: overrides.attempt ?? 0,
+    lastAssistantText:
+      overrides.lastAssistantText !== undefined
+        ? overrides.lastAssistantText
+        : "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6m52s.",
+    ...overrides,
+  });
 }
 
 describe("extractTrailingRetriableError", () => {
@@ -80,7 +106,28 @@ describe("computeExponentialBackoffMs", () => {
   });
 });
 
-describe("evaluateTurnFinish", () => {
+describe("parseResetDurationMs and formatResumeClock", () => {
+  it("parses compact Antigravity reset durations including multi-hour weekly windows", () => {
+    assert.equal(
+      parseResetDurationMs(
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6m52s.",
+      ),
+      (6 * 60 + 52) * 1000,
+    );
+    assert.equal(parseResetDurationMs("Resets in 1h 23m 45s"), (3600 + 23 * 60 + 45) * 1000);
+    assert.equal(parseResetDurationMs("Resets in 59h20m33s."), (59 * 3600 + 20 * 60 + 33) * 1000);
+    assert.equal(parseResetDurationMs("RESOURCE_EXHAUSTED (code 429)"), null);
+  });
+
+  it("formats same-day times as HH:MM:SS and cross-day times as MM-DD HH:MM:SS", () => {
+    const base = new Date(2026, 11, 1, 14, 0, 0).getTime();
+    assert.equal(formatResumeClock(base + 15 * 60 * 1000 + 5 * 1000, base), "14:15:05");
+    const late = new Date(2026, 11, 1, 23, 30, 0).getTime();
+    assert.equal(formatResumeClock(late + 90 * 60 * 1000, late), "12-02 01:00:00");
+  });
+});
+
+describe("evaluateTurnFinish (Cursor)", () => {
   it("continues up to 3 times with 1s / 2s / 4s backoff, then fails on exhaustion", () => {
     const first = evaluateTurnFinish(makeEvent({ attempt: 0 }), TURN_RETRY_DEFAULTS);
     assert.equal(first.action, "continue");
@@ -126,7 +173,7 @@ describe("evaluateTurnFinish", () => {
     );
   });
 
-  it("ignores non-cursor providers and normal completions", () => {
+  it("ignores non-handled providers and normal completions", () => {
     assert.deepEqual(
       evaluateTurnFinish(
         makeEvent({
@@ -175,6 +222,112 @@ describe("evaluateTurnFinish", () => {
   it("does nothing when disabled", () => {
     assert.deepEqual(
       evaluateTurnFinish(makeEvent(), { ...TURN_RETRY_DEFAULTS, enabled: false }),
+      { action: "finish" },
+    );
+  });
+});
+
+describe("evaluateTurnFinish (Antigravity 5h quota)", () => {
+  it("schedules continuation with reset duration + buffer and exact target clock time", () => {
+    const nowMs = new Date(2026, 11, 1, 14, 0, 0).getTime();
+    const decision = evaluateTurnFinish(makeAgyEvent({ attempt: 0 }), TURN_RETRY_DEFAULTS, {
+      nowMs,
+    });
+    assert.equal(decision.action, "continue");
+    assert.equal(decision.delayMs, (6 * 60 + 52 + 30) * 1000);
+    assert.equal(decision.prompt, DEFAULT_ANTIGRAVITY_RESUME_PROMPT);
+    assert.equal(
+      decision.statusLabel,
+      "等待 Antigravity 5h 配额恢复，预计 14:07:22 自动继续（第 1/6 次）",
+    );
+  });
+
+  it("handles failed turns with ACP 429 + reset duration and trailing warning lines", () => {
+    const nowMs = new Date(2026, 11, 1, 14, 0, 0).getTime();
+    const failed = evaluateTurnFinish(
+      makeAgyEvent({
+        outcome: {
+          kind: "failed",
+          error: {
+            message:
+              "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h27m5s.",
+          },
+        },
+        lastAssistantText: null,
+      }),
+      TURN_RETRY_DEFAULTS,
+      { nowMs },
+    );
+    assert.equal(failed.action, "continue");
+    assert.equal(failed.delayMs, (3600 + 27 * 60 + 5 + 30) * 1000);
+    assert.equal(
+      failed.statusLabel,
+      "等待 Antigravity 5h 配额恢复，预计 15:27:35 自动继续（第 1/6 次）",
+    );
+
+    const trailing = evaluateTurnFinish(
+      makeAgyEvent({
+        lastAssistantText:
+          "Finished step 1.\n\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 5m.",
+      }),
+      TURN_RETRY_DEFAULTS,
+      { nowMs },
+    );
+    assert.equal(trailing.action, "continue");
+    assert.equal(trailing.delayMs, (5 * 60 + 30) * 1000);
+  });
+
+  it("ignores normal replies quoting quota text, weekly resets > 6h, and bare 429 without duration", () => {
+    assert.deepEqual(
+      evaluateTurnFinish(
+        makeAgyEvent({
+          lastAssistantText:
+            'The log says "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6m52s."',
+        }),
+        TURN_RETRY_DEFAULTS,
+      ),
+      { action: "finish" },
+    );
+
+    assert.deepEqual(
+      evaluateTurnFinish(
+        makeAgyEvent({
+          outcome: {
+            kind: "failed",
+            error: {
+              message:
+                "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h20m33s.",
+            },
+          },
+          lastAssistantText: null,
+        }),
+        TURN_RETRY_DEFAULTS,
+      ),
+      { action: "finish" },
+    );
+
+    assert.deepEqual(
+      evaluateTurnFinish(
+        makeAgyEvent({
+          outcome: { kind: "failed", error: { message: "RESOURCE_EXHAUSTED (code 429)" } },
+          lastAssistantText: null,
+        }),
+        TURN_RETRY_DEFAULTS,
+      ),
+      { action: "finish" },
+    );
+  });
+
+  it("fails after reaching antigravityMaxResumes and respects the provider toggle", () => {
+    const exhausted = evaluateTurnFinish(makeAgyEvent({ attempt: 6 }), TURN_RETRY_DEFAULTS);
+    assert.equal(exhausted.action, "fail");
+    assert.equal(exhausted.code, "antigravity_quota_resume_exhausted");
+
+    assert.deepEqual(
+      evaluateTurnFinish(makeAgyEvent({ attempt: 0 }), {
+        ...TURN_RETRY_DEFAULTS,
+        antigravityQuotaResumeEnabled: false,
+      }),
       { action: "finish" },
     );
   });

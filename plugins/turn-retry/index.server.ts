@@ -18,6 +18,9 @@ export default function contribute(server: PluginServerContext) {
 
   const removeHook = server.addHook("agent.turn.finish.before", async (event) => {
     const decision = evaluateTurnFinish(event, config);
+    const maxAttempts =
+      event.agent.provider === "antigravity" ? config.antigravityMaxResumes : config.maxRetries;
+
     if (decision.action === "continue") {
       console.log(
         JSON.stringify({
@@ -27,8 +30,9 @@ export default function contribute(server: PluginServerContext) {
           background: event.agent.background,
           turnId: event.turnId,
           attempt: event.attempt + 1,
-          maxRetries: config.maxRetries,
+          maxAttempts,
           delayMs: decision.delayMs ?? 0,
+          statusLabel: decision.statusLabel,
         }),
       );
     } else if (decision.action === "fail") {
@@ -40,6 +44,7 @@ export default function contribute(server: PluginServerContext) {
           background: event.agent.background,
           turnId: event.turnId,
           attempts: event.attempt,
+          code: decision.code,
           error: decision.error,
         }),
       );
