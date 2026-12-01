@@ -103,6 +103,71 @@ export interface OmRuntime {
 
 const MODEL_FETCH_TIMEOUT_MS = 5_000;
 
+interface RolloverDeferral {
+  reason: string;
+  actionCode: string;
+  actionParams?: Record<string, string | number>;
+}
+
+function hasActiveBackgroundWork(snapshot: PaseoAgent): boolean {
+  const bg = snapshot.backgroundWork;
+  if (!bg) return false;
+  const running = bg.runningCount ?? bg.count;
+  return running > 0;
+}
+
+function classifyRolloverDeferral(snapshot: PaseoAgent): RolloverDeferral | null {
+  if (snapshot.status !== "idle") {
+    return {
+      reason: `Agent is currently ${snapshot.status}; deferred rollover.`,
+      actionCode: "rollover_deferred_busy",
+      actionParams: { status: snapshot.status },
+    };
+  }
+  if ((snapshot.pendingPermissions?.length ?? 0) > 0) {
+    return {
+      reason: "Pending permission requests must be resolved first; deferred rollover.",
+      actionCode: "rollover_deferred_permissions",
+    };
+  }
+  if (hasActiveBackgroundWork(snapshot)) {
+    return {
+      reason: "Background work is still running; deferred rollover.",
+      actionCode: "rollover_deferred_background_work",
+    };
+  }
+  return null;
+}
+
+function classifySwitchBusyError(message: string): RolloverDeferral | null {
+  if (/has running subagents/i.test(message)) {
+    return {
+      reason: "Background subagents are still running; deferred rollover.",
+      actionCode: "rollover_deferred_subagents",
+    };
+  }
+  if (/has (?:active|pending) background work/i.test(message)) {
+    return {
+      reason: "Background work is still running; deferred rollover.",
+      actionCode: "rollover_deferred_background_work",
+    };
+  }
+  if (/has pending permission requests/i.test(message)) {
+    return {
+      reason: "Pending permission requests must be resolved first; deferred rollover.",
+      actionCode: "rollover_deferred_permissions",
+    };
+  }
+  if (/cannot switch provider while agent .* is running/i.test(message)) {
+    return {
+      reason: "Agent is currently running; deferred rollover.",
+      actionCode: "rollover_deferred_busy",
+      actionParams: { status: "running" },
+    };
+  }
+  return null;
+}
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -517,6 +582,28 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
       return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const deferred = classifySwitchBusyError(message);
+      if (deferred) {
+        store.updateAgentMeta(agentId, {
+          pendingRollover: true,
+        });
+        const result = {
+          triggered: false,
+          reason: deferred.reason,
+          actionCode: deferred.actionCode,
+          ...(deferred.actionParams ? { actionParams: deferred.actionParams } : {}),
+        };
+        if (options?.recordResult) {
+          recordActionResult(agentId, {
+            action: "rollover",
+            ok: false,
+            message: result.reason,
+            actionCode: result.actionCode,
+            actionParams: result.actionParams,
+          });
+        }
+        return result;
+      }
       store.updateAgentMeta(agentId, {
         lastError: `Session rollover failed: ${message}`,
         lastRunAt: new Date().toISOString(),
@@ -618,13 +705,14 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
         actionCode: "rollover_agent_not_found",
       };
     }
-    if (snapshot.status !== "idle") {
+    const deferral = classifyRolloverDeferral(snapshot);
+    if (deferral) {
       store.updateAgentMeta(agentId, { pendingRollover: true });
       return {
         triggered: false,
-        reason: `Agent is currently ${snapshot.status}; deferred rollover.`,
-        actionCode: "rollover_deferred_busy",
-        actionParams: { status: snapshot.status },
+        reason: deferral.reason,
+        actionCode: deferral.actionCode,
+        ...(deferral.actionParams ? { actionParams: deferral.actionParams } : {}),
       };
     }
 
@@ -1316,14 +1404,15 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
           status: buildStatusSync(agentId),
         };
       }
-      if (snapshot.status !== "idle") {
+      const deferral = classifyRolloverDeferral(snapshot);
+      if (deferral) {
         store.updateAgentMeta(agentId, { pendingRollover: true });
         notifySubscribers(agentId);
         return {
           ok: false,
-          message: `Agent is currently ${snapshot.status}; deferred rollover.`,
-          actionCode: "rollover_deferred_busy",
-          actionParams: { status: snapshot.status },
+          message: deferral.reason,
+          actionCode: deferral.actionCode,
+          ...(deferral.actionParams ? { actionParams: deferral.actionParams } : {}),
           status: buildStatusSync(agentId),
         };
       }

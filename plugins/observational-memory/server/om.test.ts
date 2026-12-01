@@ -1189,4 +1189,179 @@ describe("end-to-end Observational Memory runtime, recall tool, and IPC bridge",
       await runtime.dispose();
     }
   });
+
+  it("defers auto and manual rollover when background work, permissions, or subagents are active, but allows daemon watches", async () => {
+    const store = new ObservationalMemoryLedgerStore(":memory:");
+    const settings: ObservationalMemorySettings = {
+      ...OM_SETTINGS_DEFAULTS,
+      observeAfterTokens: 999_999,
+      reflectAfterTokens: 999_999,
+      compactAfterTokens: 500,
+      autoRolloverEnabled: true,
+      passive: false,
+    };
+
+    const switchCalls: unknown[] = [];
+    let currentBackgroundWork: { count: number; runningCount?: number } | undefined;
+    let currentPendingPermissions: Array<{ id: string }> = [];
+    let switchError: Error | null = null;
+    let currentContextTokens = 900;
+
+    const mockPaseo = {
+      agents: {
+        ref(agentId: string) {
+          const buildAgent = () => ({
+            id: agentId,
+            provider: "cursor",
+            model: "claude-4.6-sonnet",
+            cwd: "/tmp/proj",
+            workspaceId: "ws-1",
+            status: "idle",
+            labels: {},
+            pendingPermissions: currentPendingPermissions,
+            ...(currentBackgroundWork ? { backgroundWork: currentBackgroundWork } : {}),
+            lastUsage: {
+              contextWindowUsedTokens: currentContextTokens,
+              contextWindowMaxTokens: 200_000,
+            },
+          });
+          return {
+            async refresh() {
+              return { agent: buildAgent() };
+            },
+            timeline: {
+              async refetch() {
+                return {
+                  epoch: "ep-bg",
+                  staleCursor: false,
+                  reset: false,
+                  activeSegmentStartSeq: 0,
+                  window: { minSeq: 1, maxSeq: 1 },
+                  agent: buildAgent(),
+                  entries: [
+                    {
+                      seqStart: 1,
+                      seqEnd: 1,
+                      timestamp: "2026-12-01T16:00:00Z",
+                      item: { type: "user_message", text: "Kick off background work" },
+                    },
+                  ],
+                };
+              },
+            },
+            async switchProvider(opt: unknown) {
+              switchCalls.push(opt);
+              if (switchError) throw switchError;
+              return null;
+            },
+          };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const runtime = createObservationalMemoryRuntime({
+      paseo: mockPaseo,
+      getSettings: () => settings,
+      store,
+      runner: {
+        async run() {
+          throw new Error("worker not expected");
+        },
+        dispose() {},
+      },
+      enableBridge: false,
+    });
+
+    try {
+      store.ensureAgentMeta("agent-bg", {
+        provider: "cursor",
+        model: "claude-4.6-sonnet",
+        cwd: "/tmp/proj",
+      });
+      store.appendObservations([
+        {
+          id: "bgobs0000001",
+          agentId: "agent-bg",
+          seq: 1,
+          content: "Existing memory",
+          timestamp: "2026-12-01 16:00",
+          relevance: "high",
+          tokenCount: 10,
+          sourceEntryIds: ["seq:1"],
+          createdAt: "2026-12-01T16:00:00Z",
+        },
+      ]);
+
+      // 1. Running provider background work defers auto-rollover without calling switchProvider or setting lastError.
+      currentBackgroundWork = { count: 1, runningCount: 1 };
+      await runtime.handleTurnAfter({
+        agentId: "agent-bg",
+        workspaceId: "ws-1",
+        provider: "cursor",
+        cwd: "/tmp/proj",
+        background: false,
+        outcomeKind: "completed",
+      });
+      assert.equal(switchCalls.length, 0);
+      assert.equal(store.getAgentMeta("agent-bg")?.pendingRollover, true);
+      assert.equal(store.getAgentMeta("agent-bg")?.lastError, null);
+
+      // Manual rollover also defers cleanly with rollover_deferred_background_work.
+      const manualBg = await runtime.triggerAction("agent-bg", "rollover");
+      assert.equal(manualBg.ok, false);
+      assert.equal(manualBg.actionCode, "rollover_deferred_background_work");
+      assert.equal(switchCalls.length, 0);
+
+      // 2. Pending permission request defers rollover.
+      currentBackgroundWork = undefined;
+      currentPendingPermissions = [{ id: "perm-1" }];
+      const manualPerm = await runtime.triggerAction("agent-bg", "rollover");
+      assert.equal(manualPerm.ok, false);
+      assert.equal(manualPerm.actionCode, "rollover_deferred_permissions");
+      assert.equal(switchCalls.length, 0);
+
+      // 3. Server-side running subagent rejection defers rollover without recording a permanent lastError.
+      currentPendingPermissions = [];
+      switchError = new Error("Cannot switch provider while agent agent-bg has running subagents");
+      await runtime.handleTurnAfter({
+        agentId: "agent-bg",
+        workspaceId: "ws-1",
+        provider: "cursor",
+        cwd: "/tmp/proj",
+        background: false,
+        outcomeKind: "completed",
+      });
+      assert.equal(switchCalls.length, 1);
+      assert.equal(store.getAgentMeta("agent-bg")?.pendingRollover, true);
+      assert.equal(store.getAgentMeta("agent-bg")?.lastError, null);
+
+      const manualSub = await runtime.triggerAction("agent-bg", "rollover");
+      assert.equal(manualSub.ok, true);
+      assert.equal(manualSub.pending, true);
+      await runtime.waitForIdle("agent-bg");
+      const statusAfterSubDefer = await runtime.getStatus("agent-bg");
+      assert.equal(statusAfterSubDefer.lastError, null);
+      assert.equal(statusAfterSubDefer.lastActionResult?.ok, false);
+      assert.equal(statusAfterSubDefer.lastActionResult?.actionCode, "rollover_deferred_subagents");
+
+      // 4. Once subagents finish, daemon-owned background work (runningCount: 0, e.g. heartbeat)
+      // does NOT block rollover, and the deferred rollover succeeds on the next turn.
+      switchError = null;
+      currentBackgroundWork = { count: 1, runningCount: 0 };
+      currentContextTokens = 900;
+      await runtime.handleTurnAfter({
+        agentId: "agent-bg",
+        workspaceId: "ws-1",
+        provider: "cursor",
+        cwd: "/tmp/proj",
+        background: false,
+        outcomeKind: "completed",
+      });
+      assert.equal(switchCalls.length, 3);
+      assert.equal(store.getAgentMeta("agent-bg")?.pendingRollover, false);
+      assert.equal(store.getAgentMeta("agent-bg")?.lastError, null);
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });
