@@ -8,7 +8,7 @@ function applyPillTheme(el: HTMLElement, tokens: LumenTokens): void {
   el.style.setProperty("--lumen-btw-font-ui", tokens.fontUi);
   el.style.setProperty("--lumen-btw-fg", tokens.foreground);
   el.style.setProperty("--lumen-btw-star-lavender", tokens.starLavender);
-  el.style.setProperty("--lumen-btw-bg", tokens.isDark ? "rgba(18, 21, 30, 0.96)" : "rgba(255, 255, 255, 0.98)");
+  el.style.setProperty("--lumen-btw-bg", tokens.surface1);
   el.style.setProperty("--lumen-btw-pill-border", tokens.geminiBorder);
   el.style.setProperty(
     "--lumen-btw-shadow",

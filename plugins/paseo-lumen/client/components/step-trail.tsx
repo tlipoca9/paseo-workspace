@@ -17,6 +17,7 @@ import {
 } from "../model";
 import type { LumenTokens } from "../theme";
 import { AnimatedEllipsis } from "./animated-ellipsis";
+import { useLumenAnimationActive } from "./use-lumen-animation-active";
 
 const isWeb = Platform.OS === "web";
 
@@ -40,15 +41,21 @@ export interface StepTrailCardProps {
 const MascotBadge = memo(function MascotBadge({
   mode,
   isActive,
+  animating,
   tokens,
 }: {
   mode: "gemini-active" | "gemini-idle" | "default";
   isActive: boolean;
+  animating: boolean;
   tokens: LumenTokens;
 }) {
   if (isWeb && mode === "gemini-active") {
     return (
-      <span className="lumen-mascot-active" aria-hidden="true">
+      <span
+        className="lumen-mascot-active"
+        data-lumen-animating={animating ? "true" : "false"}
+        aria-hidden="true"
+      >
         <span
           className="lumen-mascot-layer lumen-mascot-f1"
           style={{ backgroundImage: `url("${GEMINI_BLINK_OPEN_URI}")` }}
@@ -103,12 +110,14 @@ const MascotBadge = memo(function MascotBadge({
 const TrailNode = memo(function TrailNode({
   kind,
   active,
+  animating,
   failed,
   isGemini,
   tokens,
 }: {
   kind: "lumen-tool-call" | "lumen-reasoning";
   active: boolean;
+  animating: boolean;
   failed: boolean;
   isGemini: boolean;
   tokens: LumenTokens;
@@ -120,6 +129,7 @@ const TrailNode = memo(function TrailNode({
       return (
         <span
           className="lumen-node-active"
+          data-lumen-animating={animating ? "true" : "false"}
           style={{
             border: `1.5px solid ${starColor}`,
             backgroundColor: tokens.surface1,
@@ -267,6 +277,7 @@ export const StepTrailCard = memo(function StepTrailCard({
       }),
     [entries, actor, isTail, agentRunning, seed],
   );
+  const shouldAnimate = useLumenAnimationActive(rootRef, presentation.isActive);
 
   // Duration is secondary metadata: never tick while active (prevents flicker and
   // keeps the right slot dedicated to live running/thinking status).
@@ -350,7 +361,12 @@ export const StepTrailCard = memo(function StepTrailCard({
       ref={rootRef}
       style={{ marginVertical: 5 }}
       testID="lumen-step-trail"
-      {...(isWeb ? ({ className: "lumen-contain" } as object) : {})}
+      {...(isWeb
+        ? ({
+            className: "lumen-contain",
+            dataSet: { lumenAnimating: shouldAnimate ? "true" : "false" },
+          } as object)
+        : {})}
     >
       {/* Summary Header Card */}
       <Pressable
@@ -391,13 +407,14 @@ export const StepTrailCard = memo(function StepTrailCard({
           <MascotBadge
             mode={presentation.mascotMode}
             isActive={presentation.isActive}
+            animating={shouldAnimate}
             tokens={tokens}
           />
           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
             <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", minWidth: 0 }}>
               <Text style={headlineStyle}>{headlineParts.base}</Text>
               {headlineParts.hasEllipsis ? (
-                <AnimatedEllipsis style={headlineStyle} active={presentation.isActive} />
+                <AnimatedEllipsis style={headlineStyle} active={shouldAnimate} />
               ) : null}
             </View>
             <View style={{ flexDirection: "row", alignItems: "baseline", gap: 5, minWidth: 0 }}>
@@ -452,7 +469,11 @@ export const StepTrailCard = memo(function StepTrailCard({
                 }}
               >
                 {isWeb && isAnimated ? (
-                  <span className="lumen-dot-pulse" style={{ backgroundColor: badgeColor }} />
+                  <span
+                    className="lumen-dot-pulse"
+                    data-lumen-animating={shouldAnimate ? "true" : "false"}
+                    style={{ backgroundColor: badgeColor }}
+                  />
                 ) : null}
                 <Text
                   style={{
@@ -574,7 +595,7 @@ export const StepTrailCard = memo(function StepTrailCard({
               const isSingle = entries.length === 1;
               const isFirst = idx === 0;
               const isLast = idx === entries.length - 1;
-              const active = isActiveStatus(entry.status);
+              const active = agentRunning && isActiveStatus(entry.status);
               const failed = entry.status === "failed";
 
               return (
@@ -636,6 +657,7 @@ export const StepTrailCard = memo(function StepTrailCard({
                       <TrailNode
                         kind={entry.kind}
                         active={active}
+                        animating={shouldAnimate}
                         failed={failed}
                         isGemini={isGemini}
                         tokens={tokens}

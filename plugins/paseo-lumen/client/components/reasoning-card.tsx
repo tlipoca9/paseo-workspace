@@ -13,6 +13,7 @@ import { holdRowBeforeExpand } from "../scroll-anchor";
 import { extractReasoningPreview } from "../model";
 import type { LumenTokens } from "../theme";
 import { AnimatedEllipsis } from "./animated-ellipsis";
+import { useLumenAnimationActive } from "./use-lumen-animation-active";
 
 const isWeb = Platform.OS === "web";
 
@@ -72,6 +73,8 @@ interface ReasoningCardProps {
   tokens: LumenTokens;
   /** True only when rendered standalone outside a StepTrailCard. */
   standalone?: boolean;
+  /** Whether the owning agent is actively running (completed history never animates). */
+  agentRunning?: boolean;
 }
 
 export const ReasoningCard = memo(function ReasoningCard({
@@ -80,11 +83,14 @@ export const ReasoningCard = memo(function ReasoningCard({
   actor,
   tokens,
   standalone = false,
+  agentRunning = true,
 }: ReasoningCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const rootRef = useRef<View>(null);
 
+  const isStreaming = streaming && agentRunning;
+  const shouldAnimate = useLumenAnimationActive(rootRef, isStreaming);
   const isGemini = isGeminiActor(actor);
   const { excerpt, paragraphs } = useMemo(() => extractReasoningPreview(text), [text]);
 
@@ -110,9 +116,9 @@ export const ReasoningCard = memo(function ReasoningCard({
   }, [text]);
 
   const activeHeadline = useMemo(() => {
-    if (!streaming) return null;
+    if (!isStreaming) return null;
     return splitTrailingEllipsis(pickPersonaActionLine(actor, "thinking", `${paragraphs.length}`));
-  }, [streaming, actor, paragraphs.length]);
+  }, [isStreaming, actor, paragraphs.length]);
 
   const hoverVars = useMemo(
     () =>
@@ -138,11 +144,16 @@ export const ReasoningCard = memo(function ReasoningCard({
       style={{
         borderRadius: 9,
         borderWidth: 1,
-        borderColor: streaming ? (isGemini ? tokens.geminiBorder : tokens.accentBorder) : cardBorder,
+        borderColor: isStreaming ? (isGemini ? tokens.geminiBorder : tokens.accentBorder) : cardBorder,
         backgroundColor: cardBg,
         overflow: "hidden",
       }}
-      {...(isWeb ? ({ className: "lumen-contain" } as object) : {})}
+      {...(isWeb
+        ? ({
+            className: "lumen-contain",
+            dataSet: { lumenAnimating: shouldAnimate ? "true" : "false" },
+          } as object)
+        : {})}
     >
       <Pressable
         onPress={toggleExpanded}
@@ -155,7 +166,7 @@ export const ReasoningCard = memo(function ReasoningCard({
             justifyContent: "space-between",
             gap: 8,
             paddingHorizontal: 10,
-            paddingVertical: standalone && streaming && isGemini ? 9 : 7,
+            paddingVertical: standalone && isStreaming && isGemini ? 9 : 7,
           },
           hoverVars as object,
         ]}
@@ -167,8 +178,12 @@ export const ReasoningCard = memo(function ReasoningCard({
           : {})}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-          {standalone && isGemini && streaming && isWeb ? (
-            <span className="lumen-mascot-active" aria-hidden="true">
+          {standalone && isGemini && isStreaming && isWeb ? (
+            <span
+              className="lumen-mascot-active"
+              data-lumen-animating={shouldAnimate ? "true" : "false"}
+              aria-hidden="true"
+            >
               <span
                 className="lumen-mascot-layer lumen-mascot-f1"
                 style={{ backgroundImage: `url("${GEMINI_BLINK_OPEN_URI}")` }}
@@ -207,7 +222,7 @@ export const ReasoningCard = memo(function ReasoningCard({
             </View>
           )}
 
-          {streaming && activeHeadline ? (
+          {isStreaming && activeHeadline ? (
             <View style={{ flexDirection: "row", alignItems: "baseline", flex: 1, minWidth: 0 }}>
               <Text
                 numberOfLines={1}
@@ -229,7 +244,7 @@ export const ReasoningCard = memo(function ReasoningCard({
                     fontFamily: tokens.fontUi,
                     color: accentFg,
                   }}
-                  active
+                  active={shouldAnimate}
                 />
               ) : null}
             </View>
@@ -267,9 +282,15 @@ export const ReasoningCard = memo(function ReasoningCard({
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 0 }}>
-          {streaming ? (
+          {isStreaming ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              {isWeb ? <span className="lumen-dot-pulse" style={{ backgroundColor: accentFg }} /> : null}
+              {isWeb ? (
+                <span
+                  className="lumen-dot-pulse"
+                  data-lumen-animating={shouldAnimate ? "true" : "false"}
+                  style={{ backgroundColor: accentFg }}
+                />
+              ) : null}
               <Text
                 style={{
                   fontSize: 10.5,

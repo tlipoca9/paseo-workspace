@@ -9,6 +9,7 @@ import {
 } from "../model";
 import type { LumenTokens, ToneColors } from "../theme";
 import { CodeBlock } from "./code-block";
+import { useLumenAnimationActive } from "./use-lumen-animation-active";
 
 const isWeb = Platform.OS === "web";
 
@@ -175,6 +176,8 @@ interface ToolCardProps {
   quietFailure?: boolean;
   /** Lighter visual weight for read-only exploration calls inside a StepTrail. */
   subtle?: boolean;
+  /** Whether the owning agent is actively running (completed history never animates). */
+  agentRunning?: boolean;
   onRevealPath?: (path: string) => void;
   onAskBtw?: (quote: string, mode: "fast" | "inspect") => void;
 }
@@ -185,6 +188,7 @@ export const ToolCard = memo(function ToolCard({
   geminiStyle = false,
   quietFailure = false,
   subtle = false,
+  agentRunning = true,
   onRevealPath,
   onAskBtw,
 }: ToolCardProps) {
@@ -217,7 +221,8 @@ export const ToolCard = memo(function ToolCard({
   const tone = toneForCategory(tool.category, tokens);
   const durationLabel = formatDuration(tool.durationMs);
   const isSlowDuration = typeof tool.durationMs === "number" && tool.durationMs >= 15_000;
-  const isRunning = tool.status === "running";
+  const isRunning = !tool.agentNotification && tool.status === "running" && agentRunning;
+  const shouldAnimate = useLumenAnimationActive(rootRef, isRunning);
   const isFailed = tool.status === "failed";
   const isMonoTarget = tool.category === "shell" || tool.category === "git";
 
@@ -398,7 +403,12 @@ export const ToolCard = memo(function ToolCard({
         backgroundColor: cardSurface,
         overflow: "hidden",
       }}
-      {...(isWeb ? ({ className: "lumen-contain" } as object) : {})}
+      {...(isWeb
+        ? ({
+            className: "lumen-contain",
+            dataSet: { lumenAnimating: shouldAnimate ? "true" : "false" },
+          } as object)
+        : {})}
     >
       {/* Compact single-line scannable header */}
       <Pressable
@@ -653,6 +663,7 @@ export const ToolCard = memo(function ToolCard({
               {isWeb ? (
                 <span
                   className="lumen-dot-pulse"
+                  data-lumen-animating={shouldAnimate ? "true" : "false"}
                   style={{ backgroundColor: geminiStyle ? tokens.starLavender : tokens.accent }}
                 />
               ) : null}

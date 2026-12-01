@@ -1,5 +1,6 @@
 import type { PluginClientContext, PluginComposerItemProps } from "@getpaseo/plugin/client";
 import { z } from "zod";
+import { disposeSharedLumenAnimationGate } from "./client/animation-gate";
 import { createLumenBtwController } from "./client/btw-controller";
 import { LumenSettingsScreen } from "./client/components/btw-settings";
 import { LUMEN_THEMES } from "./client/lumen-themes";
@@ -164,5 +165,6 @@ export default function contribute(client: PluginClientContext) {
     removeToolRenderer();
     removeReasoningRenderer();
     removeStepTrailRenderer();
+    disposeSharedLumenAnimationGate();
   };
 }
