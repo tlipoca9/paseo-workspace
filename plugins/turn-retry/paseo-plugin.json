@@ -1,7 +1,7 @@
 {
   "id": "turn-retry",
   "name": "Turn Retry",
-  "description": "Automatically continues interrupted turns in place: exponential backoff retry for Cursor RetriableError and 5h quota auto-wait/resume for Antigravity.",
+  "description": "Automatically continues interrupted turns in place: Cursor RetriableError backoff, plus Antigravity 5h quota auto-wait, stale model reload, and transient 404 retry.",
   "requirements": {
     "paseo": ">=0.18.2"
   }

@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   TURN_RETRY_DEFAULTS,
-  evaluateTurnFinish,
+  evaluateTurnFinishDetailed,
   turnRetrySettingsDefinition,
   type TurnRetryConfig,
 } from "./server/policy";
@@ -17,24 +17,19 @@ export default function contribute(server: PluginServerContext) {
   const unsubscribeSettings = settingsHandle.subscribe((state) => applySettings(state));
 
   const removeHook = server.addHook("agent.turn.finish.before", async (event) => {
-    const decision = evaluateTurnFinish(event, config);
+    const { decision, reason, maxAttempts } = evaluateTurnFinishDetailed(event, config);
 
     if (decision.action === "continue") {
-      const maxAttempts =
-        event.agent.provider === "antigravity"
-          ? decision.reloadSession
-            ? config.antigravityMaxModelReloads
-            : config.antigravityMaxResumes
-          : config.maxRetries;
       console.log(
         JSON.stringify({
           event: "turn_retry.continue",
+          reason,
           agentId: event.agent.id,
           provider: event.agent.provider,
           background: event.agent.background,
           turnId: event.turnId,
           attempt: event.attempt + 1,
-          maxAttempts,
+          maxAttempts: maxAttempts ?? 0,
           delayMs: decision.delayMs ?? 0,
           reloadSession: decision.reloadSession ?? false,
           statusLabel: decision.statusLabel,
@@ -44,6 +39,7 @@ export default function contribute(server: PluginServerContext) {
       console.warn(
         JSON.stringify({
           event: "turn_retry.exhausted",
+          reason,
           agentId: event.agent.id,
           provider: event.agent.provider,
           background: event.agent.background,

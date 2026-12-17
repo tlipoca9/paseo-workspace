@@ -14,6 +14,9 @@ export const DEFAULT_ANTIGRAVITY_RESUME_PROMPT =
 export const DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT =
   "Antigravity 会话进程因模型目录状态异常已自动重启，请从刚才中断的地方继续完成未完成的任务，不要重复已完成的工作。";
 
+export const DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT =
+  "Antigravity 上游请求偶发返回 404 (NOT_FOUND) 导致中断，请从刚才中断的地方继续完成未完成的任务，不要重复已完成的工作。";
+
 export type TurnRetryContinueDecision = Extract<PluginTurnFinishDecision, { action: "continue" }> & {
   reloadSession?: boolean;
 };
@@ -49,6 +52,16 @@ export const turnRetrySettingsSchema = z.object({
     .string()
     .refine((value) => value.trim().length > 0, "antigravityModelReloadPrompt must be non-empty")
     .default(DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT),
+  antigravityTransientRetryEnabled: z.boolean().default(true),
+  antigravityMaxTransientRetries: z.number().int().min(0).max(10).default(3),
+  antigravityTransientRetryBaseDelayMs: z.number().int().min(0).max(30_000).default(2_000),
+  antigravityTransientRetryPrompt: z
+    .string()
+    .refine(
+      (value) => value.trim().length > 0,
+      "antigravityTransientRetryPrompt must be non-empty",
+    )
+    .default(DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT),
 });
 
 export type TurnRetryConfig = z.infer<typeof turnRetrySettingsSchema>;
@@ -68,6 +81,10 @@ export const TURN_RETRY_DEFAULTS: TurnRetryConfig = {
   antigravityMaxModelReloads: 2,
   antigravityModelReloadBaseDelayMs: 2_000,
   antigravityModelReloadPrompt: DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT,
+  antigravityTransientRetryEnabled: true,
+  antigravityMaxTransientRetries: 3,
+  antigravityTransientRetryBaseDelayMs: 2_000,
+  antigravityTransientRetryPrompt: DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT,
 };
 
 export const turnRetrySettingsDefinition = defineSettings({
@@ -82,7 +99,23 @@ export const turnRetrySettingsDefinition = defineSettings({
 // ---------------------------------------------------------------------------
 
 const RETRIABLE_ERROR_LINE_PATTERN = /^Error:\s+RetriableError:\s*(.+)$/;
-const RETRIABLE_ERROR_MESSAGE_PATTERN = /\bRetriableError:\s*(.+)$/;
+const RETRIABLE_ERROR_MESSAGE_PATTERN = /\bRetriableError:\s*\S/;
+
+/**
+ * Transient transport errors that `cursor-agent` classifies as `RetriableError`,
+ * but whose `RetriableError:` prefix is stripped when they escape `processPrompt`'s
+ * `finally` block (e.g. `background-completion-drain.ts` `runFollowup`) and get
+ * wrapped by `@agentclientprotocol/sdk` into JSON-RPC `-32603` (`Internal error: <message>`).
+ *
+ * Only evaluated for `event.outcome.kind === "failed"` (never `lastAssistantText`).
+ */
+const CURSOR_FAILED_TRANSPORT_ERROR_PATTERNS = [
+  /\bhttp\/2 stream closed without a response\b/i,
+  /\bhttp\/2 stream closed with error code (?!INADEQUATE_SECURITY\b|HTTP_1_1_REQUIRED\b)\S/i,
+  /\b(?:ERR_HTTP2_SESSION_ERROR|NGHTTP2\w*|HTTP\/2 session not established|HTTP\/2 peer not answering|Session closed with error code)\b/i,
+  /\bConnection stalled(?:\s+repeatedly)?\b/i,
+  /\b(?:ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|UND_ERR_SOCKET|ERR_STREAM(?:_\w+)?|socket hang up|Premature close|PING timed out|connection aborted)\b/i,
+];
 
 /**
  * Extracts a Cursor ACP swallowed `Error: RetriableError: ...` from the trailing
@@ -111,8 +144,14 @@ export function extractRetriableError(event: PluginTurnFinishEvent): string | nu
     return extractTrailingRetriableError(event.lastAssistantText);
   }
   const message = event.outcome.error.message.trim();
-  const match = RETRIABLE_ERROR_MESSAGE_PATTERN.exec(message);
-  return match ? message : null;
+  if (!message) return null;
+  if (
+    RETRIABLE_ERROR_MESSAGE_PATTERN.test(message) ||
+    CURSOR_FAILED_TRANSPORT_ERROR_PATTERNS.some((pattern) => pattern.test(message))
+  ) {
+    return message;
+  }
+  return null;
 }
 
 export function computeExponentialBackoffMs(attempt: number, baseDelayMs: number): number {
@@ -365,32 +404,131 @@ function evaluateAntigravityModelReload(
   };
 }
 
-function evaluateAntigravityTurnFinish(
+// ---------------------------------------------------------------------------
+// Antigravity transient upstream 404 recovery (`NOT_FOUND (code 404)`)
+// ---------------------------------------------------------------------------
+
+const ANTIGRAVITY_TRANSIENT_NOT_FOUND_ERROR_PATTERN =
+  /\b(?:NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found|transport error\s*\(\s*NotFound,\s*HTTP\s+404\s*\)\s*:\s*Requested entity was not found)\b/i;
+
+const ANTIGRAVITY_TRANSIENT_NOT_FOUND_LINE_PATTERN =
+  /^⚠\s*(?:(?:agent executor error\s*:\s*)?(?:generating and executing\s*:\s*)?transport error\s*\(\s*NotFound,\s*HTTP\s+404\s*\)\s*:\s*Requested entity was not found\.?(?:\s*:\s*NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found\.?)?|NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found\.?)$/i;
+
+function extractTrailingAssistantTransientNotFoundNotice(
+  lastAssistantText: string | null,
+): string | null {
+  if (!lastAssistantText) return null;
+  const lines = lastAssistantText
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lastLine = lines[lines.length - 1];
+  if (
+    lastLine &&
+    lastLine.length <= 400 &&
+    ANTIGRAVITY_TRANSIENT_NOT_FOUND_LINE_PATTERN.test(lastLine)
+  ) {
+    return lastLine.slice(0, 240);
+  }
+  return null;
+}
+
+export function extractAntigravityTransientNotFoundNotice(
+  event: PluginTurnFinishEvent,
+): string | null {
+  if (event.outcome.kind === "failed") {
+    const errorBlob = [event.outcome.error.code ?? "", event.outcome.error.message]
+      .join(" ")
+      .trim();
+    return ANTIGRAVITY_TRANSIENT_NOT_FOUND_ERROR_PATTERN.test(errorBlob)
+      ? errorBlob.slice(0, 240)
+      : null;
+  }
+  return extractTrailingAssistantTransientNotFoundNotice(event.lastAssistantText);
+}
+
+function evaluateAntigravityTransientNotFound(
+  event: PluginTurnFinishEvent,
+  config: TurnRetryConfig,
+): TurnRetryDecision | null {
+  if (!config.antigravityTransientRetryEnabled || config.antigravityMaxTransientRetries <= 0) {
+    return null;
+  }
+  const notice = extractAntigravityTransientNotFoundNotice(event);
+  if (!notice) {
+    return null;
+  }
+  if (event.attempt < config.antigravityMaxTransientRetries) {
+    const nextAttempt = event.attempt + 1;
+    const delayMs = computeExponentialBackoffMs(
+      event.attempt,
+      config.antigravityTransientRetryBaseDelayMs,
+    );
+    return {
+      action: "continue",
+      prompt: config.antigravityTransientRetryPrompt,
+      delayMs,
+      statusLabel: `Antigravity 上游偶发 404，正在自动重试（第 ${nextAttempt}/${config.antigravityMaxTransientRetries} 次）`,
+    };
+  }
+  const retryWord = config.antigravityMaxTransientRetries === 1 ? "retry" : "retries";
+  return {
+    action: "fail",
+    error: `Antigravity transient 404 recovery exhausted after ${config.antigravityMaxTransientRetries} ${retryWord}: ${notice}`,
+    code: "antigravity_transient_not_found_exhausted",
+  };
+}
+
+export interface TurnRetryEvaluation {
+  decision: TurnRetryDecision;
+  reason?:
+    | "cursor_retriable_error"
+    | "antigravity_model_reload"
+    | "antigravity_transient_not_found"
+    | "antigravity_quota_resume";
+  maxAttempts?: number;
+}
+
+function evaluateAntigravityTurnFinishDetailed(
   event: PluginTurnFinishEvent,
   config: TurnRetryConfig,
   nowMs: number,
-): TurnRetryDecision {
+): TurnRetryEvaluation {
   const modelReloadDecision = evaluateAntigravityModelReload(event, config);
   if (modelReloadDecision) {
-    return modelReloadDecision;
+    return {
+      decision: modelReloadDecision,
+      reason: "antigravity_model_reload",
+      maxAttempts: config.antigravityMaxModelReloads,
+    };
+  }
+
+  const transientNotFoundDecision = evaluateAntigravityTransientNotFound(event, config);
+  if (transientNotFoundDecision) {
+    return {
+      decision: transientNotFoundDecision,
+      reason: "antigravity_transient_not_found",
+      maxAttempts: config.antigravityMaxTransientRetries,
+    };
   }
 
   if (!config.antigravityQuotaResumeEnabled || config.antigravityMaxResumes <= 0) {
-    return { action: "finish" };
+    return { decision: { action: "finish" } };
   }
 
   const notice = extractAntigravityQuotaNotice(event);
   if (!notice) {
-    return { action: "finish" };
+    return { decision: { action: "finish" } };
   }
 
   if (WEEKLY_QUOTA_HINT.test(notice.summary)) {
-    return { action: "finish" };
+    return { decision: { action: "finish" } };
   }
 
   const maxWaitMs = config.antigravityMaxWaitMinutes * 60_000;
   if (notice.resetsInMs === null || notice.resetsInMs > maxWaitMs) {
-    return { action: "finish" };
+    return { decision: { action: "finish" } };
   }
 
   if (event.attempt < config.antigravityMaxResumes) {
@@ -399,18 +537,52 @@ function evaluateAntigravityTurnFinish(
     const delayMs = notice.resetsInMs + bufferMs;
     const clock = formatResumeClock(nowMs + delayMs, nowMs);
     return {
-      action: "continue",
-      prompt: config.antigravityResumePrompt,
-      delayMs,
-      statusLabel: `等待 Antigravity 5h 配额恢复，预计 ${clock} 自动继续（第 ${nextAttempt}/${config.antigravityMaxResumes} 次）`,
+      decision: {
+        action: "continue",
+        prompt: config.antigravityResumePrompt,
+        delayMs,
+        statusLabel: `等待 Antigravity 5h 配额恢复，预计 ${clock} 自动继续（第 ${nextAttempt}/${config.antigravityMaxResumes} 次）`,
+      },
+      reason: "antigravity_quota_resume",
+      maxAttempts: config.antigravityMaxResumes,
     };
   }
 
   return {
-    action: "fail",
-    error: `Antigravity 5h quota auto-resume reached cap (${config.antigravityMaxResumes}): ${notice.summary}`,
-    code: "antigravity_quota_resume_exhausted",
+    decision: {
+      action: "fail",
+      error: `Antigravity 5h quota auto-resume reached cap (${config.antigravityMaxResumes}): ${notice.summary}`,
+      code: "antigravity_quota_resume_exhausted",
+    },
+    reason: "antigravity_quota_resume",
+    maxAttempts: config.antigravityMaxResumes,
   };
+}
+
+export function evaluateTurnFinishDetailed(
+  event: PluginTurnFinishEvent,
+  config: TurnRetryConfig,
+  options?: { nowMs?: number },
+): TurnRetryEvaluation {
+  if (!config.enabled) {
+    return { decision: { action: "finish" } };
+  }
+  if (event.agent.background && !config.includeBackgroundAgents) {
+    return { decision: { action: "finish" } };
+  }
+
+  switch (event.agent.provider) {
+    case "cursor": {
+      const decision = evaluateCursorTurnFinish(event, config);
+      return decision.action === "finish"
+        ? { decision }
+        : { decision, reason: "cursor_retriable_error", maxAttempts: config.maxRetries };
+    }
+    case "antigravity":
+      return evaluateAntigravityTurnFinishDetailed(event, config, options?.nowMs ?? Date.now());
+    default:
+      return { decision: { action: "finish" } };
+  }
 }
 
 export function evaluateTurnFinish(
@@ -418,19 +590,5 @@ export function evaluateTurnFinish(
   config: TurnRetryConfig,
   options?: { nowMs?: number },
 ): TurnRetryDecision {
-  if (!config.enabled) {
-    return { action: "finish" };
-  }
-  if (event.agent.background && !config.includeBackgroundAgents) {
-    return { action: "finish" };
-  }
-
-  switch (event.agent.provider) {
-    case "cursor":
-      return evaluateCursorTurnFinish(event, config);
-    case "antigravity":
-      return evaluateAntigravityTurnFinish(event, config, options?.nowMs ?? Date.now());
-    default:
-      return { action: "finish" };
-  }
+  return evaluateTurnFinishDetailed(event, config, options).decision;
 }

@@ -4,10 +4,13 @@ import type { PluginTurnFinishEvent } from "@getpaseo/plugin/server";
 import {
   DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT,
   DEFAULT_ANTIGRAVITY_RESUME_PROMPT,
+  DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT,
   TURN_RETRY_DEFAULTS,
   computeExponentialBackoffMs,
   evaluateTurnFinish,
+  evaluateTurnFinishDetailed,
   extractAntigravityModelNotFoundNotice,
+  extractAntigravityTransientNotFoundNotice,
   extractTrailingRetriableError,
   formatResumeClock,
   parseResetDurationMs,
@@ -219,6 +222,101 @@ describe("evaluateTurnFinish (Cursor)", () => {
     );
     assert.equal(decision.action, "continue");
     assert.equal(decision.delayMs, 1_000);
+  });
+
+  it("retries ACP -32603 turn_failed transport errors whose RetriableError prefix was stripped", () => {
+    const transportMessages = [
+      "Internal error: [canceled] http/2 stream closed with error code CANCEL (0x8)",
+      "Internal error: [unavailable] http/2 stream closed without a response",
+      "Internal error: [internal] http/2 stream closed with error code INTERNAL_ERROR (0x2)",
+      "Internal error: [resource_exhausted] http/2 stream closed with error code ENHANCE_YOUR_CALM (0xb)",
+      "Internal error: Connection stalled",
+      "Internal error: Connection stalled repeatedly",
+      "Internal error: [unavailable] read ECONNRESET",
+      "Internal error: socket hang up",
+      "Internal error: PING timed out",
+      "Internal error: ERR_HTTP2_SESSION_ERROR",
+      "Internal error: getaddrinfo EAI_AGAIN api2.cursor.sh",
+    ];
+
+    for (const message of transportMessages) {
+      const evaluated = evaluateTurnFinishDetailed(
+        makeEvent({
+          outcome: {
+            kind: "failed",
+            error: {
+              code: "-32603",
+              message,
+            },
+          },
+          lastAssistantText: null,
+        }),
+        TURN_RETRY_DEFAULTS,
+      );
+      assert.equal(evaluated.reason, "cursor_retriable_error", `expected retry for: ${message}`);
+      assert.equal(evaluated.maxAttempts, 3);
+      assert.equal(evaluated.decision.action, "continue");
+      assert.equal(evaluated.decision.delayMs, 1_000);
+      assert.equal(evaluated.decision.statusLabel, "Retrying Cursor turn (1/3)");
+    }
+
+    const exhausted = evaluateTurnFinish(
+      makeEvent({
+        attempt: 3,
+        outcome: {
+          kind: "failed",
+          error: {
+            code: "-32603",
+            message: "Internal error: [canceled] http/2 stream closed with error code CANCEL (0x8)",
+          },
+        },
+        lastAssistantText: null,
+      }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(exhausted.action, "fail");
+    assert.equal(exhausted.code, "cursor_retriable_error_exhausted");
+    assert.match(exhausted.error, /after 3 retries: Internal error: \[canceled\] http\/2 stream/);
+  });
+
+  it("does not retry non-transport ACP -32603 failures or completed messages quoting transport errors", () => {
+    const nonRetriableFailedMessages = [
+      "Internal error: Failed to initialize session services",
+      "Internal error: [canceled] user aborted request",
+      "Internal error: [permission_denied] http/2 stream closed with error code INADEQUATE_SECURITY (0xc)",
+      "Internal error: [permission_denied] http/2 stream closed with error code HTTP_1_1_REQUIRED (0xd)",
+      "Internal error: Proxy 127.0.0.1:8080 refused to tunnel to api2.cursor.sh:443: 407",
+      "Internal error: Out of disk space. Free some space and try again.",
+    ];
+
+    for (const message of nonRetriableFailedMessages) {
+      assert.deepEqual(
+        evaluateTurnFinish(
+          makeEvent({
+            outcome: {
+              kind: "failed",
+              error: { code: "-32603", message },
+            },
+            lastAssistantText: null,
+          }),
+          TURN_RETRY_DEFAULTS,
+        ),
+        { action: "finish" },
+        `expected finish for non-retriable failure: ${message}`,
+      );
+    }
+
+    assert.deepEqual(
+      evaluateTurnFinish(
+        makeEvent({
+          outcome: { kind: "completed" },
+          lastAssistantText:
+            "Internal error: [canceled] http/2 stream closed with error code CANCEL (0x8)",
+        }),
+        TURN_RETRY_DEFAULTS,
+      ),
+      { action: "finish" },
+    );
   });
 
   it("does nothing when disabled", () => {
@@ -433,6 +531,136 @@ describe("evaluateTurnFinish (Antigravity stale model catalog reload)", () => {
       evaluateTurnFinish(makeAgyEvent({ attempt: 0, lastAssistantText: modelErrorText }), {
         ...TURN_RETRY_DEFAULTS,
         antigravityModelReloadEnabled: false,
+      }),
+      { action: "finish" },
+    );
+  });
+});
+
+describe("evaluateTurnFinish (Antigravity transient upstream 404)", () => {
+  const notFoundText = "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n";
+
+  it("retries in place without reloading session using 2s -> 4s -> 8s backoff, then fails at cap (default 3)", () => {
+    const firstEval = evaluateTurnFinishDetailed(
+      makeAgyEvent({ attempt: 0, lastAssistantText: notFoundText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(firstEval.reason, "antigravity_transient_not_found");
+    assert.equal(firstEval.maxAttempts, 3);
+    assert.equal(firstEval.decision.action, "continue");
+    assert.equal(firstEval.decision.reloadSession, undefined);
+    assert.equal(firstEval.decision.delayMs, 2_000);
+    assert.equal(firstEval.decision.prompt, DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT);
+    assert.equal(
+      firstEval.decision.statusLabel,
+      "Antigravity 上游偶发 404，正在自动重试（第 1/3 次）",
+    );
+
+    const second = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 1, lastAssistantText: notFoundText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(second.action, "continue");
+    assert.equal(second.reloadSession, undefined);
+    assert.equal(second.delayMs, 4_000);
+    assert.equal(second.statusLabel, "Antigravity 上游偶发 404，正在自动重试（第 2/3 次）");
+
+    const third = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 2, lastAssistantText: notFoundText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(third.action, "continue");
+    assert.equal(third.reloadSession, undefined);
+    assert.equal(third.delayMs, 8_000);
+    assert.equal(third.statusLabel, "Antigravity 上游偶发 404，正在自动重试（第 3/3 次）");
+
+    const exhausted = evaluateTurnFinish(
+      makeAgyEvent({ attempt: 3, lastAssistantText: notFoundText }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(exhausted.action, "fail");
+    assert.equal(exhausted.code, "antigravity_transient_not_found_exhausted");
+    assert.match(exhausted.error, /after 3 retries:/);
+  });
+
+  it("matches trailing warning lines and failed turn errors carrying transport 404", () => {
+    const trailing = evaluateTurnFinish(
+      makeAgyEvent({
+        attempt: 0,
+        lastAssistantText:
+          "Read the config file.\n\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+      }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(trailing.action, "continue");
+    assert.equal(trailing.reloadSession, undefined);
+
+    const failed = evaluateTurnFinish(
+      makeAgyEvent({
+        attempt: 0,
+        outcome: {
+          kind: "failed",
+          error: {
+            message:
+              "agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.: NOT_FOUND (code 404): Requested entity was not found.",
+          },
+        },
+        lastAssistantText: null,
+      }),
+      TURN_RETRY_DEFAULTS,
+    );
+    assert.equal(failed.action, "continue");
+    assert.equal(failed.reloadSession, undefined);
+    assert.equal(failed.delayMs, 2_000);
+  });
+
+  it("ignores prose, fenced code blocks, list quotes, non-warning lines, and respects toggle", () => {
+    assert.equal(
+      extractAntigravityTransientNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText:
+            "日志里出现了 `⚠ NOT_FOUND (code 404): Requested entity was not found.`。",
+        }),
+      ),
+      null,
+    );
+
+    assert.equal(
+      extractAntigravityTransientNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText: [
+            "Error snippet:",
+            "```text",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+            "```",
+          ].join("\n"),
+        }),
+      ),
+      null,
+    );
+
+    assert.equal(
+      extractAntigravityTransientNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText: "- ⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        }),
+      ),
+      null,
+    );
+
+    assert.equal(
+      extractAntigravityTransientNotFoundNotice(
+        makeAgyEvent({
+          lastAssistantText: "NOT_FOUND (code 404): Requested entity was not found.",
+        }),
+      ),
+      null,
+    );
+
+    assert.deepEqual(
+      evaluateTurnFinish(makeAgyEvent({ attempt: 0, lastAssistantText: notFoundText }), {
+        ...TURN_RETRY_DEFAULTS,
+        antigravityTransientRetryEnabled: false,
       }),
       { action: "finish" },
     );
