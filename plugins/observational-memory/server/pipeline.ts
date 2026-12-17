@@ -79,6 +79,7 @@ async function runAndParseWorkerOutput<T>(input: {
 export interface PipelineHooks {
   onActivityChange?: (agentId: string, activity: OmWorkerActivity) => void;
   getWorkerContextWindow?: (provider: string, model: string | null) => number | null;
+  shouldStop?: () => boolean;
 }
 
 export interface ObserverPassResult {
@@ -498,10 +499,15 @@ export async function runReflectorAndDropperPass(input: {
   }
 }
 
+export const MAX_OBSERVER_CHUNKS_PER_STEP = 6;
+
 /**
- * V3 priority chain after a turn:
- * 1. If Observer is due, run Observer ONLY (Observer has priority over Reflector).
- * 2. Otherwise, if Reflector is due, run Reflector -> conditional Dropper.
+ * Scheduled pipeline after a turn:
+ * 1. Drain overdue Observer chunks (up to MAX_OBSERVER_CHUNKS_PER_STEP) so single
+ *    long turns that exceed `observerChunkMaxTokens` do not leave a permanent backlog.
+ * 2. Run Reflector (+ conditional Dropper) when Observer did not run, OR when
+ *    unreflected tokens are severely overdue (>= 2x reflectAfterTokens) so consecutive
+ *    heavy turns cannot starve Reflector indefinitely.
  */
 export async function runScheduledPipelineStep(input: {
   store: ObservationalMemoryLedgerStore;
@@ -510,17 +516,84 @@ export async function runScheduledPipelineStep(input: {
   agentId: string;
   hooks?: PipelineHooks;
 }): Promise<{
-  stage: "none" | "observer" | "reflector";
+  stage: "none" | "observer" | "reflector" | "observer_and_reflector";
+  observerPasses: number;
   observer?: ObserverPassResult;
   reflector?: ReflectorPassResult;
 }> {
-  const observer = await runObserverPass({ ...input, force: false });
-  if (observer.ran) {
-    return { stage: "observer", observer };
+  let observerPasses = 0;
+  let totalRecorded = 0;
+  let totalRejected = 0;
+  let lastAdvancedToSeq = input.store.getAgentMeta(input.agentId)?.observedUpToSeq ?? 0;
+  let lastDeliberateEmpty = false;
+  let lastUsedTarget: string | undefined;
+
+  for (let i = 0; i < MAX_OBSERVER_CHUNKS_PER_STEP; i += 1) {
+    if (i > 0 && input.hooks?.shouldStop?.()) break;
+    const prevSeq = lastAdvancedToSeq;
+    const pass = await runObserverPass({ ...input, force: false });
+    if (!pass.ran) break;
+
+    observerPasses += 1;
+    totalRecorded += pass.recorded;
+    totalRejected += pass.rejected;
+    lastAdvancedToSeq = pass.advancedToSeq;
+    lastDeliberateEmpty = pass.deliberateEmpty;
+    if (pass.usedTarget) lastUsedTarget = pass.usedTarget;
+
+    if (pass.deliberateEmpty || pass.advancedToSeq <= prevSeq) {
+      break;
+    }
   }
-  const reflector = await runReflectorAndDropperPass({ ...input, force: false });
-  if (reflector.ran) {
-    return { stage: "reflector", reflector };
+
+  const observerResult: ObserverPassResult | undefined =
+    observerPasses > 0
+      ? {
+          ran: true,
+          recorded: totalRecorded,
+          rejected: totalRejected,
+          advancedToSeq: lastAdvancedToSeq,
+          deliberateEmpty: lastDeliberateEmpty,
+          ...(lastUsedTarget ? { usedTarget: lastUsedTarget } : {}),
+        }
+      : undefined;
+
+  if (input.hooks?.shouldStop?.()) {
+    return observerResult
+      ? { stage: "observer", observerPasses, observer: observerResult }
+      : { stage: "none", observerPasses: 0 };
   }
-  return { stage: "none" };
+
+  let shouldAttemptReflector = observerPasses === 0;
+  if (!shouldAttemptReflector) {
+    const meta = input.store.getAgentMeta(input.agentId);
+    if (meta) {
+      const unreflectedTokens = input.store.sumSourceTokensAfter(
+        input.agentId,
+        meta.reflectedUpToSeq,
+      );
+      if (unreflectedTokens >= input.settings.reflectAfterTokens * 2) {
+        shouldAttemptReflector = true;
+      }
+    }
+  }
+
+  if (shouldAttemptReflector) {
+    const reflector = await runReflectorAndDropperPass({ ...input, force: false });
+    if (reflector.ran) {
+      return observerResult
+        ? {
+            stage: "observer_and_reflector",
+            observerPasses,
+            observer: observerResult,
+            reflector,
+          }
+        : { stage: "reflector", observerPasses: 0, reflector };
+    }
+  }
+
+  if (observerResult) {
+    return { stage: "observer", observerPasses, observer: observerResult };
+  }
+  return { stage: "none", observerPasses: 0 };
 }

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
@@ -9,6 +11,7 @@ import {
   resolveWorkerRoute,
   type ObservationalMemorySettings,
 } from "../shared/om-contracts.ts";
+import { createAgyTranscriptTracker } from "./agy-transcript.ts";
 import { ObservationalMemoryLedgerStore } from "./ledger-store.ts";
 import {
   boundWorkerMemory,
@@ -21,14 +24,23 @@ import {
   renderSummaryWithBudget,
   selectDropCandidates,
 } from "./projection.ts";
-import { runObserverPass, runReflectorAndDropperPass } from "./pipeline.ts";
+import {
+  runObserverPass,
+  runReflectorAndDropperPass,
+  runScheduledPipelineStep,
+} from "./pipeline.ts";
 import {
   extractOmJsonPayload,
   parseObserverOutput,
   parseReflectorOutput,
 } from "./prompts.ts";
 import { createObservationalMemoryRuntime } from "./runtime.ts";
-import { hashRecordId, observationLineTokens, reflectionLineTokens } from "./tokens.ts";
+import {
+  hashRecordId,
+  observationLineTokens,
+  reflectionLineTokens,
+  resolveCompactAfterTokens,
+} from "./tokens.ts";
 import type { ObservationRecord, ReflectionRecord } from "./types.ts";
 import type { OmWorkerRunner, WorkerExecutionRequest } from "./worker-runner.ts";
 
@@ -932,8 +944,8 @@ describe("end-to-end Observational Memory runtime, recall tool, and IPC bridge",
           headers: authHeaders,
           body: JSON.stringify({ conversationId: "conv-1", invocationNum: 7 }),
         })
-      ).json()) as { injectSteps?: Array<{ systemMessage?: string }> };
-      assert.ok(agy1.injectSteps?.[0]?.systemMessage?.includes("<observational-memory>"));
+      ).json()) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+      assert.ok(agy1.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("<observational-memory>"));
 
       // Reset epoch to prove dedupe blocks duplicate invocationNum=7 even if pending!
       store.updateAgentMeta("agent-1", { bridgeCompactEpoch: 6, bridgeInjectedEpoch: 5 });
@@ -1586,5 +1598,394 @@ describe("end-to-end Observational Memory runtime, recall tool, and IPC bridge",
     } finally {
       await runtime.dispose();
     }
+  });
+
+  it("caps Antigravity rollover window below its built-in ~512k CHECKPOINT ceiling", () => {
+    const ratioSettings = {
+      compactAfterTokensMode: "ratio" as const,
+      compactAfterTokens: 81_000,
+      compactAfterTokensRatio: 0.68,
+    };
+    // 1M Antigravity window caps at 500k -> 340k, safely below Antigravity's ~512k CHECKPOINT.
+    assert.equal(resolveCompactAfterTokens(ratioSettings, 1_048_576, "antigravity"), 340_000);
+    // Smaller Antigravity windows keep their real size.
+    assert.equal(resolveCompactAfterTokens(ratioSettings, 200_000, "antigravity"), 136_000);
+    // Other providers keep their full advertised window.
+    assert.equal(resolveCompactAfterTokens(ratioSettings, 1_048_576, "codex"), 713_031);
+    assert.equal(resolveCompactAfterTokens(ratioSettings, 1_048_576, "cursor"), 713_031);
+
+    // Calibrated mode preserves small thresholds and clamps oversized ones below 85% of cap.
+    const calibratedSmall = {
+      compactAfterTokensMode: "calibrated" as const,
+      compactAfterTokens: 81_000,
+      compactAfterTokensRatio: 0.68,
+    };
+    assert.equal(resolveCompactAfterTokens(calibratedSmall, 1_048_576, "antigravity"), 81_000);
+    const calibratedHuge = {
+      compactAfterTokensMode: "calibrated" as const,
+      compactAfterTokens: 600_000,
+      compactAfterTokensRatio: 0.68,
+    };
+    assert.equal(resolveCompactAfterTokens(calibratedHuge, 1_048_576, "antigravity"), 425_000);
+  });
+
+  it("detects Antigravity CHECKPOINT compactions from transcriptPath and injects nested systemMessage once", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-om-agy-"));
+    const transcriptPath = path.join(tmpDir, "transcript.jsonl");
+    const store = new ObservationalMemoryLedgerStore(":memory:");
+
+    const mockRunner: OmWorkerRunner = {
+      async run() {
+        return { text: `<om-json>{"observations":[]}</om-json>`, usedTarget: "antigravity", usedFallback: false };
+      },
+      dispose() {},
+    };
+
+    const runtime = createObservationalMemoryRuntime({
+      getSettings: () => OM_SETTINGS_DEFAULTS,
+      store,
+      runner: mockRunner,
+      enableBridge: true,
+    });
+
+    try {
+      await runtime.start();
+      store.ensureAgentMeta("agent-agy", {
+        workspaceId: "ws-agy",
+        cwd: tmpDir,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+      });
+      store.appendObservations([
+        {
+          ...makeObservation("aaaaaaaaaaaa", 10, "Hyper sandbox mounts host vsock into node daemon.", "high"),
+          agentId: "agent-agy",
+        },
+      ]);
+
+      // Seed transcript with an already-occurred CHECKPOINT that had no <observational-memory> after it.
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", input_tokens: 400_000, cache_read_tokens: 112_000 }),
+          JSON.stringify({ step_index: 2, type: "CHECKPOINT", content: "# Resuming from a compaction" }),
+          JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", input_tokens: 12_000, cache_read_tokens: 30_000 }),
+        ].join("\n") + "\n",
+      );
+
+      const authHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${runtime.bridge.token}`,
+        "x-paseo-om-agent-id": "agent-agy",
+      };
+
+      // First PreInvocation detects un-injected CHECKPOINT and injects nested protojson systemMessage.
+      const res1 = (await (
+        await fetch(`${runtime.bridge.baseUrl}/hook/agy/pre-invocation`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            conversationId: "conv-agy",
+            invocationNum: 10,
+            transcriptPath,
+          }),
+        })
+      ).json()) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+      assert.ok(
+        res1.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("<observational-memory>"),
+      );
+      assert.ok(
+        res1.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("Hyper sandbox mounts host vsock"),
+      );
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeContextTokens, 42_000);
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeCompactEpoch, 1);
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeInjectedEpoch, 1);
+
+      // Next PreInvocation without a new CHECKPOINT returns empty (no duplicate injection).
+      const res2 = (await (
+        await fetch(`${runtime.bridge.baseUrl}/hook/agy/pre-invocation`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            conversationId: "conv-agy",
+            invocationNum: 11,
+            transcriptPath,
+          }),
+        })
+      ).json()) as Record<string, unknown>;
+      assert.deepEqual(res2, {});
+
+      // Append injected system message + a second CHECKPOINT mid-turn; PostInvocation arms next PreInvocation.
+      appendFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({ step_index: 4, type: "SYSTEM_MESSAGE", content: "<observational-memory>\n## Observations\n</observational-memory>" }),
+          JSON.stringify({ step_index: 5, type: "CHECKPOINT", content: "# Resuming from a compaction" }),
+          JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", input_tokens: 10_000, cache_read_tokens: 35_000 }),
+        ].join("\n") + "\n",
+      );
+
+      await fetch(`${runtime.bridge.baseUrl}/hook/agy/post-invocation`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          conversationId: "conv-agy",
+          invocationNum: 11,
+          transcriptPath,
+        }),
+      });
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeCompactEpoch, 2);
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeInjectedEpoch, 1);
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeContextTokens, 45_000);
+
+      const res3 = (await (
+        await fetch(`${runtime.bridge.baseUrl}/hook/agy/pre-invocation`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            conversationId: "conv-agy",
+            invocationNum: 12,
+            transcriptPath,
+          }),
+        })
+      ).json()) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+      assert.ok(
+        res3.injectSteps?.[0]?.systemMessage?.systemMessage?.includes("<observational-memory>"),
+      );
+      assert.equal(store.getAgentMeta("agent-agy")?.bridgeInjectedEpoch, 2);
+
+      // Fresh tracker (simulating plugin reload) sees OM after last CHECKPOINT -> no duplicate injection.
+      appendFileSync(
+        transcriptPath,
+        JSON.stringify({
+          step_index: 7,
+          type: "SYSTEM_MESSAGE",
+          content: "<observational-memory>\n## Observations\n</observational-memory>",
+        }) + "\n",
+      );
+      const freshTracker = createAgyTranscriptTracker();
+      const reloadedScan = freshTracker.inspect(transcriptPath);
+      assert.equal(reloadedScan.initialScan, true);
+      assert.equal(reloadedScan.checkpointCount, 2);
+      assert.equal(reloadedScan.hasUninjectedCheckpoint, false);
+      assert.equal(reloadedScan.lastContextTokens, 45_000);
+    } finally {
+      await runtime.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("arms Antigravity injection on silent turn-end context drop without double-arming after bridge injection", async () => {
+    const store = new ObservationalMemoryLedgerStore(":memory:");
+    let providerContextUsed = 260_000;
+
+    const mockPaseo = {
+      agents: {
+        ref(agentId: string) {
+          return {
+            id: agentId,
+            async refresh() {
+              return {
+                agent: {
+                  id: agentId,
+                  workspaceId: "ws-drop",
+                  cwd: "/tmp/drop",
+                  provider: "antigravity",
+                  model: "gemini-4-neon",
+                  status: "idle",
+                  labels: {},
+                  lastUsage: {
+                    contextWindowUsedTokens: providerContextUsed,
+                    contextWindowMaxTokens: 1_048_576,
+                  },
+                },
+              };
+            },
+            async switchProvider() {
+              return {};
+            },
+            timeline: {
+              async refetch() {
+                return {
+                  epoch: "ep-drop",
+                  staleCursor: false,
+                  reset: false,
+                  activeSegmentStartSeq: 0,
+                  window: { maxSeq: 1 },
+                  entries: [],
+                };
+              },
+            },
+          };
+        },
+      },
+      providers: {
+        async snapshot() {
+          return { entries: [] };
+        },
+        async listModels() {
+          return { models: [] };
+        },
+      },
+    } as unknown as PaseoApi;
+
+    const mockRunner: OmWorkerRunner = {
+      async run() {
+        return { text: `<om-json>{"observations":[]}</om-json>`, usedTarget: "antigravity", usedFallback: false };
+      },
+      dispose() {},
+    };
+
+    const runtime = createObservationalMemoryRuntime({
+      paseo: mockPaseo,
+      getSettings: () => ({ ...OM_SETTINGS_DEFAULTS, autoRolloverEnabled: false }),
+      store,
+      runner: mockRunner,
+      enableBridge: false,
+    });
+
+    try {
+      store.ensureAgentMeta("agent-drop", {
+        workspaceId: "ws-drop",
+        cwd: "/tmp/drop",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+      });
+      store.updateAgentMeta("agent-drop", { providerContextTokens: 260_000 });
+
+      // Silent mid-turn compaction drops context from 260k -> 45k.
+      providerContextUsed = 45_000;
+      await runtime.handleTurnAfter({
+        agentId: "agent-drop",
+        workspaceId: "ws-drop",
+        provider: "antigravity",
+        cwd: "/tmp/drop",
+        background: false,
+        outcomeKind: "completed",
+      });
+      assert.equal(store.getAgentMeta("agent-drop")?.bridgeCompactEpoch, 1);
+      assert.equal(store.getAgentMeta("agent-drop")?.bridgeInjectedEpoch, 0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("drains multi-chunk Observer backlog in one scheduled step and runs overdue Reflector without starvation", async () => {
+    const store = new ObservationalMemoryLedgerStore(":memory:");
+    const agentId = "agent-drain";
+    store.ensureAgentMeta(agentId, {
+      workspaceId: "ws-drain",
+      cwd: "/tmp/drain",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    });
+
+    // 3 entries of 90 tokens each (270 total) with chunk max 100 -> requires 3 Observer chunks.
+    const filler = "x".repeat(360);
+    store.upsertSourceEntries([
+      {
+        agentId,
+        entryId: "seq:1",
+        seqStart: 1,
+        seqEnd: 1,
+        timestamp: "2026-12-02 10:00",
+        kind: "tool_call",
+        turnId: "t-big",
+        serializedText: filler,
+        rawText: filler,
+        tokenCount: 90,
+      },
+      {
+        agentId,
+        entryId: "seq:2",
+        seqStart: 2,
+        seqEnd: 2,
+        timestamp: "2026-12-02 10:01",
+        kind: "tool_call",
+        turnId: "t-big",
+        serializedText: filler,
+        rawText: filler,
+        tokenCount: 90,
+      },
+      {
+        agentId,
+        entryId: "seq:3",
+        seqStart: 3,
+        seqEnd: 3,
+        timestamp: "2026-12-02 10:02",
+        kind: "tool_call",
+        turnId: "t-big",
+        serializedText: filler,
+        rawText: filler,
+        tokenCount: 90,
+      },
+    ]);
+    store.updateAgentMeta(agentId, { syncedUpToSeq: 3 });
+
+    const calls: string[] = [];
+    let obsIdx = 0;
+    const obsContents = [
+      "Chunk 1 verified host kernel modules.",
+      "Chunk 2 confirmed Pingora dispatch path.",
+      "Chunk 3 verified log-sidecar CLS uploader.",
+    ];
+    const mockRunner: OmWorkerRunner = {
+      async run(req) {
+        calls.push(req.role);
+        if (req.role === "observer") {
+          const i = obsIdx++;
+          const seqId = `seq:${i + 1}`;
+          return {
+            text: `<om-json>${JSON.stringify({
+              observations: [
+                {
+                  content: obsContents[i],
+                  relevance: "high",
+                  sourceEntryIds: [seqId],
+                },
+              ],
+            })}</om-json>`,
+            usedTarget: req.route.target,
+            usedFallback: false,
+          };
+        }
+        const firstObsId = hashRecordId(obsContents[0]!);
+        return {
+          text: `<om-json>${JSON.stringify({
+            reflections: [
+              {
+                content: "Hyper sandbox combines Pingora proxy and CLS log sidecar.",
+                supportingObservationIds: [firstObsId],
+              },
+            ],
+          })}</om-json>`,
+          usedTarget: req.route.target,
+          usedFallback: false,
+        };
+      },
+      dispose() {},
+    };
+
+    const settings: ObservationalMemorySettings = {
+      ...OM_SETTINGS_DEFAULTS,
+      observeAfterTokens: 50,
+      reflectAfterTokens: 100, // 270 >= 2 * 100 -> overdue, must not starve Reflector
+      observerChunkMaxTokens: 100,
+    };
+
+    const result = await runScheduledPipelineStep({
+      store,
+      runner: mockRunner,
+      settings,
+      agentId,
+    });
+
+    assert.equal(result.stage, "observer_and_reflector");
+    assert.equal(result.observerPasses, 3);
+    assert.deepEqual(calls, ["observer", "observer", "observer", "reflector"]);
+    assert.equal(store.getAgentMeta(agentId)?.observedUpToSeq, 3);
+    assert.equal(store.getAgentMeta(agentId)?.reflectedUpToSeq, 3);
+    assert.equal(store.listObservations(agentId).length, 3);
+    assert.equal(store.listReflections(agentId).length, 1);
   });
 });

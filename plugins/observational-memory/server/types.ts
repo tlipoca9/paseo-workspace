@@ -86,6 +86,7 @@ export interface AgentRuntimeEphemeral {
   pipelineActivity: Exclude<OmWorkerActivity, "rolling_over">;
   inFlight: boolean;
   rolloverInFlight: boolean;
+  injectedDuringCurrentTurn: boolean;
   lastActionResult: OmActionResult | null;
 }
 

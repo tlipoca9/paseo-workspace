@@ -54,28 +54,45 @@ export function reflectionLineTokens(
   return estimateTokens(reflectionToSummaryLine(reflection)) + 1;
 }
 
+/**
+ * Antigravity's built-in CHECKPOINT compaction fires around ~512k tokens even on
+ * 1M-window models. Cap the effective window used for rollover thresholds below
+ * that ceiling so ratio-mode rollover can fire before provider-internal compaction.
+ */
+export const ANTIGRAVITY_PRE_CHECKPOINT_WINDOW_CAP = 500_000;
+
+export function resolveEffectiveCompactionWindow(
+  contextWindowMaxTokens: number | null | undefined,
+  provider?: string | null,
+): number | null {
+  if (
+    !contextWindowMaxTokens ||
+    !Number.isFinite(contextWindowMaxTokens) ||
+    contextWindowMaxTokens <= 0
+  ) {
+    return null;
+  }
+  if (provider?.trim().toLowerCase() === "antigravity") {
+    return Math.min(contextWindowMaxTokens, ANTIGRAVITY_PRE_CHECKPOINT_WINDOW_CAP);
+  }
+  return contextWindowMaxTokens;
+}
+
 export function resolveCompactAfterTokens(
   settings: Pick<
     ObservationalMemorySettings,
     "compactAfterTokensMode" | "compactAfterTokens" | "compactAfterTokensRatio"
   >,
   contextWindowMaxTokens: number | null | undefined,
+  provider?: string | null,
 ): number {
-  if (
-    settings.compactAfterTokensMode === "ratio" &&
-    contextWindowMaxTokens &&
-    Number.isFinite(contextWindowMaxTokens) &&
-    contextWindowMaxTokens > 0
-  ) {
-    return Math.max(10_000, Math.floor(contextWindowMaxTokens * settings.compactAfterTokensRatio));
+  const effectiveWindow = resolveEffectiveCompactionWindow(contextWindowMaxTokens, provider);
+  if (settings.compactAfterTokensMode === "ratio" && effectiveWindow) {
+    return Math.max(10_000, Math.floor(effectiveWindow * settings.compactAfterTokensRatio));
   }
-  if (
-    contextWindowMaxTokens &&
-    Number.isFinite(contextWindowMaxTokens) &&
-    contextWindowMaxTokens > 0
-  ) {
+  if (effectiveWindow) {
     // Never let a static calibrated threshold exceed 85% of a smaller window.
-    return Math.min(settings.compactAfterTokens, Math.floor(contextWindowMaxTokens * 0.85));
+    return Math.min(settings.compactAfterTokens, Math.floor(effectiveWindow * 0.85));
   }
   return settings.compactAfterTokens;
 }

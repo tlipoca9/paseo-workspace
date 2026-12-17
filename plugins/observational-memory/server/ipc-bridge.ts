@@ -7,6 +7,7 @@ export interface IpcBridgeHandlers {
     agentId: string;
     conversationId: string | null;
     invocationNum: number | null;
+    transcriptPath: string | null;
     payload: Record<string, unknown>;
   }): Promise<{
     injectSystemMessage?: string;
@@ -16,6 +17,7 @@ export interface IpcBridgeHandlers {
     agentId: string;
     conversationId: string | null;
     invocationNum: number | null;
+    transcriptPath: string | null;
     payload: Record<string, unknown>;
   }): Promise<void>;
   onCursorPreCompact(input: {
@@ -164,6 +166,8 @@ export function createOmIpcBridge(handlers: IpcBridgeHandlers): OmIpcBridge {
           readString(body.conversationId) ?? readString(body.conversation_id);
         const invocationNum =
           readFiniteNumber(body.invocationNum) ?? readFiniteNumber(body.invocation_num);
+        const transcriptPath =
+          readString(body.transcriptPath) ?? readString(body.transcript_path);
         if (conversationId !== null && invocationNum !== null) {
           const dedupeKey = `pre:${agentId}:${conversationId}:${invocationNum}`;
           if (!recordAgyKey(dedupeKey)) {
@@ -175,11 +179,15 @@ export function createOmIpcBridge(handlers: IpcBridgeHandlers): OmIpcBridge {
           agentId,
           conversationId,
           invocationNum,
+          transcriptPath,
           payload: body,
         });
         const response: Record<string, unknown> = {};
         if (out.injectSystemMessage) {
-          response.injectSteps = [{ systemMessage: out.injectSystemMessage }];
+          // Antigravity protojson expects `systemMessage` as a nested object, not a plain string.
+          response.injectSteps = [
+            { systemMessage: { systemMessage: out.injectSystemMessage } },
+          ];
         }
         if (out.terminate) {
           response.terminationBehavior = "terminate";
@@ -193,6 +201,8 @@ export function createOmIpcBridge(handlers: IpcBridgeHandlers): OmIpcBridge {
           readString(body.conversationId) ?? readString(body.conversation_id);
         const invocationNum =
           readFiniteNumber(body.invocationNum) ?? readFiniteNumber(body.invocation_num);
+        const transcriptPath =
+          readString(body.transcriptPath) ?? readString(body.transcript_path);
         if (conversationId !== null && invocationNum !== null) {
           const dedupeKey = `post:${agentId}:${conversationId}:${invocationNum}`;
           if (!recordAgyKey(dedupeKey)) {
@@ -204,6 +214,7 @@ export function createOmIpcBridge(handlers: IpcBridgeHandlers): OmIpcBridge {
           agentId,
           conversationId,
           invocationNum,
+          transcriptPath,
           payload: body,
         });
         sendJson(res, 200, {});

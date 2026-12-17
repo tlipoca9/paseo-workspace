@@ -17,6 +17,7 @@ import {
   type OmProviderOption,
   type OmWorkerActivity,
 } from "../shared/om-contracts.ts";
+import { createAgyTranscriptTracker } from "./agy-transcript.ts";
 import { createOmIpcBridge, type OmIpcBridge } from "./ipc-bridge.ts";
 import { ObservationalMemoryLedgerStore } from "./ledger-store.ts";
 import {
@@ -187,6 +188,7 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
   const store = deps.store ?? new ObservationalMemoryLedgerStore();
   const runner = deps.runner ?? createPaseoWorkerRunner(() => boundPaseo);
   const recallTool = createOmRecallTool(store);
+  const agyTranscriptTracker = createAgyTranscriptTracker();
   const log = deps.log ?? (() => {});
 
   const ephemeralByAgent = new Map<string, AgentRuntimeEphemeral>();
@@ -234,6 +236,7 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
         pipelineActivity: "idle",
         inFlight: false,
         rolloverInFlight: false,
+        injectedDuringCurrentTurn: false,
         lastActionResult: null,
       };
       ephemeralByAgent.set(agentId, state);
@@ -321,7 +324,11 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
       meta?.bridgeContextWindow ??
       getCachedWindow(provider, model);
 
-    const compactAfterTokens = resolveCompactAfterTokens(settings, contextWindowMaxTokens);
+    const compactAfterTokens = resolveCompactAfterTokens(
+      settings,
+      contextWindowMaxTokens,
+      provider,
+    );
     const observerRoute = provider
       ? resolveWorkerRoute(settings, provider, model, "observer")
       : null;
@@ -522,6 +529,7 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
           hooks: {
             onActivityChange: setPipelineActivity,
             getWorkerContextWindow: (p, m) => getCachedWindow(p, m),
+            shouldStop: () => ephemeral.rolloverInFlight,
           },
         });
       } catch (err) {
@@ -729,21 +737,60 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
     return executeRollover(agentId, snapshot, paseo);
   }
 
+  function syncAgyBridgeState(agentId: string, transcriptPath: string | null) {
+    let meta = store.ensureAgentMeta(agentId, { provider: "antigravity" });
+    if (!transcriptPath) return meta;
+
+    const scan = agyTranscriptTracker.inspect(transcriptPath);
+    const detectedCompactions =
+      scan.newCheckpoints > 0
+        ? scan.newCheckpoints
+        : scan.initialScan && scan.hasUninjectedCheckpoint
+          ? 1
+          : 0;
+
+    const patch: Partial<Parameters<ObservationalMemoryLedgerStore["updateAgentMeta"]>[1]> = {};
+    if (scan.lastContextTokens !== null && scan.lastContextTokens !== meta.bridgeContextTokens) {
+      patch.bridgeContextTokens = scan.lastContextTokens;
+    }
+    if (detectedCompactions > 0) {
+      patch.bridgeCompactEpoch =
+        Math.max(meta.bridgeCompactEpoch, meta.bridgeInjectedEpoch) + detectedCompactions;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      meta = store.updateAgentMeta(agentId, patch);
+    }
+
+    if (detectedCompactions > 0) {
+      notifySubscribers(agentId);
+      // Sync newly closed entries and drain background observer so post-compaction
+      // follow-ups have up-to-date observations available.
+      void syncAgentTimeline(agentId)
+        .then(() => scheduleBackgroundPipeline(agentId))
+        .catch(() => {});
+    }
+
+    return meta;
+  }
+
   const bridge = createOmIpcBridge({
-    async onAgyPreInvocation({ agentId }) {
-      const meta = store.ensureAgentMeta(agentId, { provider: "antigravity" });
+    async onAgyPreInvocation({ agentId, transcriptPath }) {
+      const meta = syncAgyBridgeState(agentId, transcriptPath);
       if (meta.bridgeCompactEpoch > meta.bridgeInjectedEpoch) {
         const brief = renderBridgeBrief(agentId);
         if (brief) {
           store.updateAgentMeta(agentId, { bridgeInjectedEpoch: meta.bridgeCompactEpoch });
+          getEphemeral(agentId).injectedDuringCurrentTurn = true;
+          notifySubscribers(agentId);
           return { injectSystemMessage: brief };
         }
       }
       return {};
     },
 
-    async onAgyPostInvocation({ agentId }) {
-      store.ensureAgentMeta(agentId, { provider: "antigravity" });
+    async onAgyPostInvocation({ agentId, transcriptPath }) {
+      syncAgyBridgeState(agentId, transcriptPath);
     },
 
     async onCursorPreCompact({ agentId, contextTokens, contextWindowSize }) {
@@ -799,6 +846,7 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
 
     async dispose(): Promise<void> {
       runner.dispose();
+      agyTranscriptTracker.clear();
       await bridge.stop();
       subscribers.clear();
       store.close();
@@ -862,12 +910,15 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
       const agentSnap = paseo ? await fetchAgentSnapshot(input.agentId, paseo) : null;
       if (agentSnap && isOmWorkerLabels(agentSnap.labels)) return;
 
-      store.ensureAgentMeta(input.agentId, {
+      const metaBeforeSync = store.ensureAgentMeta(input.agentId, {
         workspaceId: input.workspaceId,
         cwd: input.cwd,
         provider: input.provider,
         model: agentSnap?.model ?? null,
       });
+      const prevProviderContextTokens = metaBeforeSync.providerContextTokens;
+      const prevCompactionSeq = metaBeforeSync.lastCompactionSeq;
+      const prevBridgeCompactEpoch = metaBeforeSync.bridgeCompactEpoch;
 
       try {
         await syncAgentTimeline(input.agentId, paseo ?? undefined);
@@ -877,6 +928,31 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
             err instanceof Error ? err.message : String(err)
           }`,
         );
+      }
+
+      const ephemeral = getEphemeral(input.agentId);
+      const hadBridgeInjectionThisTurn = ephemeral.injectedDuringCurrentTurn;
+      ephemeral.injectedDuringCurrentTurn = false;
+
+      // Fallback: if Antigravity performed a built-in CHECKPOINT compaction mid-turn without
+      // an active hook bridge injection, detect the sharp context drop and arm the next
+      // PreInvocation to inject <observational-memory>.
+      const metaAfterSync = store.getAgentMeta(input.agentId);
+      if (
+        metaAfterSync &&
+        metaAfterSync.provider === "antigravity" &&
+        !hadBridgeInjectionThisTurn &&
+        metaAfterSync.bridgeCompactEpoch === prevBridgeCompactEpoch &&
+        metaAfterSync.lastCompactionSeq === prevCompactionSeq &&
+        prevProviderContextTokens !== null &&
+        prevProviderContextTokens >= 150_000 &&
+        metaAfterSync.providerContextTokens !== null &&
+        metaAfterSync.providerContextTokens < Math.floor(prevProviderContextTokens * 0.5)
+      ) {
+        store.updateAgentMeta(input.agentId, {
+          bridgeCompactEpoch:
+            Math.max(metaAfterSync.bridgeCompactEpoch, metaAfterSync.bridgeInjectedEpoch) + 1,
+        });
       }
 
       notifySubscribers(input.agentId);
@@ -991,6 +1067,7 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
           pendingRollover: false,
           bridgeInjectedEpoch: freshMeta.bridgeCompactEpoch,
         });
+        getEphemeral(request.agentId).injectedDuringCurrentTurn = false;
         notifySubscribers(request.agentId);
       }
 
