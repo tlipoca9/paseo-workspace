@@ -1320,8 +1320,7 @@ export const LUMEN_CSS = `
   border-collapse: separate !important;
   border-spacing: 0 !important;
   border: none !important;
-  width: max-content !important;
-  min-width: 100% !important;
+  width: 100% !important;
   font-family: var(--lumen-tbl-font-ui) !important;
   font-size: 13px !important;
   line-height: 1.55 !important;
@@ -1338,9 +1337,14 @@ export const LUMEN_CSS = `
   font-size: 12.5px !important;
   font-weight: 600 !important;
   letter-spacing: -0.005em;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
   vertical-align: bottom !important;
   padding: 10px 14px !important;
+  min-inline-size: 112px;
+  max-inline-size: 380px;
+  box-sizing: border-box;
   border: none !important;
   border-bottom: 1px solid var(--lumen-tbl-border-strong) !important;
 }
@@ -1353,11 +1357,12 @@ export const LUMEN_CSS = `
 .enrm-text tbody td {
   vertical-align: top !important;
   padding: 10px 14px !important;
-  min-inline-size: 128px;
-  max-inline-size: 320px;
+  min-inline-size: 112px;
+  max-inline-size: 380px;
+  box-sizing: border-box;
   border: none !important;
   border-bottom: 1px solid var(--lumen-tbl-border) !important;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   word-break: normal;
   transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -1367,39 +1372,53 @@ export const LUMEN_CSS = `
 .enrm-text tbody tr:hover td {
   background-color: var(--lumen-tbl-row-hover) !important;
 }
-.enrm-text thead th:first-child,
-.enrm-text tbody td:first-child {
+.enrm-text thead th:first-child:not(:last-child),
+.enrm-text tbody td:first-child:not(:last-child) {
   position: sticky;
   inset-inline-start: 0;
-  min-inline-size: 132px;
-  max-inline-size: 220px;
+  min-inline-size: 120px;
+  max-inline-size: 280px;
   border-inline-end: 1px solid var(--lumen-tbl-border) !important;
 }
-.enrm-text thead th:first-child {
+.enrm-text thead th:first-child:not(:last-child) {
   z-index: 3;
 }
-.enrm-text tbody td:first-child {
+.enrm-text tbody td:first-child:not(:last-child) {
   z-index: 1;
   font-weight: 500;
   background-color: var(--lumen-tbl-bg) !important;
 }
-.enrm-text tbody tr:nth-child(even) td:first-child {
+.enrm-text tbody tr:nth-child(even) td:first-child:not(:last-child) {
   background-color: color-mix(in srgb, var(--lumen-tbl-bg) 97%, var(--lumen-tbl-fg) 3%) !important;
 }
-.enrm-text tbody tr:hover td:first-child {
+.enrm-text tbody tr:hover td:first-child:not(:last-child) {
   background-color: color-mix(in srgb, var(--lumen-tbl-bg) 92%, #89b4ff 8%) !important;
 }
 .enrm-text td code,
 .enrm-text th code {
-  white-space: nowrap !important;
-  overflow-wrap: normal !important;
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
   word-break: normal !important;
   font-family: var(--lumen-tbl-font-mono) !important;
   font-size: 0.88em !important;
+  line-height: 1.7 !important;
   padding: 1px 5px !important;
   border-radius: 4px !important;
   background-color: var(--lumen-tbl-code-bg) !important;
   border: 1px solid var(--lumen-tbl-code-border) !important;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+@media (max-width: 640px) {
+  .enrm-text thead th:first-child:not(:last-child),
+  .enrm-text tbody td:first-child:not(:last-child) {
+    position: static;
+  }
+  .enrm-text thead th:first-child:not(:last-child) {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+  }
 }
 
 /* ── Polish Paseo native left ChatOutlineRail in Lumen starlight style ── */

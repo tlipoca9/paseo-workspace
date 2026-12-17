@@ -258,3 +258,66 @@ describe("LUMEN_CSS triple-gated infinite animations & idle will-change removal"
     );
   });
 });
+
+describe("LUMEN_CSS Markdown table wrapping & non-overflow invariants", () => {
+  it("allows inline code inside table headers and cells to wrap instead of overflowing into adjacent columns", () => {
+    const rules = parseCssRules(LUMEN_CSS);
+
+    for (const selector of [".enrm-text td code", ".enrm-text th code"]) {
+      const matching = rules.filter((r) => r.selector === selector && r.media === null);
+      assert.ok(matching.length >= 1, `expected base rule for ${selector}`);
+      const combined = matching.map((r) => r.body).join("\n");
+      assert.doesNotMatch(
+        combined,
+        /white-space\s*:\s*nowrap/i,
+        `${selector} must not force white-space: nowrap while cells cap max-inline-size`,
+      );
+      assert.doesNotMatch(
+        combined,
+        /overflow-wrap\s*:\s*normal/i,
+        `${selector} must not disable overflow-wrap`,
+      );
+      assert.match(combined, /white-space\s*:\s*normal\s*!important/i);
+      assert.match(combined, /overflow-wrap\s*:\s*anywhere\s*!important/i);
+    }
+  });
+
+  it("wraps long tokens in table headers and cells and scopes sticky first column to multi-column tables", () => {
+    const rules = parseCssRules(LUMEN_CSS);
+
+    for (const selector of [".enrm-text thead th", ".enrm-text tbody td"]) {
+      const matching = rules.filter((r) => r.selector === selector && r.media === null);
+      assert.ok(matching.length >= 1, `expected base rule for ${selector}`);
+      const combined = matching.map((r) => r.body).join("\n");
+      assert.doesNotMatch(combined, /white-space\s*:\s*nowrap/i);
+      assert.match(combined, /overflow-wrap\s*:\s*anywhere\b/i);
+      assert.match(combined, /box-sizing\s*:\s*border-box\b/i);
+    }
+
+    const stickyColSelectors = [
+      ".enrm-text thead th:first-child:not(:last-child)",
+      ".enrm-text tbody td:first-child:not(:last-child)",
+    ];
+    for (const selector of stickyColSelectors) {
+      assert.ok(
+        rules.some(
+          (r) =>
+            r.media === null &&
+            r.selector === selector &&
+            /position\s*:\s*sticky\b/i.test(r.body),
+        ),
+        `expected multi-column sticky rule for ${selector}`,
+      );
+      assert.ok(
+        rules.some(
+          (r) =>
+            r.media !== null &&
+            r.media.includes("max-width: 640px") &&
+            r.selector === selector &&
+            /position\s*:\s*static\b/i.test(r.body),
+        ),
+        `expected narrow-viewport unpinning rule for ${selector}`,
+      );
+    }
+  });
+});
