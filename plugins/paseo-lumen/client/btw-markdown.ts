@@ -60,6 +60,25 @@ function renderCodeBlock(code: string, lang: string): string {
   );
 }
 
+const FENCE_OPEN_RE = /^\s*(`{3,})([^`]*)$/;
+const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const HEADING_RE = /^(#{1,4})\s+(\S.*?)\s*#*\s*$/;
+const BLOCKQUOTE_RE = /^\s*>\s?/;
+const UL_RE = /^\s*[-*+]\s+/;
+const OL_RE = /^\s*\d+[.)]\s+/;
+
+function isBlockStart(line: string): boolean {
+  return (
+    line.trim() === "" ||
+    FENCE_OPEN_RE.test(line) ||
+    HR_RE.test(line) ||
+    HEADING_RE.test(line) ||
+    BLOCKQUOTE_RE.test(line) ||
+    UL_RE.test(line) ||
+    OL_RE.test(line)
+  );
+}
+
 /**
  * Lightweight, XSS-safe Markdown-to-HTML renderer tuned for concise Lumen /btw answers.
  * Handles fenced code blocks (including unclosed streaming blocks), headings,
@@ -75,12 +94,14 @@ export function renderBtwMarkdown(source: string): string {
     const line = lines[i]!;
 
     // Fenced code block (```lang ... ``` or still-streaming unclosed block)
-    const fenceMatch = line.match(/^\s*```([^\s`]*)\s*$/);
+    const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
-      const lang = fenceMatch[1] ?? "";
+      const fenceLen = fenceMatch[1]!.length;
+      const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
+      const lang = (fenceMatch[2] ?? "").trim().split(/\s+/)[0] ?? "";
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+      while (i < lines.length && !closeRe.test(lines[i]!)) {
         codeLines.push(lines[i]!);
         i++;
       }
@@ -96,14 +117,14 @@ export function renderBtwMarkdown(source: string): string {
     }
 
     // Horizontal rule
-    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+    if (HR_RE.test(line)) {
       blocks.push("<hr />");
       i++;
       continue;
     }
 
     // Heading (# .. ####)
-    const headingMatch = line.match(/^(#{1,4})\s+(.+?)\s*#*\s*$/);
+    const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
       blocks.push(`<h${level}>${formatInline(headingMatch[2]!)}</h${level}>`);
@@ -112,10 +133,10 @@ export function renderBtwMarkdown(source: string): string {
     }
 
     // Blockquote
-    if (/^\s*>\s?/.test(line)) {
+    if (BLOCKQUOTE_RE.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
-        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ""));
+      while (i < lines.length && BLOCKQUOTE_RE.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(BLOCKQUOTE_RE, ""));
         i++;
       }
       blocks.push(`<blockquote>${quoteLines.map(formatInline).join("<br />")}</blockquote>`);
@@ -123,10 +144,10 @@ export function renderBtwMarkdown(source: string): string {
     }
 
     // Unordered list
-    if (/^\s*[-*+]\s+/.test(line)) {
+    if (UL_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i]!)) {
-        items.push(`<li>${formatInline(lines[i]!.replace(/^\s*[-*+]\s+/, ""))}</li>`);
+      while (i < lines.length && UL_RE.test(lines[i]!)) {
+        items.push(`<li>${formatInline(lines[i]!.replace(UL_RE, ""))}</li>`);
         i++;
       }
       blocks.push(`<ul>${items.join("")}</ul>`);
@@ -134,34 +155,23 @@ export function renderBtwMarkdown(source: string): string {
     }
 
     // Ordered list
-    if (/^\s*\d+[.)]\s+/.test(line)) {
+    if (OL_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i]!)) {
-        items.push(`<li>${formatInline(lines[i]!.replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
+      while (i < lines.length && OL_RE.test(lines[i]!)) {
+        items.push(`<li>${formatInline(lines[i]!.replace(OL_RE, ""))}</li>`);
         i++;
       }
       blocks.push(`<ol>${items.join("")}</ol>`);
       continue;
     }
 
-    // Paragraph (coalesce consecutive non-block lines)
+    // Paragraph (coalesce consecutive non-block lines; always consume at least one line)
     const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i]!.trim() !== "" &&
-      !/^\s*```/.test(lines[i]!) &&
-      !/^(#{1,4})\s+/.test(lines[i]!) &&
-      !/^\s*>\s?/.test(lines[i]!) &&
-      !/^\s*[-*+]\s+/.test(lines[i]!) &&
-      !/^\s*\d+[.)]\s+/.test(lines[i]!) &&
-      !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i]!)
-    ) {
+    do {
       paraLines.push(lines[i]!);
       i++;
-    }
-    if (paraLines.length > 0) {
-      blocks.push(`<p>${paraLines.map(formatInline).join("<br />")}</p>`);
-    }
+    } while (i < lines.length && !isBlockStart(lines[i]!));
+    blocks.push(`<p>${paraLines.map(formatInline).join("<br />")}</p>`);
   }
 
   return blocks.join("\n");

@@ -40,4 +40,57 @@ describe("renderBtwMarkdown", () => {
     assert.ok(html.includes('<a href="https://example.com" target="_blank" rel="noopener noreferrer">Docs</a>'));
     assert.ok(!html.includes("href=\"javascript:"));
   });
+
+  it("never hangs on streaming partial headings, fence info strings with spaces, or inline triple backticks", () => {
+    const edgeCases = [
+      "# ",
+      "## ",
+      "### ",
+      "####   ",
+      "### 1. First\n\n### ",
+      "```ts title=\"demo.ts\"\nconst x = 1;\n```",
+      "```inline```",
+      "````md\n```ts\ncode\n```\n````",
+      "---\n- ",
+      "1. ",
+      ">",
+    ];
+    for (const input of edgeCases) {
+      const html = renderBtwMarkdown(input);
+      assert.equal(typeof html, "string");
+    }
+
+    const metaFence = renderBtwMarkdown('```ts title="demo.ts"\nconst x = 1;\n```');
+    assert.ok(metaFence.includes('<span class="lumen-btw-code-lang">ts</span>'));
+    assert.ok(metaFence.includes("<pre><code>const x = 1;</code></pre>"));
+
+    const nestedFence = renderBtwMarkdown("````md\n```ts\nconst y = 2;\n```\n````");
+    assert.ok(nestedFence.includes('<span class="lumen-btw-code-lang">md</span>'));
+    assert.ok(nestedFence.includes("```ts\nconst y = 2;\n```"));
+  });
+
+  it("terminates cleanly for every character-by-character streaming prefix", () => {
+    const sample = [
+      "Intro line with **bold** and `code`.",
+      "",
+      "### 1. Section One",
+      "- bullet item",
+      "  - nested item",
+      "",
+      "### 2. Section Two",
+      '```bash -eu',
+      "echo ok",
+      "```",
+      "",
+      "1. ordered",
+      "> quote",
+      "---",
+      "```inline```",
+    ].join("\n");
+
+    for (let len = 0; len <= sample.length; len++) {
+      const html = renderBtwMarkdown(sample.slice(0, len));
+      assert.equal(typeof html, "string");
+    }
+  });
 });

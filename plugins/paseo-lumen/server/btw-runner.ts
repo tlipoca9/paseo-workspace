@@ -11,6 +11,7 @@ import {
   type BtwTurn,
 } from "../shared/btw-contracts";
 import { resolveBtwThinkingOption } from "../shared/btw-thinking";
+import { BtwAnswerAccumulator } from "./btw-answer";
 import {
   buildBtwSystemPrompt,
   buildFollowUpBtwPrompt,
@@ -571,10 +572,10 @@ async function streamTurn(input: {
   handle: AgentHandle;
   thread: BtwThreadRuntime;
   turn: BtwTurn;
-  waitPromise: Promise<Awaited<ReturnType<AgentHandle["waitForFinish"]>>>;
+  startRun: () => Promise<Awaited<ReturnType<AgentHandle["waitForFinish"]>>>;
 }): Promise<BtwTurn["status"]> {
-  const { handle, thread, turn, waitPromise } = input;
-  let lastMessageId: string | undefined;
+  const { handle, thread, turn, startRun } = input;
+  const accumulator = new BtwAnswerAccumulator();
   let lastEmitAt = 0;
   let pendingEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -609,18 +610,16 @@ async function streamTurn(input: {
 
       if (item.type === "assistant_message" && typeof item.text === "string") {
         const msgId = typeof item.messageId === "string" ? item.messageId : undefined;
-        if (turn.answer.length > 0 && msgId && lastMessageId && msgId !== lastMessageId) {
-          turn.answer += `\n\n${item.text}`;
-        } else {
-          turn.answer += item.text;
+        if (accumulator.appendAssistantText(item.text, msgId)) {
+          turn.answer = accumulator.getText();
+          turn.activity = null;
+          scheduleEmit();
         }
-        lastMessageId = msgId ?? lastMessageId;
-        turn.activity = null;
-        scheduleEmit();
         return;
       }
 
       if (item.type === "reasoning") {
+        accumulator.markReasoning();
         if (!turn.answer) {
           turn.activity = "Thinking…";
           scheduleEmit();
@@ -629,6 +628,7 @@ async function streamTurn(input: {
       }
 
       if (item.type === "tool_call") {
+        accumulator.markToolCall();
         const summary = summarizeToolCallForContext(item);
         turn.activity = summary.replace(/^\[Tool\s+([^\]]+)\]\s*/, "$1 · ");
         scheduleEmit(true);
@@ -661,15 +661,17 @@ async function streamTurn(input: {
     sub();
   };
 
+  const isRunningStatus = (): boolean => turn.status === "running";
+  const isCanceledStatus = (): boolean => turn.status === "canceled";
+
   try {
     await sub.ready.catch(() => {});
-    const result = await waitPromise;
-    if (turn.status === "canceled") return "canceled";
+    if (!isRunningStatus()) return turn.status;
+    const result = await startRun();
+    if (isCanceledStatus()) return "canceled";
 
     if (result.status === "idle") {
-      if (result.lastMessage && result.lastMessage.trim().length > 0) {
-        turn.answer = result.lastMessage;
-      }
+      turn.answer = accumulator.finalize(result.lastMessage);
       turn.status = "done";
       turn.activity = null;
     } else if (result.status === "timeout") {
@@ -817,7 +819,7 @@ async function executeTurn(input: {
         handle,
         thread: existing,
         turn,
-        waitPromise: handle.run(followUpPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
+        startRun: () => handle.run(followUpPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
       });
     } catch {
       disposeThread(paseo, agentId, true);
@@ -921,7 +923,7 @@ async function executeTurn(input: {
       handle,
       thread,
       turn,
-      waitPromise: handle.run(initialPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
+      startRun: () => handle.run(initialPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
     });
   } catch (error) {
     disposeThread(paseo, agentId, true);

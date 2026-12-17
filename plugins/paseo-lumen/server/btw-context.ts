@@ -3,6 +3,8 @@ import { parseShellOutputEnvelope } from "../shared/shell-output.ts";
 
 export interface TimelineEntryLike {
   seq?: number;
+  seqStart?: number;
+  seqEnd?: number;
   item: {
     type: string;
     [key: string]: unknown;
@@ -33,6 +35,85 @@ const MAX_TOTAL_CHARS = 12000;
 const MAX_READ_TOOLS_PER_TURN = 6;
 const MAX_BTW_HISTORY_TURNS = 10;
 const MAX_BTW_HISTORY_CHARS = 8000;
+
+const UNIX_ROOT_DIRS = new Set([
+  "bin",
+  "boot",
+  "dev",
+  "etc",
+  "home",
+  "lib",
+  "lib64",
+  "media",
+  "mnt",
+  "opt",
+  "proc",
+  "root",
+  "run",
+  "sbin",
+  "srv",
+  "sys",
+  "tmp",
+  "usr",
+  "var",
+  "volumes",
+]);
+
+/**
+ * Harness control slash commands that must never activate inside a `/btw` side
+ * question even when referenced in prose (e.g. "主会话的 /goal 现在什么进展").
+ */
+const BTW_CONTROL_SLASH_COMMANDS = new Set([
+  "goal",
+  "compact",
+  "schedule",
+  "browser",
+  "plan",
+  "teamwork",
+  "boost",
+  "btw",
+]);
+
+const STANDALONE_SLASH_COMMAND_RE =
+  /(^|[\s(\["'`「『（【])\/([a-zA-Z][a-zA-Z0-9_:-]*)(?=$|[\s.,;:!?)\]}>"'`」』）】，。！？、；：])/g;
+
+/**
+ * Neutralizes standalone slash-command tokens (e.g. `/goal`, `/plan`, `/compact`,
+ * `/implement-spec`) inside injected context so providers like Antigravity (`agy`,
+ * which scans prompts for `(^|\s)(/[^\s]+)`) do not execute historical commands
+ * from the main session or prior `/btw` history.
+ *
+ * Preserves multi-segment paths (`/Users/...`, `/v1/sandboxes`), URLs, ratios
+ * (`httpbin/1c1g`), XML closing tags (`</main_session_context>`), and common
+ * Unix root directories (`/tmp`, `/etc`).
+ */
+export function neutralizeSlashCommands(text: string): string {
+  if (!text || !text.includes("/")) return text;
+  return text.replace(STANDALONE_SLASH_COMMAND_RE, (match, prefix: string, name: string) => {
+    if (UNIX_ROOT_DIRS.has(name.toLowerCase())) return match;
+    return `${prefix}\\/${name}`;
+  });
+}
+
+/**
+ * Neutralizes harness-hijacking slash commands (such as `/goal`, `/compact`,
+ * `/schedule`) in a `/btw` side question so mentioning them in prose never
+ * activates an autonomous Stop-hook loop on the side session.
+ */
+export function neutralizeBtwControlSlashCommands(text: string): string {
+  if (!text || !text.includes("/")) return text;
+  return text.replace(STANDALONE_SLASH_COMMAND_RE, (match, prefix: string, name: string) => {
+    if (!BTW_CONTROL_SLASH_COMMANDS.has(name.toLowerCase())) return match;
+    return `${prefix}\\/${name}`;
+  });
+}
+
+function getTimelineEntrySeq(entry: TimelineEntryLike): number {
+  if (typeof entry.seqEnd === "number") return entry.seqEnd;
+  if (typeof entry.seq === "number") return entry.seq;
+  if (typeof entry.seqStart === "number") return entry.seqStart;
+  return -1;
+}
 
 function clip(text: string, max: number): string {
   const clean = text.trim();
@@ -179,7 +260,7 @@ export function extractMainSessionContext(input: {
   let lastSeq = afterSeq;
   const filtered: TimelineEntryLike[] = [];
   for (const entry of input.entries) {
-    const seq = typeof entry.seq === "number" ? entry.seq : -1;
+    const seq = getTimelineEntrySeq(entry);
     if (seq > lastSeq) lastSeq = seq;
     if (afterSeq >= 0 && seq >= 0 && seq <= afterSeq) continue;
     filtered.push(entry);
@@ -308,6 +389,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
       "You are Lumen /btw — a fast side-question assistant running beside the user's main coding session.",
       "Rules:",
       "- Answer directly from the provided main session context, any prior /btw conversation history, and your knowledge.",
+      "- You are answering a single side question, not running the main session's autonomous goal loop; respond directly and finish normally.",
       "- DO NOT call any tools, DO NOT read/write files, DO NOT execute commands.",
       "- Match the user's language. Be concise, accurate, and easy to scan with clean Markdown.",
       "- If inspecting files or running a command is needed, mention briefly that the user can switch the /btw mode selector (e.g. Plan or Auto) and ask again.",
@@ -320,6 +402,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
       "Rules:",
       "- You MAY use read-only tools (read files, grep/glob, read-only git inspection) when needed to verify facts.",
       "- NEVER edit files, write files, or run commands that modify workspace state.",
+      "- You are answering a single side question, not running the main session's autonomous goal loop; respond directly and finish normally.",
       "- Prioritize continuity with <btw_conversation_history> if present, while staying aware of <main_session_context>.",
       "- Match the user's language. Be crisp, structured, and use clean Markdown.",
       "- Never ask interactive confirmation; if a mutating action is requested, note that the user can switch /btw mode to Auto or Full access.",
@@ -330,6 +413,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
     "You are Lumen /btw — a side-channel assistant running beside the user's main coding session with tool & command execution enabled.",
     "Rules:",
     "- You MAY read files, search the codebase, run shell commands, and perform requested workspace actions according to the active session mode.",
+    "- You are answering a single side question, not running the main session's autonomous goal loop; respond directly and finish normally.",
     "- Prioritize continuity with <btw_conversation_history> when present — the user's latest message is a direct follow-up to that side conversation.",
     "- Stay aware of <main_session_context> so you don't conflict with edits the main session is currently making.",
     "- Match the user's language. Be crisp, direct, and report command/tool findings cleanly in Markdown.",
@@ -345,20 +429,26 @@ export function buildInitialBtwPrompt(input: {
 }): string {
   const parts: string[] = [];
   if (input.contextText) {
-    parts.push(`<main_session_context>\n${input.contextText}\n</main_session_context>`);
+    parts.push(
+      `<main_session_context>\n${neutralizeSlashCommands(input.contextText)}\n</main_session_context>`,
+    );
   } else {
     parts.push("<main_session_context>(No prior messages yet)</main_session_context>");
   }
   if (input.liveActivity) {
-    parts.push(`<main_agent_currently_running>\n${input.liveActivity}\n</main_agent_currently_running>`);
+    parts.push(
+      `<main_agent_currently_running>\n${neutralizeSlashCommands(input.liveActivity)}\n</main_agent_currently_running>`,
+    );
   }
   const historyText = formatBtwConversationHistory(input.priorBtwTurns);
   if (historyText) {
     parts.push(
-      `<btw_conversation_history>\n${historyText}\n</btw_conversation_history>\nContinue this /btw side conversation seamlessly.`,
+      `<btw_conversation_history>\n${neutralizeSlashCommands(historyText)}\n</btw_conversation_history>\nContinue this side conversation seamlessly.`,
     );
   }
-  parts.push(`<side_question>\n${input.question}\n</side_question>`);
+  parts.push(
+    `<side_question>\n${neutralizeBtwControlSlashCommands(input.question)}\n</side_question>`,
+  );
   if (classifyBtwModePolicy(input.mode) === "chat-only") {
     parts.push("Respond directly in text without invoking any tools.");
   }
@@ -373,12 +463,18 @@ export function buildFollowUpBtwPrompt(input: {
 }): string {
   const parts: string[] = [];
   if (input.deltaContext) {
-    parts.push(`<main_session_updates>\n${input.deltaContext}\n</main_session_updates>`);
+    parts.push(
+      `<main_session_updates>\n${neutralizeSlashCommands(input.deltaContext)}\n</main_session_updates>`,
+    );
   }
   if (input.liveActivity) {
-    parts.push(`<main_agent_currently_running>\n${input.liveActivity}\n</main_agent_currently_running>`);
+    parts.push(
+      `<main_agent_currently_running>\n${neutralizeSlashCommands(input.liveActivity)}\n</main_agent_currently_running>`,
+    );
   }
-  parts.push(input.question);
+  parts.push(
+    `<side_question>\n${neutralizeBtwControlSlashCommands(input.question)}\n</side_question>`,
+  );
   if (classifyBtwModePolicy(input.mode) === "chat-only") {
     parts.push("(Reminder: answer directly in text without calling tools.)");
   }

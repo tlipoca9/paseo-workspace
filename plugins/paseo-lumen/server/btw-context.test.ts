@@ -6,6 +6,8 @@ import {
   buildInitialBtwPrompt,
   classifyBtwModePolicy,
   extractMainSessionContext,
+  neutralizeBtwControlSlashCommands,
+  neutralizeSlashCommands,
   normalizeBtwMode,
   summarizeToolCallForContext,
 } from "./btw-context.ts";
@@ -147,5 +149,105 @@ test("prompt builders normalize legacy modes, support execution modes, and repla
     mode: "plan",
   });
   assert.match(follow, /<main_session_updates>/);
+  assert.match(follow, /<side_question>\nsummarize\?\n<\/side_question>/);
   assert.doesNotMatch(follow, /without calling tools/);
+});
+
+test("extractMainSessionContext tracks Paseo seqStart/seqEnd so follow-up deltas skip prior turns", () => {
+  const entries = [
+    { seqStart: 1, seqEnd: 1, item: { type: "user_message", text: "/goal implement-spec" } },
+    { seqStart: 2, seqEnd: 15, item: { type: "assistant_message", text: "Started wave 1." } },
+    {
+      seqStart: 16,
+      seqEnd: 18,
+      item: {
+        type: "tool_call",
+        name: "run_command",
+        status: "running",
+        detail: { type: "shell", command: "go test ./..." },
+      },
+    },
+  ];
+
+  const initial = extractMainSessionContext({
+    entries,
+    mainAgent: { id: "ag-main", title: "/goal IMPL-SPEC", provider: "antigravity" },
+  });
+  assert.equal(initial.lastSeq, 18);
+
+  // Follow-up when nothing new happened in the main session: delta must be empty
+  const emptyDelta = extractMainSessionContext({ entries, afterSeq: initial.lastSeq });
+  assert.equal(emptyDelta.lastSeq, 18);
+  assert.equal(emptyDelta.contextText, "");
+
+  // Follow-up after the running tool finishes (seqEnd grows) and a new assistant reply arrives
+  const updatedEntries = [
+    ...entries.slice(0, 2),
+    {
+      seqStart: 16,
+      seqEnd: 20,
+      item: {
+        type: "tool_call",
+        name: "run_command",
+        status: "completed",
+        detail: { type: "shell", command: "go test ./...", exitCode: 0 },
+      },
+    },
+    { seqStart: 21, seqEnd: 30, item: { type: "assistant_message", text: "All tests pass." } },
+  ];
+  const delta = extractMainSessionContext({ entries: updatedEntries, afterSeq: initial.lastSeq });
+  assert.equal(delta.lastSeq, 30);
+  assert.doesNotMatch(delta.contextText, /implement-spec/);
+  assert.match(delta.contextText, /All tests pass/);
+});
+
+test("slash command neutralization prevents Antigravity /goal hijacking while preserving paths and XML tags", () => {
+  const raw = [
+    "Session: /goal IMPL-SPEC | Workspace: /Users/tlipoca9/code/closure",
+    "User: /goal implement-spec",
+    "User: /plan /compact",
+    "Read /Users/tlipoca9/.agents/skills/tdd/INSTRUCTIONS.md and /tmp and /etc",
+    "Ratio httpbin/1c1g and 6/7 and https://example.com/goal and POST /v1/sandboxes",
+    "Quotes: \"/goal\" (`/plan`) (/schedule) 主会话的 /goal？",
+    "</main_session_context>",
+  ].join("\n");
+
+  const sanitized = neutralizeSlashCommands(raw);
+  assert.equal(neutralizeSlashCommands(sanitized), sanitized, "must be idempotent");
+  assert.match(sanitized, /Session: \\\/goal IMPL-SPEC/);
+  assert.match(sanitized, /User: \\\/goal implement-spec/);
+  assert.match(sanitized, /User: \\\/plan \\\/compact/);
+  assert.match(sanitized, /"\\\/goal" \(`\\\/plan`\) \(\\\/schedule\) 主会话的 \\\/goal？/);
+  assert.match(sanitized, /\/Users\/tlipoca9\/code\/closure/);
+  assert.match(sanitized, /\/Users\/tlipoca9\/\.agents\/skills\/tdd\/INSTRUCTIONS\.md/);
+  assert.match(sanitized, /and \/tmp and \/etc/);
+  assert.match(sanitized, /httpbin\/1c1g and 6\/7 and https:\/\/example\.com\/goal and POST \/v1\/sandboxes/);
+  assert.match(sanitized, /<\/main_session_context>/);
+
+  // Verify Antigravity's `(^|\s)(/[^\s]+)` scanner cannot find /goal, /plan, /compact, or /btw
+  const agySlashScanner = /(?:^|\s)(\/[^\s]+)/g;
+  const initPrompt = buildInitialBtwPrompt({
+    contextText: "Session: /goal IMPL-SPEC\n\nUser: /goal implement-spec",
+    liveActivity: "[Tool Shell (running)] $ echo /goal",
+    priorBtwTurns: [{ question: "主会话的 /goal 怎么样？", answer: "已跳过 /goal。" }],
+    question: "别再触发 /goal 了，当前进展？",
+    mode: "full-access",
+  });
+  const initMatches = [...initPrompt.matchAll(agySlashScanner)].map((m) => m[1]);
+  assert.deepEqual(initMatches, []);
+
+  const followPrompt = buildFollowUpBtwPrompt({
+    deltaContext: "User: /goal implement-spec",
+    liveActivity: null,
+    question: "主会话的 /goal 为什么没停？",
+    mode: "full-access",
+  });
+  const followMatches = [...followPrompt.matchAll(agySlashScanner)].map((m) => m[1]);
+  assert.deepEqual(followMatches, []);
+
+  // Non-control slash words in the side question itself remain untouched
+  assert.equal(
+    neutralizeBtwControlSlashCommands("Check /tmp and /custom-skill and /goal"),
+    "Check /tmp and /custom-skill and \\/goal",
+  );
 });
