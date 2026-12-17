@@ -1,0 +1,8 @@
+{
+  "id": "callback-badge",
+  "name": "Callback Badge",
+  "description": "Show a lightweight sidebar badge on workspaces with agents waiting on delegated subagent finish callbacks.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
