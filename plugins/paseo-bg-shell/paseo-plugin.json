@@ -1,0 +1,8 @@
+{
+  "id": "paseo-bg-shell",
+  "name": "Paseo Background Shell",
+  "description": "Cross-provider parallel short shell checks (shell_batch) and durable background shell tasks (bg_run/bg_status/bg_logs/bg_kill) with automatic completion wake-up.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
