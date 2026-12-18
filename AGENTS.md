@@ -14,7 +14,7 @@ Confirm each source's revision and compare the relevant implementation before
 concluding whether a feature is supported. Report upstream and local support
 separately. `paseo --version` alone does not identify fork changes; verify the
 running client and daemon build when making claims about installed behavior.
-This comparison also applies when following `paseo-plugins-develop`.
+This comparison also applies when following `paseo-plugin` or `paseo-workspace`.
 
 Choose the implementation path from that comparison:
 
