@@ -37,7 +37,7 @@ export const observationalMemorySettingsSchema = z.object({
   enableExternalHookBridge: z.boolean().default(true),
   enabledProviders: z
     .array(z.string())
-    .default(["codex", "antigravity", "cursor", "claude"]),
+    .default(["codex", "antigravity", "cursor", "claude", "pi"]),
   defaultWorkerTarget: z.string().default(""),
   fallbackWorkerTarget: z.string().default(""),
   defaultThinkingOptionId: z.string().default(""),

@@ -23,7 +23,7 @@ import {
 } from "../shared/om-contracts.ts";
 import { useOmTranslation } from "./i18n.ts";
 
-const DEFAULT_PROVIDERS = ["codex", "antigravity", "cursor", "claude"] as const;
+const DEFAULT_PROVIDERS = ["codex", "antigravity", "cursor", "claude", "pi"] as const;
 
 function makeRuleId(): string {
   return `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
