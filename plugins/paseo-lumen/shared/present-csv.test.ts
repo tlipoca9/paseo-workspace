@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTableContent, tableToCsv, tableToMarkdown } from "./csv.ts";
+import { parseTableContent, tableToCsv, tableToMarkdown } from "./present-csv.ts";
 
 test("parses RFC 4180 CSV with quoted commas, escaped quotes, and multiline cells", () => {
   const csv = [

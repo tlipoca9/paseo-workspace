@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { parseTableContent, type ParsedTable, type TableFormat } from "../shared/csv.ts";
-import type { PresentKind } from "../shared/contracts.ts";
+import { parseTableContent, type ParsedTable, type TableFormat } from "../shared/present-csv.ts";
+import type { PresentKind } from "../shared/present-contracts.ts";
 
 const MAX_INLINE_BYTES = 5 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 256 * 1024;

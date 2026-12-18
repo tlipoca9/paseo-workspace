@@ -6,7 +6,7 @@ import {
   type PresentCardData,
   type PresentKind,
   type PresentTableFormat,
-} from "../shared/contracts.ts";
+} from "../shared/present-contracts.ts";
 
 type ToolCallTransformer = PluginTimelineTransformerContribution<"tool_call">["transform"];
 
@@ -56,6 +56,29 @@ function extractStructuredContent(output: unknown): Record<string, unknown> | nu
   return nested ?? obj;
 }
 
+function extractOutputText(output: unknown): string | undefined {
+  if (typeof output === "string") return output;
+  const obj = asRecord(output);
+  if (!obj) return undefined;
+  if (typeof obj.text === "string") return obj.text;
+  if (Array.isArray(obj.content)) {
+    const texts = obj.content
+      .map((entry) => {
+        const rec = asRecord(entry);
+        return rec?.type === "text" && typeof rec.text === "string" ? rec.text : "";
+      })
+      .filter(Boolean);
+    if (texts.length > 0) return texts.join("\n");
+  }
+  return undefined;
+}
+
+function extractPathFromReceiptText(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const match = text.match(/\(((?:\/|[A-Za-z]:\\)[^)\r\n]+)\)\s+to the user\.?/);
+  return match?.[1]?.trim() || undefined;
+}
+
 function mapStatus(status: string): PresentCardData["status"] {
   if (status === "failed" || status === "error" || status === "cancelled") return "failed";
   if (status === "completed") return "completed";
@@ -70,8 +93,11 @@ export const transformPresentToolCall: ToolCallTransformer = ({ item }) => {
   const detail = asRecord(item.detail);
   const input = asRecord(detail?.input);
   const output = extractStructuredContent(detail?.output);
+  const receiptPath = extractPathFromReceiptText(extractOutputText(detail?.output));
 
-  const path = asString(output?.path) ?? asString(input?.path);
+  const path = asString(output?.path) ?? asString(input?.path) ?? receiptPath;
+  const inlineContent =
+    typeof input?.content === "string" && input.content.length > 0 ? input.content : undefined;
   const url = asString(output?.url) ?? asString(input?.url);
   const format = parseFormat(output?.format) ?? parseFormat(input?.format);
   const kind = inferKindFromFields({
@@ -95,6 +121,7 @@ export const transformPresentToolCall: ToolCallTransformer = ({ item }) => {
     title,
     ...(caption ? { caption } : {}),
     ...(path ? { path } : {}),
+    ...(inlineContent !== undefined ? { inlineContent } : {}),
     ...(url ? { url } : {}),
     ...(format ? { format } : {}),
     status,

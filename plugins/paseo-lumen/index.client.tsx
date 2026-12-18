@@ -6,11 +6,18 @@ import { LumenSettingsScreen } from "./client/components/btw-settings";
 import { LUMEN_THEMES } from "./client/lumen-themes";
 import { isGroupableToolCall } from "./client/model";
 import { getLumenTokens, installLumenStyles } from "./client/theme";
+import { ensurePresentStyles } from "./client/present-styles";
 import {
   LiveReasoningRenderer,
   LiveStepTrailRenderer,
   LiveToolCallRenderer,
 } from "./client/live-renderers";
+import {
+  LumenAssistantMessage,
+  PresentArtifactCard,
+} from "./client/components/present-card";
+import { transformPresentToolCall } from "./client/present-transform";
+import { presentCardDataSchema } from "./shared/present-contracts";
 
 /**
  * Zero-footprint composer observer that keeps Lumen's floating /btw overlay synced
@@ -36,6 +43,7 @@ const STEP_TRAIL_GROUP_DESCRIPTOR: JsonValue = {
 
 export default function contribute(client: PluginClientContext) {
   const removeStyles = installLumenStyles();
+  ensurePresentStyles();
 
   const removeToolTransformer = client.addTimelineTransformer({
     id: "lumen-tool-call",
@@ -139,6 +147,51 @@ export default function contribute(client: PluginClientContext) {
     Component: LiveStepTrailRenderer,
   });
 
+  const removePresentTransformer = client.addTimelineTransformer({
+    id: "lumen-present-artifact",
+    query: { itemType: "tool_call" },
+    transform: transformPresentToolCall,
+  });
+
+  const removeAssistantTransformer = client.addTimelineTransformer({
+    id: "lumen-assistant-message",
+    query: { itemType: "assistant_message" },
+    transform({ item, phase }) {
+      if (item.type !== "assistant_message") return undefined;
+      if (!item.text || item.text.trim().length === 0) return undefined;
+      return {
+        items: [
+          {
+            type: "plugin" as const,
+            kind: "lumen-assistant-message",
+            version: 1,
+            data: {
+              text: item.text,
+              phase,
+            },
+          },
+        ],
+      };
+    },
+  });
+
+  const removePresentRenderer = client.addTimelineRenderer({
+    kind: "paseo-present-card",
+    version: 1,
+    schema: presentCardDataSchema,
+    Component: PresentArtifactCard,
+  });
+
+  const removeAssistantRenderer = client.addTimelineRenderer({
+    kind: "lumen-assistant-message",
+    version: 1,
+    schema: z.object({
+      text: z.string(),
+      phase: z.string().optional(),
+    }),
+    Component: LumenAssistantMessage,
+  });
+
   const removeThemes = LUMEN_THEMES.map((theme) => client.addTheme(theme));
 
   const removeThemeSync = client.addComposerItem({
@@ -161,6 +214,10 @@ export default function contribute(client: PluginClientContext) {
     removeThemeSync();
     for (const removeTheme of removeThemes) removeTheme();
     removeStyles();
+    removePresentTransformer();
+    removeAssistantTransformer();
+    removePresentRenderer();
+    removeAssistantRenderer();
     removeToolTransformer();
     removeReasoningTransformer();
     removeToolRenderer();

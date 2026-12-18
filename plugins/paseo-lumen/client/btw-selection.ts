@@ -30,6 +30,8 @@ function findChatContainer(node: Node | null): HTMLElement | null {
   return (
     el.closest<HTMLElement>('[data-testid="agent-chat-scroll"]') ??
     el.closest<HTMLElement>("[data-history-row-id]")?.parentElement ??
+    el.closest<HTMLElement>(".pp-modal-sheet") ??
+    el.closest<HTMLElement>("[data-lumen-agent-id]") ??
     null
   );
 }

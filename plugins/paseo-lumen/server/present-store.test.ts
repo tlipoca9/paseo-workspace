@@ -3,8 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ArtifactStore } from "./store.ts";
-import { createPresentArtifactTool } from "./tool.ts";
+import { ArtifactStore } from "./present-store.ts";
+import { createPresentArtifactTool } from "./present-tool.ts";
 
 test("present_artifact presents file path without leaking file contents into tool output", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-present-test-"));

@@ -27,6 +27,7 @@ export const presentCardDataSchema = z.object({
   title: z.string(),
   caption: z.string().optional(),
   path: z.string().optional(),
+  inlineContent: z.string().optional(),
   url: z.string().optional(),
   format: tableFormatSchema.optional(),
   status: z.enum(["running", "completed", "failed"]),

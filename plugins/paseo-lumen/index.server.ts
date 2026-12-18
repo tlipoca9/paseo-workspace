@@ -24,6 +24,9 @@ import {
   updateBtwSettings,
 } from "./server/btw-runner";
 import { snapshotForAgent, subscribeAgentSnapshot } from "./server/btw-store";
+import { ArtifactStore } from "./server/present-store";
+import { createPresentArtifactTool, PRESENT_SYSTEM_PROMPT } from "./server/present-tool";
+import { loadArtifactRpc, openArtifactRpc } from "./shared/present-contracts";
 
 function stripSelector(path: string): string {
   const trimmed = path.trim();
@@ -55,7 +58,80 @@ function revealWithShell(target: string, isDirectory: boolean): void {
   child.unref();
 }
 
+function openWithShell(target: string, mode: "open" | "reveal"): void {
+  const child =
+    process.platform === "win32"
+      ? mode === "reveal"
+        ? spawn("explorer.exe", [`/select,${target}`], {
+            detached: true,
+            stdio: "ignore",
+            windowsVerbatimArguments: true,
+          })
+        : spawn("cmd", ["/c", "start", "", target], {
+            detached: true,
+            stdio: "ignore",
+          })
+      : process.platform === "darwin"
+        ? spawn("open", mode === "reveal" ? ["-R", target] : [target], {
+            detached: true,
+            stdio: "ignore",
+          })
+        : spawn("xdg-open", [mode === "reveal" ? dirname(target) : target], {
+            detached: true,
+            stdio: "ignore",
+          });
+  child.on("error", () => {});
+  child.unref();
+}
+
 export default function contribute(server: PluginServerContext) {
+  const artifactStore = new ArtifactStore();
+  const presentTool = createPresentArtifactTool(artifactStore);
+
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+    const alreadyAttached = request.tools.some((tool) => tool.name === presentTool.name);
+    const existingPrompts = request.appendSystemPrompt ?? [];
+    const hasPrompt = existingPrompts.includes(PRESENT_SYSTEM_PROMPT);
+    if (alreadyAttached && hasPrompt) return;
+    return {
+      ...request,
+      tools: alreadyAttached ? request.tools : [...request.tools, presentTool],
+      appendSystemPrompt: hasPrompt
+        ? existingPrompts
+        : [...existingPrompts, PRESENT_SYSTEM_PROMPT],
+    };
+  });
+
+  server.handle(loadArtifactRpc, async (input) => {
+    return artifactStore.load({
+      artifactId: input.artifactId,
+      path: input.path,
+      cwd: input.cwd,
+      kind: input.kind,
+      format: input.format,
+    });
+  });
+
+  server.handle(openArtifactRpc, async (input) => {
+    if (input.url && input.mode === "open") {
+      if (!/^https?:\/\//i.test(input.url)) {
+        return { ok: false, target: null, error: "Only http/https URLs can be opened." };
+      }
+      openWithShell(input.url, "open");
+      return { ok: true, target: input.url, error: null };
+    }
+    const target = await artifactStore.resolvePath({
+      artifactId: input.artifactId,
+      path: input.path,
+      cwd: input.cwd,
+    });
+    if (!target) {
+      return { ok: false, target: null, error: "Target path could not be resolved." };
+    }
+    openWithShell(target, input.mode);
+    return { ok: true, target, error: null };
+  });
+
   const settingsHandle = server.registerSettings(btwSettingsDefinition);
   const applySettings = (state: { status: string; values?: typeof BTW_SETTINGS_DEFAULTS }) => {
     if (state.status === "ready" && state.values) {
@@ -125,6 +201,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    removeOpenHook();
     unsubscribeSettings();
     shutdownBtwRunner();
   };

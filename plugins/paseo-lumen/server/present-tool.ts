@@ -6,9 +6,9 @@ import {
   PRESENT_ARTIFACT_TOOL_NAME,
   presentKindSchema,
   tableFormatSchema,
-} from "../shared/contracts.ts";
-import { parseTableContent } from "../shared/csv.ts";
-import { inferKindFromTarget, type ArtifactStore } from "./store.ts";
+} from "../shared/present-contracts.ts";
+import { parseTableContent } from "../shared/present-csv.ts";
+import { inferKindFromTarget, type ArtifactStore } from "./present-store.ts";
 
 export const PRESENT_SYSTEM_PROMPT =
   "[Paseo Present] When delivering wide comparison tables (prefer CSV via `kind: \"table\"`), long Markdown reports/plans, screenshots/images, or standalone HTML previews, write the output to a file (or pass compact inline CSV/Markdown) and call `present_artifact` instead of dumping large walls of Markdown tables into chat. The tool renders an interactive card directly to the user without adding file contents to your context.";
@@ -126,7 +126,7 @@ export function createPresentArtifactTool(store: ArtifactStore): AgentToolDefini
       });
 
       return {
-        text: `Presented ${kind} "${input.title}" to the user.`,
+        text: `Presented ${kind} "${input.title}" (${stored.filePath}) to the user.`,
         structuredContent: {
           artifactId: stored.artifactId,
           kind,
