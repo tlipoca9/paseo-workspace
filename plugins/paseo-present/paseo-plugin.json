@@ -1,0 +1,8 @@
+{
+  "id": "paseo-present",
+  "name": "Paseo Present",
+  "description": "Present rich tables (CSV/TSV/JSON), Markdown reports, images, HTML previews, files, and links inline without bloating model context.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

@@ -42,6 +42,7 @@ export default function contribute(client: PluginClientContext) {
     query: { itemType: "tool_call" },
     transform({ item, phase }) {
       if (item.type !== "tool_call") return undefined;
+      if (/(?:^|[:_/])present_artifact$/i.test(item.name.trim())) return undefined;
       const groupable = isGroupableToolCall({
         name: item.name,
         status: item.status,
