@@ -1,8 +1,0 @@
-{
-  "id": "paseo-orchestrate",
-  "name": "Paseo Orchestrate",
-  "description": "Use a strong reasoning model to investigate, plan, and review while delegating edits and test loops to a configured executor subagent.",
-  "requirements": {
-    "paseo": ">=0.18.2"
-  }
-}
