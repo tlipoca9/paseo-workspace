@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Observational Memory plugin for Paseo (Observer/Reflector/Dropper V3 pipeline, same-provider rollover handoff, om_recall tool, and dynamic worker model routing)",
+  "description": "Observational Memory plugin for Paseo (Observer/Reflector/Dropper pipeline, same-provider rollover handoff, om_recall tool, and dynamic worker model routing)",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

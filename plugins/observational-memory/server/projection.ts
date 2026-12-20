@@ -87,19 +87,11 @@ export interface CompactionProjectionResult {
 }
 
 /**
- * V3 Compaction Projection:
- * - Holds the reflection/drop boundary at `lastFullFoldSeq` unless the active
- *   observation pool has reached `observationsPoolMaxTokens` (or no fold has happened yet
- *   and reflections/drops exist — wait: in V3, `lastFullFoldSeq === 0` holds reflections/drops
- *   until pool >= max OR allows first fold when reflections exist? Actually in V3
- *   `compactionProjection` folds ONLY observations on cheap compactions so the prefix
- *   stays cache-stable, and folds reflections + drops whenever active observations
- *   at the held boundary >= `observationsPoolMaxTokens` or when `forceFullFold` is set).
- * - In Paseo, same-provider rollover opens a fresh session (new KV cache anyway!), so
- *   when `alwaysIncludeReflectionsOnFreshSession` is true (default), we still track
- *   `fullFold` faithfully while letting freshly crystallized reflections be visible immediately
- *   on rollover if desired, OR strictly following V3 prefix-stability when `preservePrefixStability`
- *   is true.
+ * Projects reflections and active observations for compaction.
+ * Performs a full fold when `forceFullFold` is set, when the held observation pool
+ * reaches `observationsPoolMaxTokens`, or on the first fold when reflections exist
+ * without drops. Otherwise holds reflections and drops at `lastFullFoldSeq` so the
+ * injected prefix stays stable across incremental compactions.
  */
 export function computeCompactionProjection(input: {
   observations: ObservationRecord[];
@@ -411,7 +403,7 @@ const RELEVANCE_RANK: Record<OmRelevance, number> = {
 };
 
 /**
- * V3 deterministic dropper candidate selector:
+ * Deterministic dropper candidate selector:
  * deduplicates, filters to active observation IDs, ranks by
  * (coverage desc [strong < partial < none], relevance asc [low < medium < high < critical],
  * age asc [older first], proposal order), and caps at `maxDropsAllowed`.

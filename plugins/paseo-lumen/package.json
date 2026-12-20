@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Fast, cohesive Paseo UI polish layer featuring StepTrail, refined tool callouts, and editorial reasoning traces",
+  "description": "Cohesive Paseo UI layer with StepTrail, refined tool callouts, reasoning traces, inline artifact cards, and non-blocking /btw side questions",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

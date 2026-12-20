@@ -1,7 +1,7 @@
 {
   "id": "subagent-guard",
   "name": "Subagent Guard",
-  "description": "Blocks native harness subagent and browser tools inside Paseo (Codex launch wrap, Cursor/Antigravity hook env + prompt guidance, Claude disallowedTools) so agents spawn visible Paseo subagents and use Paseo browser_* tools, with a configurable nesting depth cap.",
+  "description": "Routes subagent creation and browser actions through Paseo tools instead of provider-native tools, with a configurable nesting depth cap.",
   "requirements": {
     "paseo": ">=0.18.2"
   }

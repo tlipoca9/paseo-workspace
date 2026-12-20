@@ -147,7 +147,7 @@ const zhResources = {
     testerThinkingExtra: "，思考={{thinking}}",
     testerFallbackExtra: "，兜底={{fallback}}",
 
-    sectionThresholds: "V3 阈值与 Token 预算",
+    sectionThresholds: "阈值与 Token 预算",
     observeAfterLabel: "观察触发阈值（Tokens）",
     observeAfterHint: "未观察的新增对话达到该 token 数后触发后台观察员（默认 10,000）。",
     reflectAfterLabel: "提炼触发阈值（Tokens）",
@@ -390,7 +390,7 @@ const enResources = {
     testerThinkingExtra: ", thinking={{thinking}}",
     testerFallbackExtra: ", fallback={{fallback}}",
 
-    sectionThresholds: "V3 Thresholds & Token Budgets",
+    sectionThresholds: "Thresholds & Token Budgets",
     observeAfterLabel: "Observe After Tokens",
     observeAfterHint: "Unobserved source tokens before background Observer runs (default 10,000).",
     reflectAfterLabel: "Reflect After Tokens",

@@ -160,7 +160,7 @@ describe("resolveWorkerRoute", () => {
   });
 });
 
-describe("V3 projections, coverage, dropper ranking, and summary budgeting", () => {
+describe("Projections, coverage, dropper ranking, and summary budgeting", () => {
   it("computes coverage tiers and ranks dropper candidates deterministically", () => {
     const o1 = makeObservation("000000000001", 1, "Routine command check.", "low");
     const o2 = makeObservation("000000000002", 2, "Critical user preference: Postgres.", "critical");

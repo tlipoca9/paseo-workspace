@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Enforce Paseo subagents over native harness subagents with configurable nesting depth",
+  "description": "Routes subagent creation and browser actions through Paseo tools with a configurable nesting depth cap",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ObservationalMemorySettings } from "../shared/om-contracts.ts";
 import type { ObservationRecord, ReflectionRecord } from "./types.ts";
 
-/** Default chars-per-token heuristic matching pi-observational-memory V3. */
+/** Default chars-per-token heuristic used by the observational memory pipeline. */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   return Math.ceil(text.length / 4);

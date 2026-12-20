@@ -209,8 +209,7 @@ export async function runObserverPass(input: {
     const nowIso = new Date().toISOString();
 
     if (proposals.length === 0) {
-      // Deliberate empty: do not advance observedUpToSeq if worker rejected invalid items only?
-      // V3 invariant: deliberate empty sets backoff watermark so we retry after +observeAfterTokens.
+      // Deliberate empty sets a backoff watermark so observation retries after +observeAfterTokens.
       store.updateAgentMeta(agentId, {
         emptyObserveWatermarkTokens: unobservedTokens,
         lastError:
@@ -399,7 +398,7 @@ export async function runReflectorAndDropperPass(input: {
       lastRunAt: nowIso,
     });
 
-    // V3 invariant: Dropper runs ONLY after a same-run non-empty reflection AND
+    // Dropper runs only after a same-run non-empty reflection and
     // only when the folded active observation pool exceeds `observationsPoolTargetTokens`.
     if (recordedReflections > 0) {
       const updatedObservations = store.listObservations(agentId);
