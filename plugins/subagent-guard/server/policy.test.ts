@@ -8,12 +8,13 @@ import type { PluginHookPayload, PluginSessionOpenRequest } from "@getpaseo/plug
 import { ensureCodexNoSubagentWrapScript } from "./codex-wrap.ts";
 import {
   PARENT_AGENT_ID_LABEL,
-  PROMPT_MARKER,
   SUBAGENT_GUARD_DEFAULTS,
   SubagentDepthLimitError,
+  SubagentModelMismatchError,
   evaluateAgentCreate,
   evaluateSessionOpen,
   resolveAgentNestingDepth,
+  resolveDefaultSubagentThinkingOption,
   type SubagentGuardConfig,
 } from "./policy.ts";
 
@@ -93,7 +94,7 @@ describe("evaluateSessionOpen nesting depth enforcement (max 3 levels)", () => {
     assert.equal(root.result.env.PASEO_SUBAGENT_LEVEL, "1");
     assert.equal(root.result.env.PASEO_SUBAGENT_MAX_LEVELS, "3");
     assert.equal(root.result.env.EXISTING, "1");
-    assert.match(root.result.appendSystemPrompt?.at(-1) ?? "", /create_agent/);
+    assert.deepEqual(root.result.appendSystemPrompt, []);
 
     const child = evaluateSessionOpen(
       makeOpenRequest({ labels: { [PARENT_AGENT_ID_LABEL]: "root" } }),
@@ -104,10 +105,7 @@ describe("evaluateSessionOpen nesting depth enforcement (max 3 levels)", () => {
     assert.ok(child?.result);
     assert.equal(child.level, 2);
     assert.equal(child.result.env.PASEO_SUBAGENT_LEVEL, "2");
-    assert.match(
-      child.result.appendSystemPrompt?.at(-1) ?? "",
-      /level 2\/3; you may spawn direct subagents \(level 3\/3\)/,
-    );
+    assert.deepEqual(child.result.appendSystemPrompt, []);
 
     const grandchild = evaluateSessionOpen(
       makeOpenRequest({ labels: { [PARENT_AGENT_ID_LABEL]: "child" } }),
@@ -118,14 +116,7 @@ describe("evaluateSessionOpen nesting depth enforcement (max 3 levels)", () => {
     assert.ok(grandchild?.result);
     assert.equal(grandchild.level, 3);
     assert.equal(grandchild.result.env.PASEO_SUBAGENT_LEVEL, "3");
-    assert.match(
-      grandchild.result.appendSystemPrompt?.at(-1) ?? "",
-      /maximum nesting depth \(level 3\/3\).*Do NOT spawn any further subagents/,
-    );
-    assert.match(
-      grandchild.result.appendSystemPrompt?.at(-1) ?? "",
-      /browser_\*/,
-    );
+    assert.deepEqual(grandchild.result.appendSystemPrompt, []);
   });
 
   it("blocks Level 4 creation with SubagentDepthLimitError even if background: true", () => {
@@ -174,10 +165,8 @@ describe("evaluateSessionOpen nesting depth enforcement (max 3 levels)", () => {
       null,
     );
     assert.ok(resumed?.result);
-    assert.match(
-      resumed.result.appendSystemPrompt?.at(-1) ?? "",
-      /Do NOT spawn any further subagents/,
-    );
+    assert.equal(resumed.result.env.PASEO_SUBAGENT_LEVEL, "4");
+    assert.deepEqual(resumed.result.appendSystemPrompt, []);
   });
 
   it("skips unparented background workers and non-interactive history sessions", () => {
@@ -202,7 +191,7 @@ describe("evaluateSessionOpen nesting depth enforcement (max 3 levels)", () => {
   });
 });
 
-describe("provider-specific wrapping and prompt guidance", () => {
+describe("provider-specific wrapping and runtime env flags", () => {
   it("applies launch wrap only for Codex when no existing wrap is present", () => {
     const codex = evaluateSessionOpen(
       makeOpenRequest({ provider: "codex" }),
@@ -213,7 +202,7 @@ describe("provider-specific wrapping and prompt guidance", () => {
     assert.ok(codex?.result);
     assert.equal(codex.appliedCodexWrap, true);
     assert.deepEqual(codex.result.wrap, ["/abs/codex-no-subagent-wrap.sh"]);
-    assert.match(codex.result.appendSystemPrompt?.at(-1) ?? "", /spawn_agent/);
+    assert.deepEqual(codex.result.appendSystemPrompt, []);
 
     const codexWithExistingWrap = evaluateSessionOpen(
       makeOpenRequest({ provider: "codex", wrap: ["/other/wrap.sh"] }),
@@ -236,71 +225,20 @@ describe("provider-specific wrapping and prompt guidance", () => {
     assert.equal(cursor.result.wrap, undefined);
   });
 
-  it("instructs Antigravity to use compact MCP call_tool for subagents and Paseo browser_* by default, and respects opt-out toggle", () => {
+  it("sets browser-block env flag according to config and preserves existing appendSystemPrompt untouched", () => {
     const agyDefault = evaluateSessionOpen(
-      makeOpenRequest({ provider: "antigravity" }),
+      makeOpenRequest({
+        provider: "antigravity",
+        appendSystemPrompt: ["existing-note"],
+      }),
       SUBAGENT_GUARD_DEFAULTS,
       0,
       null,
     );
     assert.ok(agyDefault?.result);
+    assert.equal(agyDefault.result.env.PASEO_SUBAGENT_GUARD, "1");
     assert.equal(agyDefault.result.env.PASEO_SUBAGENT_GUARD_BLOCK_BROWSER, "1");
-    assert.match(agyDefault.result.appendSystemPrompt?.at(-1) ?? "", /call_tool.*create_agent/);
-    assert.match(
-      agyDefault.result.appendSystemPrompt?.at(-1) ?? "",
-      /omit `settings\.modeId`.*modeId: "full-access".*do NOT downgrade.*`agy-fast`/,
-    );
-    assert.match(
-      agyDefault.result.appendSystemPrompt?.at(-1) ?? "",
-      /do NOT use `schedule` timers.*notifyOnFinish.*\/goal/,
-    );
-    assert.match(
-      agyDefault.result.appendSystemPrompt?.at(-1) ?? "",
-      /Antigravity's native browser tools \(`browser_subagent`, `open_browser_url`, etc\.\) are blocked/,
-    );
-    assert.match(
-      agyDefault.result.appendSystemPrompt?.at(-1) ?? "",
-      /list_tools.*group: "browser"/,
-    );
-
-    const agyMaxDepth = evaluateSessionOpen(
-      makeOpenRequest({ provider: "antigravity", labels: { [PARENT_AGENT_ID_LABEL]: "child" } }),
-      SUBAGENT_GUARD_DEFAULTS,
-      2,
-      null,
-    );
-    assert.ok(agyMaxDepth?.result);
-    assert.match(
-      agyMaxDepth.result.appendSystemPrompt?.at(-1) ?? "",
-      /Do NOT spawn any further subagents/,
-    );
-    assert.doesNotMatch(
-      agyMaxDepth.result.appendSystemPrompt?.at(-1) ?? "",
-      /do NOT use `schedule` timers/,
-    );
-    assert.doesNotMatch(
-      agyMaxDepth.result.appendSystemPrompt?.at(-1) ?? "",
-      /settings\.modeId/,
-    );
-    assert.match(
-      agyMaxDepth.result.appendSystemPrompt?.at(-1) ?? "",
-      /list_tools.*group: "browser"/,
-    );
-
-    const cursorDefault = evaluateSessionOpen(
-      makeOpenRequest({ provider: "cursor" }),
-      SUBAGENT_GUARD_DEFAULTS,
-      0,
-      null,
-    );
-    assert.doesNotMatch(
-      cursorDefault?.result?.appendSystemPrompt?.at(-1) ?? "",
-      /do NOT use `schedule` timers/,
-    );
-    assert.match(
-      cursorDefault?.result?.appendSystemPrompt?.at(-1) ?? "",
-      /omit `settings\.modeId`.*downgrading read-only\/review subagents to `"auto"`/,
-    );
+    assert.deepEqual(agyDefault.result.appendSystemPrompt, ["existing-note"]);
 
     const agyAllowBrowser = evaluateSessionOpen(
       makeOpenRequest({ provider: "antigravity" }),
@@ -310,20 +248,7 @@ describe("provider-specific wrapping and prompt guidance", () => {
     );
     assert.ok(agyAllowBrowser?.result);
     assert.equal(agyAllowBrowser.result.env.PASEO_SUBAGENT_GUARD_BLOCK_BROWSER, "0");
-    assert.match(
-      agyAllowBrowser.result.appendSystemPrompt?.at(-1) ?? "",
-      /`browser_subagent` remains available/,
-    );
-  });
-
-  it("does not duplicate prompt marker if already present", () => {
-    const evaluated = evaluateSessionOpen(
-      makeOpenRequest({ appendSystemPrompt: [`${PROMPT_MARKER} already set`] }),
-      SUBAGENT_GUARD_DEFAULTS,
-      0,
-      null,
-    );
-    assert.equal(evaluated?.result?.appendSystemPrompt?.length, 1);
+    assert.deepEqual(agyAllowBrowser.result.appendSystemPrompt, []);
   });
 
   it("adds Agent and Task to Claude providerOptions.disallowedTools without duplicates", () => {
@@ -356,6 +281,235 @@ describe("provider-specific wrapping and prompt guidance", () => {
       disableClaudeNativeSubagents: false,
     };
     assert.equal(evaluateAgentCreate(makeCreateRequest(), disabled), undefined);
+  });
+});
+
+describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
+  const parentSpec = {
+    provider: "pi",
+    model: "cursor/gemini-4-neon@1m",
+  };
+
+  it("allows subagent with identical provider/model and different thinkingOptionId", () => {
+    const result = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "pi",
+          model: "cursor/gemini-4-neon@1m",
+          thinkingOptionId: "low",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      parentSpec,
+    );
+    assert.equal(result, undefined);
+  });
+
+  it("rejects subagent with mismatched model under the same provider", () => {
+    assert.throws(
+      () =>
+        evaluateAgentCreate(
+          makeCreateRequest({
+            config: {
+              provider: "pi",
+              model: "google-ai-ultra/gemini-4-neon",
+              cwd: "/tmp/work",
+            },
+            labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+          }),
+          SUBAGENT_GUARD_DEFAULTS,
+          parentSpec,
+        ),
+      (err: unknown) =>
+        err instanceof SubagentModelMismatchError &&
+        err.parentProvider === "pi" &&
+        err.parentModel === "cursor/gemini-4-neon@1m" &&
+        err.requestedProvider === "pi" &&
+        err.requestedModel === "google-ai-ultra/gemini-4-neon" &&
+        /provider: "pi\/cursor\/gemini-4-neon@1m"/.test(err.message) &&
+        /settings\.thinkingOptionId/.test(err.message),
+    );
+  });
+
+  it("rejects subagent with mismatched provider", () => {
+    assert.throws(
+      () =>
+        evaluateAgentCreate(
+          makeCreateRequest({
+            config: {
+              provider: "codex",
+              model: "gpt-5.4",
+              cwd: "/tmp/work",
+            },
+            labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+          }),
+          SUBAGENT_GUARD_DEFAULTS,
+          parentSpec,
+        ),
+      (err: unknown) =>
+        err instanceof SubagentModelMismatchError &&
+        err.requestedProvider === "codex" &&
+        /received "codex\/gpt-5\.4"/.test(err.message),
+    );
+  });
+
+  it("rejects subagent missing model when parent specifies a model", () => {
+    assert.throws(
+      () =>
+        evaluateAgentCreate(
+          makeCreateRequest({
+            config: {
+              provider: "pi",
+              cwd: "/tmp/work",
+            },
+            labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+          }),
+          SUBAGENT_GUARD_DEFAULTS,
+          parentSpec,
+        ),
+      SubagentModelMismatchError,
+    );
+  });
+
+  it("allows root agent creation with any provider/model", () => {
+    assert.equal(
+      evaluateAgentCreate(
+        makeCreateRequest({
+          config: {
+            provider: "codex",
+            model: "gpt-5.4",
+            cwd: "/tmp/work",
+          },
+          labels: {},
+        }),
+        SUBAGENT_GUARD_DEFAULTS,
+        parentSpec,
+      ),
+      undefined,
+    );
+  });
+
+  it("enforces model match and still applies Claude disallowedTools when matching", () => {
+    const claudeParent = { provider: "claude", model: "claude-opus-4-6" };
+    const matched = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "claude",
+          model: "claude-opus-4-6",
+          thinkingOptionId: "high",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      claudeParent,
+    );
+    assert.ok(matched);
+    assert.deepEqual(
+      (matched.config.providerOptions as Record<string, unknown>).disallowedTools,
+      ["Agent", "Task"],
+    );
+
+    assert.throws(
+      () =>
+        evaluateAgentCreate(
+          makeCreateRequest({
+            config: {
+              provider: "claude",
+              model: "claude-sonnet-4-6",
+              cwd: "/tmp/work",
+            },
+            labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
+          }),
+          SUBAGENT_GUARD_DEFAULTS,
+          claudeParent,
+        ),
+      SubagentModelMismatchError,
+    );
+  });
+
+  it("defaults subagent thinkingOptionId to medium when omitted, preserves explicit overrides, and ignores root agents", () => {
+    const resolvedMedium = resolveDefaultSubagentThinkingOption(
+      [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+      "medium",
+    );
+    assert.equal(resolvedMedium, "medium");
+    assert.equal(
+      resolveDefaultSubagentThinkingOption([{ id: "low" }, { id: "high" }], "medium"),
+      null,
+    );
+    assert.equal(resolveDefaultSubagentThinkingOption([{ id: "medium" }], ""), null);
+
+    const agyParent = { provider: "antigravity", model: "gemini-4-neon" };
+    const defaulted = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-agy" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      agyParent,
+      resolvedMedium,
+    );
+    assert.ok(defaulted);
+    assert.equal(defaulted.config.thinkingOptionId, "medium");
+
+    const explicitHigh = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          thinkingOptionId: "high",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-agy" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      agyParent,
+      resolvedMedium,
+    );
+    assert.equal(explicitHigh, undefined);
+
+    const rootAgent = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          cwd: "/tmp/work",
+        },
+        labels: {},
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      null,
+      resolvedMedium,
+    );
+    assert.equal(rootAgent, undefined);
+
+    const claudeParent = { provider: "claude", model: "claude-opus-4-6" };
+    const claudeDefaulted = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "claude",
+          model: "claude-opus-4-6",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      claudeParent,
+      resolvedMedium,
+    );
+    assert.ok(claudeDefaulted);
+    assert.equal(claudeDefaulted.config.thinkingOptionId, "medium");
+    assert.deepEqual(
+      (claudeDefaulted.config.providerOptions as Record<string, unknown>).disallowedTools,
+      ["Agent", "Task"],
+    );
   });
 });
 

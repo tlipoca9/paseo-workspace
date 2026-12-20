@@ -7,7 +7,6 @@ import type {
 import { z } from "zod";
 
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
-export const PROMPT_MARKER = "[Paseo Subagent Guard]";
 
 export const subagentGuardSettingsSchema = z.object({
   enabled: z.boolean().default(true),
@@ -32,6 +31,12 @@ export const subagentGuardSettingsSchema = z.object({
    * Append `Agent` and `Task` to Claude Code's `providerOptions.disallowedTools`.
    */
   disableClaudeNativeSubagents: z.boolean().default(true),
+  /**
+   * Default `thinkingOptionId` automatically applied to spawned subagents when the caller
+   * omits `settings.thinkingOptionId` and the target model supports that option.
+   * Empty string disables automatic defaulting.
+   */
+  defaultSubagentThinking: z.string().default("medium"),
 });
 
 export type SubagentGuardConfig = z.infer<typeof subagentGuardSettingsSchema>;
@@ -42,6 +47,7 @@ export const SUBAGENT_GUARD_DEFAULTS: SubagentGuardConfig = {
   wrapCodex: true,
   blockAntigravityBrowserSubagent: true,
   disableClaudeNativeSubagents: true,
+  defaultSubagentThinking: "medium",
 };
 
 export const subagentGuardSettingsDefinition = defineSettings({
@@ -100,77 +106,40 @@ export async function resolveAgentNestingDepth(
   return depth;
 }
 
-export function buildSubagentGuidancePrompt(options: {
+export interface ParentAgentModelSpec {
   provider: string;
-  depth: number;
-  maxLevels: number;
-  blockAntigravityBrowserSubagent: boolean;
-}): string {
-  const { provider, depth, maxLevels, blockAntigravityBrowserSubagent } = options;
-  const level = depth + 1;
+  model: string | null;
+}
 
-  const browserGuidance = blockAntigravityBrowserSubagent
-    ? provider === "antigravity"
-      ? "Antigravity's native browser tools (`browser_subagent`, `open_browser_url`, etc.) are blocked inside Paseo. For all web and browser operations, use Paseo's built-in `browser_*` tools via compact MCP proxy `call_tool` (call `list_tools` with `group: \"browser\"` first to inspect schemas — e.g. `browser_new_tab`, `browser_list_tabs`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_evaluate`)."
-      : provider === "codex"
-        ? "Codex's native browser features are disabled inside Paseo. For all web and browser operations, use Paseo's built-in `browser_*` MCP tools directly (e.g. `browser_new_tab`, `browser_list_tabs`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_evaluate`)."
-        : "For all web and browser operations inside Paseo, use Paseo's built-in `browser_*` MCP tools directly (e.g. `browser_new_tab`, `browser_list_tabs`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_evaluate`) instead of native or external headless browsers."
-    : null;
+export function formatProviderModel(provider: string, model: string | null | undefined): string {
+  const normalizedProvider = provider.trim();
+  const normalizedModel = typeof model === "string" ? model.trim() : "";
+  return normalizedModel ? `${normalizedProvider}/${normalizedModel}` : normalizedProvider;
+}
 
-  if (level >= maxLevels) {
-    return [
-      PROMPT_MARKER,
-      `You are a nested Paseo subagent at maximum nesting depth (level ${level}/${maxLevels}).`,
-      "Do NOT spawn any further subagents — neither native harness subagents nor Paseo `create_agent`.",
-      "Complete the delegated task directly yourself.",
-      ...(browserGuidance ? [browserGuidance] : []),
-    ].join(" ");
+export class SubagentModelMismatchError extends Error {
+  readonly parentProvider: string;
+  readonly parentModel: string | null;
+  readonly requestedProvider: string;
+  readonly requestedModel: string | null;
+
+  constructor(params: {
+    parentProvider: string;
+    parentModel: string | null;
+    requestedProvider: string;
+    requestedModel: string | null;
+  }) {
+    const expected = formatProviderModel(params.parentProvider, params.parentModel);
+    const received = formatProviderModel(params.requestedProvider, params.requestedModel);
+    super(
+      `Subagent model mismatch: subagents must inherit their parent agent's exact provider/model ("${expected}"), received "${received}". Retry create_agent with provider: "${expected}"; you may only adjust settings.thinkingOptionId.`,
+    );
+    this.name = "SubagentModelMismatchError";
+    this.parentProvider = params.parentProvider;
+    this.parentModel = params.parentModel;
+    this.requestedProvider = params.requestedProvider;
+    this.requestedModel = params.requestedModel;
   }
-
-  const nativeBlockedDesc =
-    provider === "codex"
-      ? "Codex's native `spawn_agent` / multi-agent tools are disabled inside Paseo."
-      : provider === "antigravity"
-        ? blockAntigravityBrowserSubagent
-          ? "Antigravity's native subagent tools (`invoke_subagent`, `define_subagent`, `manage_subagents`) are blocked inside Paseo."
-          : "Antigravity's native subagent tools (`invoke_subagent`, `define_subagent`, `manage_subagents`) are blocked inside Paseo (`browser_subagent` remains available for browser automation)."
-        : provider === "cursor"
-          ? "Cursor's native `Task` / `Agent` subagent tools are blocked inside Paseo."
-          : "Native harness subagent tools are disabled inside Paseo.";
-
-  const createAgentUsage =
-    provider === "antigravity"
-      ? "To spawn a subagent, call Paseo's compact MCP proxy `call_tool` with `name: \"create_agent\"` (call `list_tools` first if you need its schema)."
-      : "To spawn a subagent, call Paseo's `create_agent` tool directly.";
-
-  const visibilityRules =
-    "Always create a standard visible Paseo subagent so it appears in the composer subagent track: omit `background` (or pass `background: false`), do NOT use `relationship: { kind: \"detached\" }`, and keep `notifyOnFinish: true` (default) instead of polling.";
-
-  const modeGuidance =
-    provider === "antigravity"
-      ? "For subagent permissions, omit `settings.modeId` so Paseo inherits your current mode (or pass `modeId: \"full-access\"` when you are already in `full-access`); do NOT downgrade read-only/review subagents to `\"auto\"`, because Antigravity's `auto` mode intercepts third-party MCP tools (such as `agy-fast`) and bounces repeated permission prompts back to you via `notifyOnFinish`."
-      : "For subagent permissions, omit `settings.modeId` so Paseo inherits your current mode (or match your unattended mode such as `\"full-access\"` when applicable) instead of downgrading read-only/review subagents to `\"auto\"`, which can bounce repeated permission prompts back to you via `notifyOnFinish`.";
-
-  const antigravityWaitGuidance =
-    provider === "antigravity"
-      ? "After spawning Paseo subagents, do NOT use `schedule` timers, `sleep`, or repeated `get_agent_status` / `get_agent_activity` polling loops to wait for them — end your current turn (or work on unrelated tasks) and let Paseo deliver subagent completion and permission notifications automatically via `notifyOnFinish` (including under `/goal`, do not spin `schedule` timers while waiting)."
-      : null;
-
-  const depthNote =
-    level === maxLevels - 1
-      ? `Nesting depth: you are at level ${level}/${maxLevels}; you may spawn direct subagents (level ${level + 1}/${maxLevels}), and those subagents will NOT be permitted to spawn further subagents.`
-      : `Nesting depth: you are at level ${level}/${maxLevels} (max ${maxLevels} levels total including the root agent).`;
-
-  return [
-    PROMPT_MARKER,
-    nativeBlockedDesc,
-    createAgentUsage,
-    visibilityRules,
-    modeGuidance,
-    ...(antigravityWaitGuidance ? [antigravityWaitGuidance] : []),
-    depthNote,
-    ...(browserGuidance ? [browserGuidance] : []),
-  ].join(" ");
 }
 
 export class SubagentDepthLimitError extends Error {
@@ -221,7 +190,7 @@ export function evaluateSessionOpen(
     throw new SubagentDepthLimitError(depth, config.maxLevels);
   }
 
-  // Only inject interactive guard env, system prompt guidance, and launch wrap on interactive sessions.
+  // Only inject interactive guard env and launch wrap on interactive sessions.
   if (request.purpose !== "interactive") {
     return null;
   }
@@ -236,23 +205,12 @@ export function evaluateSessionOpen(
     PASEO_SUBAGENT_GUARD_BLOCK_BROWSER: config.blockAntigravityBrowserSubagent ? "1" : "0",
   };
 
-  const existingPrompts = request.appendSystemPrompt ?? [];
-  const hasMarker = existingPrompts.some((entry) => entry.includes(PROMPT_MARKER));
-  const guidance = buildSubagentGuidancePrompt({
-    provider: request.provider,
-    depth,
-    maxLevels: config.maxLevels,
-    blockAntigravityBrowserSubagent: config.blockAntigravityBrowserSubagent,
-  });
-  const nextAppendSystemPrompt = hasMarker ? [...existingPrompts] : [...existingPrompts, guidance];
-
   const shouldWrapCodex =
     config.wrapCodex && request.provider === "codex" && !request.wrap && Boolean(codexWrapPath);
 
   const nextResult: PluginHookResult<"agent.open.before"> = {
     ...request,
     env: nextEnv,
-    appendSystemPrompt: nextAppendSystemPrompt,
     ...(shouldWrapCodex && codexWrapPath ? { wrap: [codexWrapPath] as const } : {}),
   };
 
@@ -266,40 +224,113 @@ export function evaluateSessionOpen(
 
 const CLAUDE_NATIVE_SUBAGENT_TOOLS = ["Agent", "Task"] as const;
 
+export interface ThinkingOptionLike {
+  readonly id: string;
+}
+
+/**
+ * Resolves the configured default subagent thinking option against the target model's
+ * supported `thinkingOptions`. Returns `null` if disabled or unsupported by the model so
+ * agent creation never fails validation on non-thinking or custom models.
+ */
+export function resolveDefaultSubagentThinkingOption(
+  options: readonly ThinkingOptionLike[] | null | undefined,
+  preferred: string | null | undefined,
+): string | null {
+  const target = typeof preferred === "string" ? preferred.trim().toLowerCase() : "";
+  if (!target || !options || options.length === 0) {
+    return null;
+  }
+  const match = options.find((opt) => opt.id.trim().toLowerCase() === target);
+  return match ? match.id : null;
+}
+
 export function evaluateAgentCreate(
   request: PluginHookPayload<"agent.create.before">["request"],
   config: SubagentGuardConfig,
+  parentModelSpec?: ParentAgentModelSpec | null,
+  resolvedDefaultThinking?: string | null,
 ): PluginHookResult<"agent.create.before"> {
-  if (!config.enabled || !config.disableClaudeNativeSubagents) {
-    return;
-  }
-  if (request.config.provider !== "claude") {
+  if (!config.enabled) {
     return;
   }
 
-  const existingOptions =
-    request.config.providerOptions && typeof request.config.providerOptions === "object"
-      ? (request.config.providerOptions as Record<string, unknown>)
-      : {};
-  const existingDisallowed = Array.isArray(existingOptions.disallowedTools)
-    ? existingOptions.disallowedTools.filter((item): item is string => typeof item === "string")
-    : [];
+  const parentAgentId = getParentAgentId(request.labels);
+  if (parentAgentId && parentModelSpec) {
+    const parentProvider = parentModelSpec.provider.trim();
+    const parentModel =
+      typeof parentModelSpec.model === "string" && parentModelSpec.model.trim().length > 0
+        ? parentModelSpec.model.trim()
+        : null;
+    const requestedProvider = request.config.provider.trim();
+    const requestedModel =
+      typeof request.config.model === "string" && request.config.model.trim().length > 0
+        ? request.config.model.trim()
+        : null;
 
-  const mergedDisallowed = [...existingDisallowed];
-  for (const tool of CLAUDE_NATIVE_SUBAGENT_TOOLS) {
-    if (!mergedDisallowed.includes(tool)) {
-      mergedDisallowed.push(tool);
+    const providerMatches = requestedProvider === parentProvider;
+    const modelMatches = parentModel === null || requestedModel === parentModel;
+    if (!providerMatches || !modelMatches) {
+      throw new SubagentModelMismatchError({
+        parentProvider,
+        parentModel,
+        requestedProvider,
+        requestedModel,
+      });
     }
   }
 
-  return {
-    ...request,
-    config: {
-      ...request.config,
+  let nextConfig = request.config;
+  let mutated = false;
+
+  const hasExplicitThinking =
+    typeof request.config.thinkingOptionId === "string" &&
+    request.config.thinkingOptionId.trim().length > 0;
+  const fallbackThinking =
+    typeof resolvedDefaultThinking === "string" && resolvedDefaultThinking.trim().length > 0
+      ? resolvedDefaultThinking.trim()
+      : null;
+
+  if (parentAgentId && !hasExplicitThinking && fallbackThinking) {
+    nextConfig = {
+      ...nextConfig,
+      thinkingOptionId: fallbackThinking,
+    };
+    mutated = true;
+  }
+
+  if (config.disableClaudeNativeSubagents && nextConfig.provider === "claude") {
+    const existingOptions =
+      nextConfig.providerOptions && typeof nextConfig.providerOptions === "object"
+        ? (nextConfig.providerOptions as Record<string, unknown>)
+        : {};
+    const existingDisallowed = Array.isArray(existingOptions.disallowedTools)
+      ? existingOptions.disallowedTools.filter((item): item is string => typeof item === "string")
+      : [];
+
+    const mergedDisallowed = [...existingDisallowed];
+    for (const tool of CLAUDE_NATIVE_SUBAGENT_TOOLS) {
+      if (!mergedDisallowed.includes(tool)) {
+        mergedDisallowed.push(tool);
+      }
+    }
+
+    nextConfig = {
+      ...nextConfig,
       providerOptions: {
         ...existingOptions,
         disallowedTools: mergedDisallowed,
       },
-    },
+    };
+    mutated = true;
+  }
+
+  if (!mutated) {
+    return;
+  }
+
+  return {
+    ...request,
+    config: nextConfig,
   };
 }
