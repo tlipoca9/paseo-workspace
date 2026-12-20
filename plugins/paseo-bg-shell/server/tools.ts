@@ -1,16 +1,17 @@
+import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  formatTerminalNotification,
+  deliverTerminalNotification,
   MAX_LOG_READ_BYTES,
   runShellBatch,
   type BackgroundTaskManager,
 } from "./manager.ts";
 
-export const BG_SHELL_SYSTEM_PROMPT =
-  "[Paseo Shell] Use `shell_batch` to run 2-16 independent short shell checks/queries concurrently in one turn (default compact output saves tokens). Use `bg_run` for long-running builds, test suites, or dev servers; when `notifyOnCompletion` is true (default), yield instead of polling with sleep/bg_status — Paseo will deliver `<background-task-notification>` automatically when it finishes.";
-
-export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDefinition[] {
+export function createBgShellTools(
+  manager: BackgroundTaskManager,
+  onPaseo?: (paseo: PaseoApi) => void,
+): AgentToolDefinition[] {
   const shellBatch = defineAgentTool({
     name: "shell_batch",
     title: "Run Parallel Shell Commands",
@@ -39,9 +40,13 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
         .optional()
         .describe('Output mode: "compact" (default, concise on exit 0, full on failure) or "full".'),
     }),
-    async execute(input, { agent, signal }) {
+    async execute(input, { agent, paseo, signal }) {
+      onPaseo?.(paseo);
+      const agentWithWs = agent as typeof agent & { workspaceId?: string | null };
       const outcome = await runShellBatch(input.commands, {
         cwd: agent.cwd,
+        agentId: agent.id,
+        workspaceId: agentWithWs.workspaceId ?? null,
         timeoutSeconds: input.timeoutSeconds,
         outputMode: input.outputMode,
         signal,
@@ -66,7 +71,7 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
     name: "bg_run",
     title: "Run Background Shell Task",
     description:
-      "Start a named long-running shell command in the background and return immediately with taskId and logPath. Delivers a completion notification automatically when done; do not poll in a loop.",
+      "Start a named long-running shell command in the background and return immediately with taskId and logPath. Tasks survive Paseo/plugin restarts and deliver a completion notification automatically when done; do not poll in a loop.",
     input: z.object({
       name: z.string().min(1).describe("Concise 2-6 word label for this background task."),
       command: z.string().min(1).describe("Shell command to execute in the background."),
@@ -83,16 +88,27 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
         .describe("Automatically wake this agent with a terminal notification on finish (default true)."),
     }),
     async execute(input, { agent, paseo }) {
+      onPaseo?.(paseo);
+      const agentWithWs = agent as typeof agent & { workspaceId?: string | null };
+      let workspaceId: string | null = agentWithWs.workspaceId ?? null;
+      if (!workspaceId) {
+        try {
+          const snapshot = await paseo.agents.ref(agent.id).refresh();
+          workspaceId = snapshot?.agent?.workspaceId ?? null;
+        } catch {
+          // Best-effort workspace association for sidebar badge.
+        }
+      }
       const task = await manager.start({
         agentId: agent.id,
+        workspaceId,
         cwd: agent.cwd,
         name: input.name,
         command: input.command,
         timeoutSeconds: input.timeoutSeconds,
         notifyOnCompletion: input.notifyOnCompletion,
         onTerminal: async (finished) => {
-          const message = formatTerminalNotification(finished);
-          await paseo.agents.ref(agent.id).send(message);
+          await deliverTerminalNotification(paseo, finished);
         },
       });
 
@@ -111,7 +127,8 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
     input: z.object({
       taskId: z.string().optional().describe("Optional taskId or unambiguous prefix."),
     }),
-    execute(input, { agent }) {
+    execute(input, { agent, paseo }) {
+      onPaseo?.(paseo);
       try {
         const tasks = manager.getStatus(agent.id, input.taskId);
         if (tasks.length === 0) {
@@ -150,7 +167,8 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
         .describe("Maximum bytes to read (default 16384, max 51200)."),
       tail: z.boolean().optional().describe("Read tail when true (default), head when false."),
     }),
-    async execute(input, { agent }) {
+    async execute(input, { agent, paseo }) {
+      onPaseo?.(paseo);
       try {
         const res = await manager.readLogs(agent.id, input.taskId, {
           maxBytes: input.maxBytes,
@@ -183,7 +201,8 @@ export function createBgShellTools(manager: BackgroundTaskManager): AgentToolDef
     input: z.object({
       taskId: z.string().min(1).describe("Task ID or unambiguous prefix to stop."),
     }),
-    execute(input, { agent }) {
+    execute(input, { agent, paseo }) {
+      onPaseo?.(paseo);
       try {
         const task = manager.kill(agent.id, input.taskId);
         return {
