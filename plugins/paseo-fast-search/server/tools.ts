@@ -3,9 +3,6 @@ import { z } from "zod";
 import { outlineFiles } from "./outline.ts";
 import { runBatchSearch } from "./search.ts";
 
-export const FAST_SEARCH_SYSTEM_PROMPT =
-  "[Paseo Fast Search] Use `fast_search` to run 1-12 fuzzy file lookups, ripgrep searches, or read-only git queries concurrently in a single turn. Use `fast_outline` before reading large (>500-line) or multiple unfamiliar files so you can jump straight to the relevant line ranges.";
-
 const querySchema = z.object({
   kind: z
     .enum(["files", "grep", "git"])

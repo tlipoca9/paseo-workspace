@@ -40,9 +40,6 @@ import { resolveCompactAfterTokens, resolveSummaryMaxTokens } from "./tokens.ts"
 import type { AgentRuntimeEphemeral, SourceCacheRecord } from "./types.ts";
 import { createPaseoWorkerRunner, isOmWorkerLabels, type OmWorkerRunner } from "./worker-runner.ts";
 
-const RECALL_SYSTEM_PROMPT_NOTE =
-  "When this session includes an <observational-memory> section, observation and reflection entries carry 12-character hex ids in brackets. Call the `om_recall` tool with an id whenever you need exact underlying conversation messages or tool outputs before making a high-stakes decision.";
-
 export interface OmRuntimeDeps {
   paseo?: PaseoApi | null;
   getSettings: () => ObservationalMemorySettings;
@@ -877,11 +874,6 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
         const alreadyAttached = request.tools.some((tool) => tool.name === recallTool.name);
         if (!alreadyAttached) {
           patch.tools = [...request.tools, recallTool];
-          mutated = true;
-        }
-        const existingPrompts = request.appendSystemPrompt ?? [];
-        if (!existingPrompts.includes(RECALL_SYSTEM_PROMPT_NOTE)) {
-          patch.appendSystemPrompt = [...existingPrompts, RECALL_SYSTEM_PROMPT_NOTE];
           mutated = true;
         }
       }
