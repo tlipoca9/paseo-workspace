@@ -18,7 +18,7 @@ import {
   LumenAssistantMessage,
   PresentArtifactCard,
 } from "./client/components/present-card";
-import { transformPresentToolCall } from "./client/present-transform";
+import { isPresentArtifactToolCall, transformPresentToolCall } from "./client/present-transform";
 import { presentCardDataSchema } from "./shared/present-contracts";
 
 /**
@@ -47,12 +47,18 @@ export default function contribute(client: PluginClientContext) {
   const removeStyles = installLumenStyles();
   ensurePresentStyles();
 
+  const removePresentTransformer = client.addTimelineTransformer({
+    id: "lumen-present-artifact",
+    query: { itemType: "tool_call" },
+    transform: transformPresentToolCall,
+  });
+
   const removeToolTransformer = client.addTimelineTransformer({
     id: "lumen-tool-call",
     query: { itemType: "tool_call" },
     transform({ item, phase }) {
       if (item.type !== "tool_call") return undefined;
-      if (/(?:^|[:_/])present_artifact$/i.test(item.name.trim())) return undefined;
+      if (isPresentArtifactToolCall(item)) return undefined;
       const groupable = isGroupableToolCall({
         name: item.name,
         status: item.status,
@@ -147,12 +153,6 @@ export default function contribute(client: PluginClientContext) {
       ),
     }),
     Component: LiveStepTrailRenderer,
-  });
-
-  const removePresentTransformer = client.addTimelineTransformer({
-    id: "lumen-present-artifact",
-    query: { itemType: "tool_call" },
-    transform: transformPresentToolCall,
   });
 
   const removeAssistantTransformer = client.addTimelineTransformer({

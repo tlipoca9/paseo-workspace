@@ -81,6 +81,17 @@ test("present_artifact persists inline CSV content and rejects malformed JSON ta
       { agent: { id: "a1", cwd: tmpDir } as never, paseo: {} as never, signal: new AbortController().signal },
     );
     assert.equal(badRes.isError, true);
+
+    const linkRes = await tool.execute(
+      {
+        kind: "link",
+        title: "Docs",
+        url: "https://paseo.sh/docs",
+      },
+      { agent: { id: "a1", cwd: tmpDir } as never, paseo: {} as never, signal: new AbortController().signal },
+    );
+    assert.equal(linkRes.isError, undefined);
+    assert.equal(linkRes.text, 'Presented link "Docs" (https://paseo.sh/docs) to the user.');
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

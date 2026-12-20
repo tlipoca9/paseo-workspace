@@ -58,7 +58,7 @@ export function createPresentArtifactTool(store: ArtifactStore): AgentToolDefini
           };
         }
         return {
-          text: `Presented link "${input.title}" to the user.`,
+          text: `Presented link "${input.title}" (${input.url}) to the user.`,
           structuredContent: {
             kind,
             title: input.title,

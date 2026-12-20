@@ -5,7 +5,7 @@ export const PRESENT_ARTIFACT_TOOL_NAME = "present_artifact";
 
 export function isPresentArtifactToolName(name: string): boolean {
   const trimmed = name.trim();
-  return /(?:^|[:_/])present_artifact$/i.test(trimmed);
+  return /(?:^|[:_/.])present_artifact$/i.test(trimmed);
 }
 
 export const presentKindSchema = z.enum([
