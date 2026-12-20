@@ -15,10 +15,12 @@ import {
 } from "./shared/btw-contracts";
 import {
   cancelBtwTurn,
+  cancelPromptAssist,
   clearBtwSession,
   getBtwSettings,
   listAvailableBtwCatalog,
   reapOrphansOnce,
+  runPromptAssist,
   shutdownBtwRunner,
   startBtwQuestion,
   updateBtwSettings,
@@ -27,6 +29,7 @@ import { snapshotForAgent, subscribeAgentSnapshot } from "./server/btw-store";
 import { ArtifactStore, normalizeLocalPath } from "./server/present-store";
 import { createPresentArtifactTool, PRESENT_SYSTEM_PROMPT } from "./server/present-tool";
 import { inspectPathRpc, loadArtifactRpc, openArtifactRpc } from "./shared/present-contracts";
+import { promptAssistCancelRpc, promptAssistRunRpc } from "./shared/prompt-assist-contracts";
 
 function revealWithShell(target: string, isDirectory: boolean): void {
   const child =
@@ -80,6 +83,7 @@ export default function contribute(server: PluginServerContext) {
   const presentTool = createPresentArtifactTool(artifactStore);
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+    if (request.background) return;
     const alreadyAttached = request.tools.some((tool) => tool.name === presentTool.name);
     const existingPrompts = request.appendSystemPrompt ?? [];
     const hasPrompt = existingPrompts.includes(PRESENT_SYSTEM_PROMPT);
@@ -184,6 +188,23 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(btwListModelsRpc, async (_input, { paseo }) => {
     return listAvailableBtwCatalog(paseo);
+  });
+
+  server.handle(promptAssistRunRpc, async (input, { paseo }) => {
+    return runPromptAssist({
+      paseo,
+      agentId: input.agentId,
+      draft: input.draft,
+      kind: input.kind,
+      tone: input.tone,
+      target: input.target,
+      thinkingOptionId: input.thinkingOptionId,
+    });
+  });
+
+  server.handle(promptAssistCancelRpc, async (input, { paseo }) => {
+    const canceled = await cancelPromptAssist(paseo, input.agentId);
+    return { canceled };
   });
 
   server.handle(btwSubscribe, (input, { push, signal, paseo }) => {

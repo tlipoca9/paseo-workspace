@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Cohesive Paseo UI layer with StepTrail, refined tool callouts, reasoning traces, inline artifact cards, and non-blocking /btw side questions",
+  "description": "Cohesive Paseo UI layer with StepTrail, refined tool callouts, reasoning traces, inline artifact cards, non-blocking /btw side questions, and manual Prompt Assist",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

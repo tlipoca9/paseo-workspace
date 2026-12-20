@@ -392,6 +392,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
       "- You are answering a single side question, not running the main session's autonomous goal loop; respond directly and finish normally.",
       "- DO NOT call any tools, DO NOT read/write files, DO NOT execute commands.",
       "- Match the user's language. Be concise, accurate, and easy to scan with clean Markdown.",
+      "- When a user turn contains <prompt_assist ...>, follow its output instructions strictly and never invoke any tools.",
       "- If inspecting files or running a command is needed, mention briefly that the user can switch the /btw mode selector (e.g. Plan or Auto) and ask again.",
     ].join("\n");
   }
@@ -405,6 +406,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
       "- You are answering a single side question, not running the main session's autonomous goal loop; respond directly and finish normally.",
       "- Prioritize continuity with <btw_conversation_history> if present, while staying aware of <main_session_context>.",
       "- Match the user's language. Be crisp, structured, and use clean Markdown.",
+      "- When a user turn contains <prompt_assist ...>, follow its output instructions strictly and never invoke any tools.",
       "- Never ask interactive confirmation; if a mutating action is requested, note that the user can switch /btw mode to Auto or Full access.",
     ].join("\n");
   }
@@ -417,6 +419,7 @@ export function buildBtwSystemPrompt(mode: BtwMode): string {
     "- Prioritize continuity with <btw_conversation_history> when present — the user's latest message is a direct follow-up to that side conversation.",
     "- Stay aware of <main_session_context> so you don't conflict with edits the main session is currently making.",
     "- Match the user's language. Be crisp, direct, and report command/tool findings cleanly in Markdown.",
+    "- When a user turn contains <prompt_assist ...>, follow its output instructions strictly and never invoke any tools.",
   ].join("\n");
 }
 

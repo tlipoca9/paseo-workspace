@@ -2,6 +2,8 @@ import type { PluginClientContext, PluginComposerItemProps } from "@getpaseo/plu
 import { z } from "zod";
 import { disposeSharedLumenAnimationGate } from "./client/animation-gate";
 import { createLumenBtwController } from "./client/btw-controller";
+import { createLumenPromptAssistController } from "./client/prompt-assist-controller";
+import { LumenPromptAssistControl } from "./client/components/prompt-assist-control";
 import { LumenSettingsScreen } from "./client/components/btw-settings";
 import { LUMEN_THEMES } from "./client/lumen-themes";
 import { isGroupableToolCall } from "./client/model";
@@ -199,6 +201,11 @@ export default function contribute(client: PluginClientContext) {
     Component: LumenThemeSyncItem,
   });
 
+  const removePromptAssistItem = client.addComposerItem({
+    id: "lumen-prompt-assist",
+    Component: LumenPromptAssistControl,
+  });
+
   const removeSettings = client.addSettingsScreen({
     id: "lumen-settings",
     title: "Lumen",
@@ -207,10 +214,13 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const removeBtw = createLumenBtwController(client);
+  const removePromptAssist = createLumenPromptAssistController(client);
 
   return () => {
+    removePromptAssist();
     removeBtw();
     removeSettings();
+    removePromptAssistItem();
     removeThemeSync();
     for (const removeTheme of removeThemes) removeTheme();
     removeStyles();

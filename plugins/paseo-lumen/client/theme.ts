@@ -1421,6 +1421,148 @@ export const LUMEN_CSS = `
   }
 }
 
+/* ── Lumen Prompt Assist floating card (shares /btw tokens & warm thread) ── */
+.lumen-pa-root {
+  position: fixed;
+  z-index: 9510;
+  pointer-events: none;
+  font-family: var(--lumen-btw-font-ui);
+  color: var(--lumen-btw-fg);
+}
+.lumen-pa-card {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: min(62vh, 520px);
+  border-radius: 13px;
+  border: 1px solid var(--lumen-btw-border);
+  background: var(--lumen-btw-bg);
+  box-shadow: var(--lumen-btw-shadow);
+  overflow: hidden;
+}
+.lumen-pa-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--lumen-btw-header-bg);
+  border-bottom: 1px solid var(--lumen-btw-divider);
+}
+.lumen-pa-header-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.lumen-pa-star {
+  color: var(--lumen-btw-star-lavender);
+  font-size: 13px;
+  line-height: 1;
+}
+.lumen-pa-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lumen-btw-fg);
+  white-space: nowrap;
+}
+.lumen-pa-subtitle {
+  font-size: 11px;
+  color: var(--lumen-btw-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lumen-pa-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-height: 54px;
+}
+.lumen-pa-cand {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--lumen-btw-divider);
+  background: var(--lumen-btw-header-bg);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.lumen-pa-cand:hover {
+  border-color: var(--lumen-btw-border);
+  background: var(--lumen-btw-hover);
+}
+.lumen-pa-cand-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lumen-pa-cand-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lumen-btw-fg);
+  min-width: 0;
+}
+.lumen-pa-cand-rationale {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--lumen-btw-fg-muted);
+}
+.lumen-pa-prompt-box {
+  font-family: var(--lumen-btw-font-ui);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--lumen-btw-fg);
+  background: var(--lumen-btw-input-bg);
+  border: 1px solid var(--lumen-btw-divider);
+  border-radius: 8px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.lumen-pa-summary {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--lumen-btw-star-blue);
+  background: var(--lumen-btw-pill-bg);
+  border: 1px solid var(--lumen-btw-pill-border);
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+.lumen-pa-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--lumen-btw-divider);
+  background: var(--lumen-btw-header-bg);
+}
+.lumen-pa-footer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lumen-pa-tone-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--lumen-btw-seg-bg);
+  border: 1px solid var(--lumen-btw-divider);
+}
+
 /* ── Polish Paseo native left ChatOutlineRail in Lumen starlight style ── */
 [data-testid="chat-outline-rail"] [role="tab"][aria-selected="true"] > div {
   background: linear-gradient(90deg, #89B4FF 0%, #AE8EFF 100%) !important;
@@ -1482,6 +1624,7 @@ export const LUMEN_CSS = `
 :root[data-paseo-dormant="true"] .lumen-btw-send-btn,
 :root[data-paseo-dormant="true"] .lumen-btw-activity-dot,
 :root[data-paseo-dormant="true"] .lumen-btw-caret,
+:root[data-paseo-dormant="true"] .lumen-pa-cand,
 :root[data-paseo-dormant="true"] .lumen-sel-pill,
 :root[data-paseo-dormant="true"] .enrm-text tbody td {
   animation: none !important;
@@ -1505,6 +1648,7 @@ export const LUMEN_CSS = `
   .lumen-btw-card,
   .lumen-btw-activity-dot,
   .lumen-btw-caret,
+  .lumen-pa-cand,
   .lumen-sel-pill,
   .enrm-text tbody td {
     animation: none !important;

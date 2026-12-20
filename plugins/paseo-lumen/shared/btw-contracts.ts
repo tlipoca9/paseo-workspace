@@ -14,6 +14,9 @@ export type BtwMode = z.infer<typeof btwModeSchema>;
 export const btwStatusSchema = z.enum(["pending", "running", "done", "error", "canceled"]);
 export type BtwTurnStatus = z.infer<typeof btwStatusSchema>;
 
+export const btwCacheStateSchema = z.enum(["warm", "cold"]);
+export type BtwCacheState = z.infer<typeof btwCacheStateSchema>;
+
 export const btwThinkingOptionSchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -43,6 +46,7 @@ export const btwTurnSchema = z.object({
   model: z.string().nullable(),
   thinkingOptionId: z.string().nullable().optional(),
   thinkingLabel: z.string().nullable().optional(),
+  cacheState: btwCacheStateSchema.nullable().optional(),
   startedAt: z.number(),
   finishedAt: z.number().nullable(),
   elapsedMs: z.number().nullable(),

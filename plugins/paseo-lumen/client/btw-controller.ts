@@ -17,6 +17,7 @@ import {
 } from "../shared/btw-contracts";
 import { parseBtwSlashArgs } from "./btw-args";
 import { LumenBtwOverlay } from "./btw-overlay";
+import { hideActivePromptAssistOverlay } from "./prompt-assist-controller";
 import {
   findVisibleAgentIdInDom,
   getSelectedChatText,
@@ -46,10 +47,21 @@ let lastObservedAgentId: string | null = null;
 let activeQuoteRequester:
   | ((input: { agentId?: string | null; quote: string; mode?: BtwMode }) => void)
   | null = null;
+let activeOverlayHider: (() => void) | null = null;
 
 /** Called from timeline renderers so keyboard toggle knows the active agent immediately. */
 export function reportObservedAgentId(agentId: string): void {
   if (agentId) lastObservedAgentId = agentId;
+}
+
+/** Returns the most recently observed agent ID from Lumen timeline renderers. */
+export function getLastObservedAgentId(): string | null {
+  return lastObservedAgentId;
+}
+
+/** Minimizes any open /btw overlay while preserving its warm side-thread cache. */
+export function hideActiveBtwOverlay(): void {
+  activeOverlayHider?.();
 }
 
 /** Opens `/btw` with a quoted text snippet or error block from anywhere in Lumen. */
@@ -120,15 +132,9 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
       openAgentId = null;
       overlay.update({ visible: false });
       if (id) {
-        const entry = sessions.get(id);
-        if (entry) entry.localHistory = [];
-        void client
-          .rpc(btwClearRpc, { agentId: id })
-          .then((snap) => {
-            handleSnapshot(id, snap);
-            teardownSession(id);
-          })
-          .catch(() => teardownSession(id));
+        // Hide the overlay without destroying the server-side warm thread cache;
+        // explicit Clear (⌫) resets the thread and clears history.
+        syncPill(id);
         const composer = client.composers({ agentId: id })[0];
         void composer?.focus().catch(() => {});
       }
@@ -365,6 +371,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     meta: AgentMeta,
     opts?: { focus?: boolean; modeOverride?: BtwMode; quote?: string },
   ): void {
+    hideActivePromptAssistOverlay();
     lastObservedAgentId = meta.agentId;
     ensureSession(meta);
     if (opts?.modeOverride !== undefined) {
@@ -568,6 +575,14 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     });
   };
 
+  activeOverlayHider = () => {
+    if (!openAgentId) return;
+    const prevId = openAgentId;
+    openAgentId = null;
+    overlay.update({ visible: false });
+    syncPill(prevId);
+  };
+
   const removeSelectionAsk = installLumenSelectionAsk(({ text, agentId }) => {
     void openByAgentId(agentId, { focus: true, quote: text });
   });
@@ -656,6 +671,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
   return () => {
     disposed = true;
     activeQuoteRequester = null;
+    activeOverlayHider = null;
     if (tabSyncRaf !== null) {
       cancelAnimationFrame(tabSyncRaf);
       tabSyncRaf = null;

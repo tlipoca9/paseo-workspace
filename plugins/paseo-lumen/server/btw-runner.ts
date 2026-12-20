@@ -1,6 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   BTW_SETTINGS_DEFAULTS,
+  type BtwCacheState,
   type BtwHistoryEntry,
   type BtwMode,
   type BtwModeOption,
@@ -10,6 +11,11 @@ import {
   type BtwThinkingOption,
   type BtwTurn,
 } from "../shared/btw-contracts";
+import type {
+  PromptAssistCandidate,
+  PromptAssistKind,
+  PromptAssistTone,
+} from "../shared/prompt-assist-contracts";
 import { resolveBtwThinkingOption } from "../shared/btw-thinking";
 import { BtwAnswerAccumulator } from "./btw-answer";
 import {
@@ -24,16 +30,23 @@ import {
 } from "./btw-context";
 import {
   appendTurn,
+  buildBtwThreadSlotKey,
   clearAllIdleTimers,
   countRunningTurns,
   emitSnapshot,
+  findReusableThreadBySlot,
+  findReusableWarmThread,
   getAgentState,
   getOrCreateAgentState,
   listActiveTempAgentIds,
   nextTurnId,
+  registerBtwThread,
+  removeBtwThread,
   snapshotForAgent,
+  takeAllBtwThreads,
   type BtwThreadRuntime,
 } from "./btw-store";
+import { buildPromptAssistTurn, parsePromptAssistResponse } from "./prompt-assist";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -58,6 +71,20 @@ let settings: BtwSettingsValues = { ...BTW_SETTINGS_DEFAULTS };
 let boundPaseo: PaseoApi | null = null;
 let orphanReapStarted = false;
 const providerMetaCache = new Map<string, CachedProviderMeta>();
+
+interface ActiveAssistRun {
+  requestId: string;
+  canceled: boolean;
+  threadTempId: string | null;
+}
+
+const activeAssistRuns = new Map<string, ActiveAssistRun>();
+let assistCounter = 0;
+
+function nextAssistRequestId(): string {
+  assistCounter += 1;
+  return `assist-${Date.now()}-${assistCounter}`;
+}
 
 export function updateBtwSettings(next: BtwSettingsValues): void {
   settings = { ...BTW_SETTINGS_DEFAULTS, ...next };
@@ -211,11 +238,11 @@ async function archiveQuietly(paseo: PaseoApi, agentId: string): Promise<void> {
   }
 }
 
-function disposeThread(paseo: PaseoApi, mainAgentId: string, archive: boolean): void {
-  const state = getAgentState(mainAgentId);
-  const thread = state?.thread;
-  if (!thread) return;
-  state.thread = null;
+function teardownThreadRuntime(
+  paseo: PaseoApi,
+  thread: BtwThreadRuntime,
+  archive: boolean,
+): void {
   if (thread.idleTimer) {
     clearTimeout(thread.idleTimer);
     thread.idleTimer = null;
@@ -226,8 +253,43 @@ function disposeThread(paseo: PaseoApi, mainAgentId: string, archive: boolean): 
     // ignore
   }
   thread.unsubscribeTimeline = null;
+  thread.busy = false;
   if (archive) {
     void archiveQuietly(paseo, thread.tempAgentId);
+  }
+}
+
+function disposeOneThread(
+  paseo: PaseoApi,
+  mainAgentId: string,
+  tempAgentId: string,
+  archive: boolean,
+): void {
+  const removed = removeBtwThread(mainAgentId, tempAgentId);
+  if (removed) {
+    teardownThreadRuntime(paseo, removed, archive);
+  }
+}
+
+function disposeBusyThreads(paseo: PaseoApi, mainAgentId: string, archive: boolean): void {
+  const state = getAgentState(mainAgentId);
+  if (!state) return;
+  const busyIds = state.threads.filter((t) => t.busy).map((t) => t.tempAgentId);
+  for (const tempId of busyIds) {
+    disposeOneThread(paseo, mainAgentId, tempId, archive);
+  }
+}
+
+function disposeAllThreads(paseo: PaseoApi, mainAgentId: string, archive: boolean): void {
+  const removed = takeAllBtwThreads(mainAgentId);
+  for (const thread of removed) {
+    teardownThreadRuntime(paseo, thread, archive);
+  }
+}
+
+function evictThreads(paseo: PaseoApi, threads: readonly BtwThreadRuntime[]): void {
+  for (const thread of threads) {
+    teardownThreadRuntime(paseo, thread, true);
   }
 }
 
@@ -236,9 +298,8 @@ function scheduleIdleArchive(paseo: PaseoApi, thread: BtwThreadRuntime): void {
   const delayMs = Math.max(1, settings.idleArchiveMinutes) * 60_000;
   thread.idleTimer = setTimeout(() => {
     thread.idleTimer = null;
-    const state = getAgentState(thread.mainAgentId);
-    if (state?.thread?.tempAgentId === thread.tempAgentId && !thread.busy) {
-      disposeThread(paseo, thread.mainAgentId, true);
+    if (!thread.busy) {
+      disposeOneThread(paseo, thread.mainAgentId, thread.tempAgentId, true);
       emitSnapshot(thread.mainAgentId);
     }
   }, delayMs);
@@ -364,7 +425,7 @@ export function startBtwQuestion(input: {
         prev.finishedAt = now;
         prev.elapsedMs = now - prev.startedAt;
       }
-      disposeThread(paseo, agentId, true);
+      disposeBusyThreads(paseo, agentId, true);
     }
   }
 
@@ -384,6 +445,7 @@ export function startBtwQuestion(input: {
     model: parsedTarget?.model || null,
     thinkingOptionId: null,
     thinkingLabel: null,
+    cacheState: null,
     startedAt: Date.now(),
     finishedAt: null,
     elapsedMs: null,
@@ -424,14 +486,14 @@ export async function cancelBtwTurn(paseo: PaseoApi, agentId: string): Promise<B
     running.finishedAt = Date.now();
     running.elapsedMs = running.finishedAt - running.startedAt;
   }
-  disposeThread(paseo, agentId, true);
+  disposeBusyThreads(paseo, agentId, true);
   emitSnapshot(agentId);
   return snapshotForAgent(agentId, settings.defaultMode);
 }
 
 export async function clearBtwSession(paseo: PaseoApi, agentId: string): Promise<BtwSnapshot> {
   boundPaseo = paseo;
-  disposeThread(paseo, agentId, true);
+  disposeAllThreads(paseo, agentId, true);
   const state = getAgentState(agentId);
   if (state) {
     state.turns = [];
@@ -778,23 +840,26 @@ async function executeTurn(input: {
   state.activeThinkingOptionId = resolvedThinkingId;
   state.activeThinkingLabel = resolvedThinking.label;
 
-  const existing = state.thread;
-  const canReuse =
-    existing &&
-    !existing.busy &&
-    existing.provider === provider &&
-    existing.model === model &&
-    existing.mode === resolvedMode.effectiveMode &&
-    existing.thinkingOptionId === resolvedThinkingId;
-
+  const policy = classifyBtwModePolicy(resolvedMode.effectiveMode);
+  const slotKey = buildBtwThreadSlotKey({
+    provider,
+    model,
+    thinkingOptionId: resolvedThinkingId,
+    modePolicy: policy,
+  });
+  const existing = findReusableThreadBySlot(agentId, slotKey);
   const entries = await fetchMainTimelineEntries(paseo, agentId);
 
-  if (canReuse && existing) {
+  if (existing) {
     if (existing.idleTimer) {
       clearTimeout(existing.idleTimer);
       existing.idleTimer = null;
     }
     existing.busy = true;
+    existing.lastUsedAt = Date.now();
+    existing.mode = resolvedMode.effectiveMode;
+    existing.modeLabel = resolvedMode.label;
+    turn.cacheState = "warm";
     const delta = extractMainSessionContext({
       entries,
       afterSeq: existing.lastSyncedSeq,
@@ -822,10 +887,10 @@ async function executeTurn(input: {
         startRun: () => handle.run(followUpPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
       });
     } catch {
-      disposeThread(paseo, agentId, true);
+      disposeOneThread(paseo, agentId, existing.tempAgentId, true);
       if (turn.answer.trim().length === 0 && String(turn.status) !== "canceled") {
         // Live background agent disappeared/errored before replying: fall through and
-        // seamlessly spin up a fresh agent seeded with full /btw history!
+        // seamlessly spin up a fresh agent seeded with full /btw history.
         reuseFailedCleanly = true;
         turn.status = "running";
         turn.error = null;
@@ -834,21 +899,17 @@ async function executeTurn(input: {
       }
     } finally {
       existing.busy = false;
+      existing.lastUsedAt = Date.now();
     }
 
     if (!reuseFailedCleanly) {
       if (finalStatus === "error" || finalStatus === "canceled") {
-        disposeThread(paseo, agentId, true);
+        disposeOneThread(paseo, agentId, existing.tempAgentId, true);
       } else {
         scheduleIdleArchive(paseo, existing);
       }
       return;
     }
-  }
-
-  // Tear down any incompatible or stale previous background thread before starting fresh.
-  if (state.thread) {
-    disposeThread(paseo, agentId, true);
   }
 
   const extracted = extractMainSessionContext({
@@ -865,7 +926,6 @@ async function executeTurn(input: {
   });
 
   const priorBtwTurns = collectPriorBtwHistory(state.turns, turn.id, clientHistory);
-  const policy = classifyBtwModePolicy(resolvedMode.effectiveMode);
   const thinkingOptionId = resolvedThinking.thinkingOptionId;
   const systemPrompt = buildBtwSystemPrompt(resolvedMode.effectiveMode);
   const initialPrompt = buildInitialBtwPrompt({
@@ -876,6 +936,7 @@ async function executeTurn(input: {
     mode: resolvedMode.effectiveMode,
   });
 
+  turn.cacheState = "cold";
   turn.activity = priorBtwTurns.length > 0 ? "Resuming side thread…" : "Starting side session…";
   emitSnapshot(agentId);
 
@@ -899,20 +960,24 @@ async function executeTurn(input: {
   });
 
   const thread: BtwThreadRuntime = {
+    slotKey,
     tempAgentId: handle.id,
     mainAgentId: agentId,
     provider,
     model,
     mode: resolvedMode.effectiveMode,
+    modePolicy: policy,
     modeLabel: resolvedMode.label,
     thinkingOptionId: resolvedThinkingId,
     thinkingLabel: resolvedThinking.label,
     busy: true,
     lastSyncedSeq: extracted.lastSeq,
+    lastUsedAt: Date.now(),
     idleTimer: null,
     unsubscribeTimeline: null,
   };
-  state.thread = thread;
+  const evicted = registerBtwThread(agentId, thread);
+  evictThreads(paseo, evicted);
   turn.activity = "Thinking…";
   emitSnapshot(agentId);
 
@@ -926,15 +991,373 @@ async function executeTurn(input: {
       startRun: () => handle.run(initialPrompt, { timeoutMs: TURN_TIMEOUT_MS }),
     });
   } catch (error) {
-    disposeThread(paseo, agentId, true);
+    disposeOneThread(paseo, agentId, thread.tempAgentId, true);
     throw error;
   } finally {
     thread.busy = false;
+    thread.lastUsedAt = Date.now();
   }
 
   if (finalStatus === "error" || finalStatus === "canceled") {
-    disposeThread(paseo, agentId, true);
+    disposeOneThread(paseo, agentId, thread.tempAgentId, true);
   } else {
     scheduleIdleArchive(paseo, thread);
+  }
+}
+
+async function runTextOnlySidePrompt(input: {
+  handle: AgentHandle;
+  thread: BtwThreadRuntime;
+  prompt: string;
+  isCanceled: () => boolean;
+}): Promise<string> {
+  const { handle, thread, prompt, isCanceled } = input;
+  const accumulator = new BtwAnswerAccumulator();
+
+  const sub = handle.timeline.subscribe((ev) => {
+    if (isCanceled()) return;
+    if (!("event" in ev) || !ev.event) return;
+    const event = ev.event as Record<string, unknown>;
+    if (event.type === "timeline") {
+      const item = event.item as Record<string, unknown> | undefined;
+      if (!item) return;
+      if (item.type === "assistant_message" && typeof item.text === "string") {
+        const msgId = typeof item.messageId === "string" ? item.messageId : undefined;
+        accumulator.appendAssistantText(item.text, msgId);
+        return;
+      }
+      if (item.type === "reasoning") {
+        accumulator.markReasoning();
+        return;
+      }
+      if (item.type === "tool_call") {
+        accumulator.markToolCall();
+        return;
+      }
+    }
+    if (event.type === "permission_requested") {
+      const req = (event.request ?? {}) as Record<string, unknown>;
+      const requestId = typeof req.id === "string" ? req.id : undefined;
+      if (!requestId) return;
+      void handle
+        .respondToPermission({
+          requestId,
+          response: {
+            behavior: "deny",
+            message: "Prompt Assist runs in text-only mode and forbids tool calls.",
+          },
+        })
+        .catch(() => {});
+    }
+  });
+
+  thread.unsubscribeTimeline = () => {
+    sub();
+  };
+
+  try {
+    await sub.ready.catch(() => {});
+    if (isCanceled()) {
+      throw new Error("Prompt Assist canceled.");
+    }
+    const result = await handle.run(prompt, { timeoutMs: TURN_TIMEOUT_MS });
+    if (isCanceled()) {
+      throw new Error("Prompt Assist canceled.");
+    }
+    if (result.status === "idle") {
+      return accumulator.finalize(result.lastMessage);
+    }
+    if (result.status === "timeout") {
+      throw new Error("Timed out waiting for Prompt Assist response.");
+    }
+    throw new Error(result.error ?? `Prompt Assist ended with status: ${result.status}`);
+  } finally {
+    try {
+      sub();
+    } catch {
+      // ignore
+    }
+    thread.unsubscribeTimeline = null;
+  }
+}
+
+export async function cancelPromptAssist(paseo: PaseoApi, agentId: string): Promise<boolean> {
+  boundPaseo = paseo;
+  const active = activeAssistRuns.get(agentId);
+  if (!active) return false;
+  active.canceled = true;
+  activeAssistRuns.delete(agentId);
+  if (active.threadTempId) {
+    disposeOneThread(paseo, agentId, active.threadTempId, true);
+  }
+  return true;
+}
+
+export interface PromptAssistRunResult {
+  requestId: string;
+  kind: PromptAssistKind;
+  tone: PromptAssistTone;
+  candidates: PromptAssistCandidate[];
+  refinedPrompt: string | null;
+  changeSummary: string | null;
+  cacheState: BtwCacheState;
+  provider: string | null;
+  model: string | null;
+  thinkingLabel: string | null;
+  elapsedMs: number;
+}
+
+export async function runPromptAssist(input: {
+  paseo: PaseoApi;
+  agentId: string;
+  draft: string;
+  kind?: PromptAssistKind;
+  tone?: PromptAssistTone;
+  target?: string;
+  thinkingOptionId?: string;
+}): Promise<PromptAssistRunResult> {
+  const { paseo, agentId } = input;
+  boundPaseo = paseo;
+  reapOrphansOnce(paseo);
+
+  const startedAt = Date.now();
+  const cleanDraft = input.draft.trim();
+  const kind: PromptAssistKind = input.kind ?? (cleanDraft.length > 0 ? "optimize" : "suggest");
+  const tone: PromptAssistTone = input.tone ?? "balanced";
+
+  const prev = activeAssistRuns.get(agentId);
+  if (prev) {
+    prev.canceled = true;
+    if (prev.threadTempId) {
+      disposeOneThread(paseo, agentId, prev.threadTempId, true);
+    }
+  }
+  const activeRun: ActiveAssistRun = {
+    requestId: nextAssistRequestId(),
+    canceled: false,
+    threadTempId: null,
+  };
+  activeAssistRuns.set(agentId, activeRun);
+
+  try {
+    const mainRef = await paseo.agents.ref(agentId).refresh();
+    if (!mainRef?.agent) {
+      throw new Error("Main agent session is no longer available.");
+    }
+    const main = mainRef.agent;
+    if (!main.workspaceId) {
+      throw new Error("Main agent has no workspace.");
+    }
+
+    const parsedTarget =
+      parseProviderTarget(input.target) ?? parseProviderTarget(settings.defaultTarget);
+    const provider = parsedTarget?.provider ?? main.provider;
+    const model = parsedTarget ? parsedTarget.model : (main.model ?? "");
+    const meta = await getProviderMeta(paseo, provider);
+
+    const mainAny = main as unknown as Record<string, unknown>;
+    const mainRuntime = mainAny.runtimeInfo as Record<string, unknown> | undefined;
+    const mainThinkingOptionId =
+      (typeof mainAny.thinkingOptionId === "string" ? mainAny.thinkingOptionId : null) ??
+      (typeof mainRuntime?.thinkingOptionId === "string" ? mainRuntime.thinkingOptionId : null);
+
+    const requestedThinking = (input.thinkingOptionId ?? settings.defaultThinking ?? "").trim();
+    const modelDef =
+      (model ? meta.models.find((m) => m.id === model) : undefined) ??
+      meta.models.find((m) => m.isDefault) ??
+      meta.models[0];
+    const resolvedThinking = resolveBtwThinkingOption({
+      requestedThinking,
+      mainThinkingOptionId,
+      options: modelDef?.thinkingOptions,
+      defaultThinkingOptionId: modelDef?.defaultThinkingOptionId,
+    });
+    const resolvedThinkingId = resolvedThinking.thinkingOptionId ?? null;
+
+    const entries = await fetchMainTimelineEntries(paseo, agentId);
+    const existing = findReusableWarmThread(agentId, {
+      provider,
+      model,
+      thinkingOptionId: resolvedThinkingId,
+    });
+
+    if (existing) {
+      if (existing.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = null;
+      }
+      existing.busy = true;
+      existing.lastUsedAt = Date.now();
+      activeRun.threadTempId = existing.tempAgentId;
+
+      const delta = extractMainSessionContext({
+        entries,
+        afterSeq: existing.lastSyncedSeq,
+        maxTurns: 4,
+      });
+      existing.lastSyncedSeq = Math.max(existing.lastSyncedSeq, delta.lastSeq);
+      const prompt = buildPromptAssistTurn({
+        kind,
+        tone,
+        draft: cleanDraft,
+        isWarmReuse: true,
+        contextText: delta.contextText,
+        liveActivity: main.status === "running" ? delta.liveActivity : null,
+      });
+
+      const handle = paseo.agents.ref(existing.tempAgentId);
+      let reuseFailedCleanly = false;
+      let rawText = "";
+      try {
+        rawText = await runTextOnlySidePrompt({
+          handle,
+          thread: existing,
+          prompt,
+          isCanceled: () => activeRun.canceled,
+        });
+      } catch (err) {
+        disposeOneThread(paseo, agentId, existing.tempAgentId, true);
+        if (activeRun.canceled) throw err;
+        reuseFailedCleanly = true;
+      } finally {
+        existing.busy = false;
+        existing.lastUsedAt = Date.now();
+        if (activeRun.threadTempId === existing.tempAgentId) {
+          activeRun.threadTempId = null;
+        }
+      }
+
+      if (!reuseFailedCleanly) {
+        scheduleIdleArchive(paseo, existing);
+        const parsed = parsePromptAssistResponse(rawText, kind);
+        return {
+          requestId: activeRun.requestId,
+          kind,
+          tone,
+          candidates: parsed.candidates,
+          refinedPrompt: parsed.refinedPrompt,
+          changeSummary: parsed.changeSummary,
+          cacheState: "warm",
+          provider,
+          model: model || null,
+          thinkingLabel: resolvedThinking.label ?? null,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+    }
+
+    // Cold-start a lightweight chat-only warm thread registered into the shared 2-slot pool.
+    const resolvedMode = resolveModeForProvider({
+      requestedMode: "chat-only",
+      mainProvider: main.provider,
+      mainModeId: main.currentModeId ?? main.runtimeInfo?.modeId ?? null,
+      targetProvider: provider,
+      meta,
+    });
+    const extracted = extractMainSessionContext({
+      entries,
+      mainAgent: {
+        id: main.id,
+        title: main.title,
+        provider: main.provider,
+        model: main.model,
+        cwd: main.cwd,
+        status: main.status,
+      },
+      maxTurns: settings.contextTurns,
+    });
+    const prompt = buildPromptAssistTurn({
+      kind,
+      tone,
+      draft: cleanDraft,
+      isWarmReuse: false,
+      contextText: extracted.contextText,
+      liveActivity: main.status === "running" ? extracted.liveActivity : null,
+    });
+
+    const handle = await paseo.workspaces.ref(main.workspaceId).agents.create({
+      config: {
+        provider: model ? `${provider}/${model}` : provider,
+        ...(resolvedMode.providerModeId ? { modeId: resolvedMode.providerModeId } : {}),
+        ...(resolvedThinking.thinkingOptionId
+          ? { thinkingOptionId: resolvedThinking.thinkingOptionId }
+          : {}),
+        ...(provider === "codex" ? { options: { sandbox_mode: "read-only" } } : {}),
+        systemPrompt: buildBtwSystemPrompt("chat-only"),
+        mcpServers: {},
+      },
+      title: `[lumen-btw] prompt-assist (${kind})`,
+      background: true,
+      labels: {
+        lumenBtw: "ephemeral",
+        lumenMainAgent: agentId,
+      },
+    });
+
+    const slotKey = buildBtwThreadSlotKey({
+      provider,
+      model,
+      thinkingOptionId: resolvedThinkingId,
+      modePolicy: "chat-only",
+    });
+    const thread: BtwThreadRuntime = {
+      slotKey,
+      tempAgentId: handle.id,
+      mainAgentId: agentId,
+      provider,
+      model,
+      mode: "chat-only",
+      modePolicy: "chat-only",
+      modeLabel: resolvedMode.label,
+      thinkingOptionId: resolvedThinkingId,
+      thinkingLabel: resolvedThinking.label,
+      busy: true,
+      lastSyncedSeq: extracted.lastSeq,
+      lastUsedAt: Date.now(),
+      idleTimer: null,
+      unsubscribeTimeline: null,
+    };
+    const evicted = registerBtwThread(agentId, thread);
+    evictThreads(paseo, evicted);
+    activeRun.threadTempId = thread.tempAgentId;
+
+    let rawText = "";
+    try {
+      rawText = await runTextOnlySidePrompt({
+        handle,
+        thread,
+        prompt,
+        isCanceled: () => activeRun.canceled,
+      });
+    } catch (err) {
+      disposeOneThread(paseo, agentId, thread.tempAgentId, true);
+      throw err;
+    } finally {
+      thread.busy = false;
+      thread.lastUsedAt = Date.now();
+      if (activeRun.threadTempId === thread.tempAgentId) {
+        activeRun.threadTempId = null;
+      }
+    }
+
+    scheduleIdleArchive(paseo, thread);
+    const parsed = parsePromptAssistResponse(rawText, kind);
+    return {
+      requestId: activeRun.requestId,
+      kind,
+      tone,
+      candidates: parsed.candidates,
+      refinedPrompt: parsed.refinedPrompt,
+      changeSummary: parsed.changeSummary,
+      cacheState: "cold",
+      provider,
+      model: model || null,
+      thinkingLabel: resolvedThinking.label ?? null,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (activeAssistRuns.get(agentId) === activeRun) {
+      activeAssistRuns.delete(agentId);
+    }
   }
 }

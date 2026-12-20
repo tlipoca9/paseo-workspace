@@ -1,7 +1,7 @@
 {
   "id": "paseo-lumen",
   "name": "Lumen",
-  "description": "Cohesive Paseo UI layer with StepTrail, refined tool callouts, reasoning traces, inline artifact cards (present_artifact), and non-blocking /btw side questions.",
+  "description": "Cohesive Paseo UI layer with StepTrail, refined tool callouts, reasoning traces, inline artifact cards (present_artifact), non-blocking /btw side questions, and manual Prompt Assist (next-step suggestions and draft optimization).",
   "requirements": {
     "paseo": ">=0.19.1"
   },

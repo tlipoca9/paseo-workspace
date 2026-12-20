@@ -374,7 +374,7 @@ export class LumenBtwOverlay {
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "lumen-btw-icon-btn";
-    closeBtn.title = "Close and clear /btw";
+    closeBtn.title = "Hide /btw (keeps warm cache)";
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", () => this.callbacks.onClose());
 
@@ -1286,6 +1286,7 @@ export class LumenBtwOverlay {
       const parts: string[] = [];
       if (turn.status === "canceled") parts.push("Canceled");
       if (turn.elapsedMs !== null) parts.push(formatElapsed(turn.elapsedMs));
+      if (turn.cacheState) parts.push(turn.cacheState);
       if (turn.model) {
         parts.push(shortModelName(turn.model));
       } else if (turn.provider) {
@@ -1385,7 +1386,7 @@ export class LumenBtwOverlay {
         : turns
             .map(
               (t) =>
-                `${t.id}|${t.status}|${t.answer.length}|${t.activity ?? ""}|${t.error ?? ""}|${t.elapsedMs ?? ""}|${t.modeLabel ?? t.mode}|${t.thinkingLabel ?? ""}`,
+                `${t.id}|${t.status}|${t.answer.length}|${t.activity ?? ""}|${t.error ?? ""}|${t.elapsedMs ?? ""}|${t.cacheState ?? ""}|${t.modeLabel ?? t.mode}|${t.thinkingLabel ?? ""}`,
             )
             .join(";");
 
