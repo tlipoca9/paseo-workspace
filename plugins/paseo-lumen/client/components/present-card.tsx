@@ -12,8 +12,16 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Platform, Pressable, Text, View } from "react-native";
-import { useAgent, useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import katex from "katex";
 import {
+  useAgent,
+  useRpc,
+  useWorkspace,
+  useWorkspaceLayout,
+  type PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
+import {
+  inspectPathRpc,
   loadArtifactRpc,
   openArtifactRpc,
   type PresentCardData,
@@ -419,7 +427,95 @@ function WebTableView({ table, fullView = false }: { table: ParsedTable; fullVie
 
 /* ── Web Markdown View (pure React AST rendering, zero dangerouslySetInnerHTML) ── */
 
-type OpenFileHandler = (filePath: string, mode: "open" | "reveal") => void;
+interface FileLinkTarget {
+  path: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+
+type OpenFileHandler = (target: FileLinkTarget, mode: "open" | "reveal") => void;
+
+function usePaseoFileLinkOpener(
+  agentId: string,
+  onOpenedInPaseo?: () => void,
+): OpenFileHandler {
+  const cwd = useAgent(agentId, (agent) => agent.cwd);
+  const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
+  const workspaceRoot = useWorkspace(workspaceId ?? "", (w) => w.directory) ?? cwd ?? undefined;
+  const workspaceLayout = useWorkspaceLayout(workspaceId ?? "");
+  const inspectPath = useRpc(inspectPathRpc);
+  const openArtifact = useRpc(openArtifactRpc);
+
+  return useCallback<OpenFileHandler>(
+    (target, mode) => {
+      if (mode === "reveal") {
+        void openArtifact({
+          path: target.path,
+          cwd: cwd ?? undefined,
+          mode: "reveal",
+        }).catch(() => {});
+        return;
+      }
+
+      const openExternally = (resolvedPath?: string | null) => {
+        void openArtifact({
+          path: resolvedPath ?? target.path,
+          cwd: cwd ?? undefined,
+          mode: "open",
+        }).catch(() => {});
+      };
+
+      void (async () => {
+        const info = await inspectPath({
+          path: target.path,
+          cwd: cwd ?? undefined,
+          workspaceRoot,
+        }).catch(() => null);
+
+        if (workspaceId) {
+          if (info?.kind === "directory") {
+            if (info.workspaceRelativePath) {
+              try {
+                workspaceLayout.open({
+                  panelId: "paseo/files",
+                  params: { reveal: info.workspaceRelativePath },
+                });
+                onOpenedInPaseo?.();
+                return;
+              } catch {
+                // Fall back to external opener below.
+              }
+            }
+            openExternally(info.absolutePath);
+            return;
+          }
+
+          const panelPath = info?.workspaceRelativePath ?? info?.absolutePath ?? target.path;
+          try {
+            workspaceLayout.open(
+              {
+                panelId: "paseo/file",
+                params: {
+                  path: panelPath,
+                  ...(target.lineStart !== undefined ? { lineStart: target.lineStart } : {}),
+                  ...(target.lineEnd !== undefined ? { lineEnd: target.lineEnd } : {}),
+                },
+              },
+              { placement: { type: "beside" } },
+            );
+            onOpenedInPaseo?.();
+            return;
+          } catch {
+            // Fall back to external opener when workspace layout cannot open this target.
+          }
+        }
+
+        openExternally(info?.absolutePath);
+      })();
+    },
+    [cwd, inspectPath, onOpenedInPaseo, openArtifact, workspaceId, workspaceLayout, workspaceRoot],
+  );
+}
 
 const LOCAL_IMAGE_CACHE = new Map<string, string>();
 const MAX_LOCAL_IMAGE_CACHE = 48;
@@ -480,13 +576,13 @@ function LocalMarkdownImage({
         src={dataUrl}
         alt={alt || "Image"}
         loading="lazy"
-        title={`${localPath} (Click to open, ⌘/Alt+Click to reveal)`}
+        title={`${localPath} (Click to open in Paseo, ⌘/Alt+Click to reveal)`}
         style={onOpenFile ? { cursor: "pointer" } : undefined}
         onClick={
           onOpenFile
             ? (e) => {
                 e.preventDefault();
-                onOpenFile(localPath, e.metaKey || e.altKey ? "reveal" : "open");
+                onOpenFile({ path: localPath }, e.metaKey || e.altKey ? "reveal" : "open");
               }
             : undefined
         }
@@ -503,7 +599,7 @@ function LocalMarkdownImage({
         onClick={(e) => {
           if (!onOpenFile) return;
           e.preventDefault();
-          onOpenFile(localPath, e.metaKey || e.altKey ? "reveal" : "open");
+          onOpenFile({ path: localPath }, e.metaKey || e.altKey ? "reveal" : "open");
         }}
       >
         <span>{alt || "Image"}</span>
@@ -531,6 +627,23 @@ function renderInlines(
             {node.code}
           </code>
         );
+      case "math":
+        return (
+          <span
+            key={key}
+            className="pp-math-inline"
+            role="math"
+            aria-label={node.tex}
+            dangerouslySetInnerHTML={{
+              __html: katex.renderToString(node.tex, {
+                output: "mathml",
+                displayMode: false,
+                throwOnError: false,
+                trust: false,
+              }),
+            }}
+          />
+        );
       case "strong":
         return <strong key={key}>{renderInlines(node.children, key, onOpenFile)}</strong>;
       case "em":
@@ -546,25 +659,38 @@ function renderInlines(
             target="_blank"
             rel="noopener noreferrer"
           >
-            {node.label}
+            {node.children ? renderInlines(node.children, key, onOpenFile) : node.label}
           </a>
         );
-      case "fileLink":
+      case "fileLink": {
+        const lineSuffix = node.lineStart
+          ? node.lineEnd && node.lineEnd !== node.lineStart
+            ? `#L${node.lineStart}-L${node.lineEnd}`
+            : `#L${node.lineStart}`
+          : "";
         return (
           <a
             key={key}
             className="pp-link"
-            href={`file://${encodeURI(node.path)}`}
-            title={`${node.path} (Click to open, ⌘/Alt+Click to reveal)`}
+            href={`file://${encodeURI(node.path)}${lineSuffix}`}
+            title={`${node.path}${lineSuffix} (Click to open in Paseo, ⌘/Alt+Click to reveal)`}
             onClick={(e) => {
               if (!onOpenFile) return;
               e.preventDefault();
-              onOpenFile(node.path, e.metaKey || e.altKey ? "reveal" : "open");
+              onOpenFile(
+                {
+                  path: node.path,
+                  ...(node.lineStart !== undefined ? { lineStart: node.lineStart } : {}),
+                  ...(node.lineEnd !== undefined ? { lineEnd: node.lineEnd } : {}),
+                },
+                e.metaKey || e.altKey ? "reveal" : "open",
+              );
             }}
           >
-            {node.label}
+            {node.children ? renderInlines(node.children, key, onOpenFile) : node.label}
           </a>
         );
+      }
       case "image":
         if (node.localPath) {
           return (
@@ -682,6 +808,23 @@ function renderBlocks(
         );
       case "code":
         return <MarkdownCodeBlock key={key} lang={block.lang} code={block.code} />;
+      case "math":
+        return (
+          <div
+            key={key}
+            className="pp-math-block"
+            role="math"
+            aria-label={block.tex}
+            dangerouslySetInnerHTML={{
+              __html: katex.renderToString(block.tex, {
+                output: "mathml",
+                displayMode: true,
+                throwOnError: false,
+                trust: false,
+              }),
+            }}
+          />
+        );
       case "hr":
         return <hr key={key} className="pp-hr" />;
       case "blockquote":
@@ -1043,6 +1186,8 @@ export function PresentArtifactCard({
   }, [state.sizeBytes, state.table, tone.label]);
 
   const hasFileTarget = Boolean(state.resolvedPath || data.path || data.artifactId);
+  const closeModal = useCallback(() => setModalOpen(false), []);
+  const handleOpenFileLink = usePaseoFileLinkOpener(agentId, closeModal);
 
   if (Platform.OS !== "web") {
     return (
@@ -1110,17 +1255,6 @@ export function PresentArtifactCard({
     "--pp-tone-bg": tone.bg,
     "--pp-tone-border": tone.border,
   } as React.CSSProperties;
-
-  const handleOpenFileLink = useCallback<OpenFileHandler>(
-    (filePath, mode) => {
-      void openArtifact({
-        path: filePath,
-        cwd: cwd ?? undefined,
-        mode,
-      }).catch(() => {});
-    },
-    [cwd, openArtifact],
-  );
 
   const isBodyEmpty = data.kind === "link" && !state.error;
 
@@ -1388,23 +1522,13 @@ export function LumenAssistantMessage({
   theme,
 }: PluginTimelineItemProps<AssistantMessageData>) {
   const { text, phase } = item.data;
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
-  const openArtifact = useRpc(openArtifactRpc);
   const tokens: PresentTokens = useMemo(() => buildPresentTokens(theme.colors), [theme.colors]);
-  const handleOpenFileLink = useCallback<OpenFileHandler>(
-    (filePath, mode) => {
-      void openArtifact({
-        path: filePath,
-        cwd: cwd ?? undefined,
-        mode,
-      }).catch(() => {});
-    },
-    [cwd, openArtifact],
-  );
   const tone = tokens.tones.markdown;
   const blocks = useMemo(() => parseArtifactMarkdown(text), [text]);
   const [modalOpen, setModalOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const closeModal = useCallback(() => setModalOpen(false), []);
+  const handleOpenFileLink = usePaseoFileLinkOpener(agentId, closeModal);
 
   useEffect(() => {
     if (Platform.OS === "web") {

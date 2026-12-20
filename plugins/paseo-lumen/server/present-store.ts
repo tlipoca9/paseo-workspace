@@ -56,6 +56,61 @@ function extensionForInline(kind: PresentKind, format?: TableFormat): string {
   return ".txt";
 }
 
+export function stripPathSelector(rawPath: string): string {
+  let clean = rawPath.trim();
+  const hashIdx = clean.indexOf("#");
+  if (hashIdx >= 0) clean = clean.slice(0, hashIdx);
+  const queryIdx = clean.indexOf("?");
+  if (queryIdx >= 0) clean = clean.slice(0, queryIdx);
+  const hasDrive = /^[A-Za-z]:[\\/]/.test(clean);
+  const head = hasDrive ? clean.slice(0, 2) : "";
+  const tail = hasDrive ? clean.slice(2) : clean;
+  const colonMatch = /:(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?$/.exec(tail);
+  if (colonMatch) {
+    clean = head + tail.slice(0, colonMatch.index);
+  }
+  return clean;
+}
+
+export function expandHomePath(rawPath: string, homeDir = os.homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export function normalizeLocalPath(
+  rawPath: string,
+  cwd?: string,
+  homeDir = os.homedir(),
+): string | null {
+  const stripped = stripPathSelector(rawPath);
+  if (!stripped) return null;
+  const expanded = expandHomePath(stripped, homeDir);
+  if (path.isAbsolute(expanded)) {
+    return path.normalize(expanded);
+  }
+  const base = cwd ? expandHomePath(cwd, homeDir) : process.cwd();
+  return path.resolve(base, expanded);
+}
+
+export function computeWorkspaceRelativePath(
+  absolutePath: string,
+  workspaceRoot?: string,
+  homeDir = os.homedir(),
+): string | null {
+  if (!workspaceRoot?.trim()) return null;
+  const normalizedRoot = path.resolve(expandHomePath(workspaceRoot, homeDir));
+  const normalizedTarget = path.resolve(absolutePath);
+  const rel = path.relative(normalizedRoot, normalizedTarget);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.replace(/\\/g, "/");
+}
+
 export class ArtifactStore {
   private readonly dataDir: string;
   private readonly records = new Map<string, StoredArtifactMeta>();
@@ -110,11 +165,45 @@ export class ArtifactStore {
       }
     }
     if (input.path) {
-      return path.isAbsolute(input.path)
-        ? input.path
-        : path.resolve(input.cwd || process.cwd(), input.path);
+      return normalizeLocalPath(input.path, input.cwd);
     }
     return null;
+  }
+
+  async inspectPath(input: {
+    path: string;
+    cwd?: string;
+    workspaceRoot?: string;
+  }): Promise<{
+    exists: boolean;
+    kind: "file" | "directory" | "missing";
+    absolutePath: string | null;
+    workspaceRelativePath: string | null;
+  }> {
+    const absolutePath = normalizeLocalPath(input.path, input.cwd ?? input.workspaceRoot);
+    if (!absolutePath) {
+      return { exists: false, kind: "missing", absolutePath: null, workspaceRelativePath: null };
+    }
+    const workspaceRelativePath = computeWorkspaceRelativePath(
+      absolutePath,
+      input.workspaceRoot ?? input.cwd,
+    );
+    try {
+      const info = await stat(absolutePath);
+      return {
+        exists: true,
+        kind: info.isDirectory() ? "directory" : "file",
+        absolutePath,
+        workspaceRelativePath,
+      };
+    } catch {
+      return {
+        exists: false,
+        kind: "missing",
+        absolutePath,
+        workspaceRelativePath,
+      };
+    }
   }
 
   async load(input: {

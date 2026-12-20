@@ -1,3 +1,5 @@
+import { parseInline, type MdInline } from "./present-markdown.ts";
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -17,32 +19,41 @@ function sanitizeHref(raw: string): string | null {
   return null;
 }
 
+function renderInlineNodes(nodes: MdInline[]): string {
+  return nodes
+    .map((node) => {
+      switch (node.type) {
+        case "text":
+          return escapeHtml(node.text);
+        case "code":
+          return `<code>${escapeHtml(node.code)}</code>`;
+        case "strong":
+          return `<strong>${renderInlineNodes(node.children)}</strong>`;
+        case "em":
+          return `<em>${renderInlineNodes(node.children)}</em>`;
+        case "del":
+          return `<del>${renderInlineNodes(node.children)}</del>`;
+        case "link": {
+          const safe = sanitizeHref(node.href);
+          const labelHtml = node.children
+            ? renderInlineNodes(node.children)
+            : escapeHtml(node.label);
+          if (!safe) return `${labelHtml} (${escapeHtml(node.href)})`;
+          return `<a href="${escapeAttr(safe)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`;
+        }
+        case "fileLink":
+          return node.children ? renderInlineNodes(node.children) : escapeHtml(node.label);
+        case "math":
+          return escapeHtml(`$${node.tex}$`);
+        case "image":
+          return escapeHtml(node.alt);
+      }
+    })
+    .join("");
+}
+
 function formatInline(raw: string): string {
-  // Protect inline code spans first so markdown delimiters inside code stay literal.
-  const codeSpans: string[] = [];
-  const withPlaceholders = raw.replace(/`([^`\n]+)`/g, (_match, code: string) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
-
-  let html = escapeHtml(withPlaceholders);
-
-  // Links: [label](url)
-  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, url: string) => {
-    const safe = sanitizeHref(url);
-    if (!safe) return `${label} (${url})`;
-    return `<a href="${escapeAttr(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
-
-  // Bold, italic, strikethrough
-  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
-  html = html.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
-  html = html.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-
-  // Restore inline code spans
-  return html.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] ?? "");
+  return renderInlineNodes(parseInline(raw, { math: false, images: false, fileLinks: false }));
 }
 
 function renderCodeBlock(code: string, lang: string): string {

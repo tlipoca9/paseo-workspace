@@ -11,7 +11,7 @@ import { parseTableContent } from "../shared/present-csv.ts";
 import { inferKindFromTarget, type ArtifactStore } from "./present-store.ts";
 
 export const PRESENT_SYSTEM_PROMPT =
-  "[Paseo Present] When delivering wide comparison tables (prefer CSV via `kind: \"table\"`), long Markdown reports/plans, screenshots/images, or standalone HTML previews, write the output to a file (or pass compact inline CSV/Markdown) and call `present_artifact` instead of dumping large walls of Markdown tables into chat. The tool renders an interactive card directly to the user without adding file contents to your context.";
+  "[Paseo Present] Use `present_artifact` for wide tables (CSV), long reports, images, or HTML previews instead of dumping them into chat.";
 
 const presentInputSchema = z.object({
   kind: presentKindSchema

@@ -79,3 +79,18 @@ export const openArtifactRpc = defineRpc({
     error: z.string().nullable().optional(),
   }),
 });
+
+export const inspectPathRpc = defineRpc({
+  name: "present.inspect_path",
+  input: z.object({
+    path: z.string(),
+    cwd: z.string().optional(),
+    workspaceRoot: z.string().optional(),
+  }),
+  output: z.object({
+    exists: z.boolean(),
+    kind: z.enum(["file", "directory", "missing"]),
+    absolutePath: z.string().nullable(),
+    workspaceRelativePath: z.string().nullable(),
+  }),
+});

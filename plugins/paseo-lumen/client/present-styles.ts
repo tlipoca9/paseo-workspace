@@ -701,6 +701,27 @@ const PRESENT_CSS = `
   color: var(--pp-fg);
 }
 
+/* LaTeX math (KaTeX MathML output) */
+.pp-md .pp-math-block {
+  margin: 10px 0 12px;
+  padding: 12px 16px;
+  border-radius: 9px;
+  border: 1px solid var(--pp-divider);
+  background: var(--pp-code-bg);
+  color: var(--pp-fg);
+  font-size: 15px;
+  line-height: 1.55;
+  text-align: center;
+  overflow-x: auto;
+}
+
+.pp-md .pp-math-inline {
+  display: inline-block;
+  vertical-align: baseline;
+  color: var(--pp-fg);
+  padding: 0 1px;
+}
+
 /* Embedded GFM table inside Markdown */
 .pp-md .pp-md-table-wrap {
   margin: 12px 0;

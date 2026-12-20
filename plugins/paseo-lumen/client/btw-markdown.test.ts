@@ -93,4 +93,17 @@ describe("renderBtwMarkdown", () => {
       assert.equal(typeof html, "string");
     }
   });
+
+  it("preserves bold around inline code with asterisks, multi-backticks, and URLs with delimiters", () => {
+    const html = renderBtwMarkdown(
+      "**源码全部 6 个 `paseo-*` skill 瘦身**，含 `` `a*b` `` 与 **see [docs](https://example.com/a*b_c)**",
+    );
+    assert.ok(html.includes("<strong>源码全部 6 个 <code>paseo-*</code> skill 瘦身</strong>"));
+    assert.ok(html.includes("<code>`a*b`</code>"));
+    assert.ok(
+      html.includes(
+        '<strong>see <a href="https://example.com/a*b_c" target="_blank" rel="noopener noreferrer">docs</a></strong>',
+      ),
+    );
+  });
 });

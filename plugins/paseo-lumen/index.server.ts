@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { revealPathRpc } from "./shared/file-rpc";
 import {
@@ -24,18 +24,9 @@ import {
   updateBtwSettings,
 } from "./server/btw-runner";
 import { snapshotForAgent, subscribeAgentSnapshot } from "./server/btw-store";
-import { ArtifactStore } from "./server/present-store";
+import { ArtifactStore, normalizeLocalPath } from "./server/present-store";
 import { createPresentArtifactTool, PRESENT_SYSTEM_PROMPT } from "./server/present-tool";
-import { loadArtifactRpc, openArtifactRpc } from "./shared/present-contracts";
-
-function stripSelector(path: string): string {
-  const trimmed = path.trim();
-  const windowsDrive = /^[a-zA-Z]:[\\/]/.test(trimmed);
-  const head = windowsDrive ? trimmed.slice(0, 3) : "";
-  const tail = windowsDrive ? trimmed.slice(3) : trimmed;
-  const cut = tail.search(/[\s:?#]/);
-  return cut === -1 ? trimmed : head + tail.slice(0, cut);
-}
+import { inspectPathRpc, loadArtifactRpc, openArtifactRpc } from "./shared/present-contracts";
 
 function revealWithShell(target: string, isDirectory: boolean): void {
   const child =
@@ -112,6 +103,14 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
+  server.handle(inspectPathRpc, async (input) => {
+    return artifactStore.inspectPath({
+      path: input.path,
+      cwd: input.cwd,
+      workspaceRoot: input.workspaceRoot,
+    });
+  });
+
   server.handle(openArtifactRpc, async (input) => {
     if (input.url && input.mode === "open") {
       if (!/^https?:\/\//i.test(input.url)) {
@@ -144,10 +143,8 @@ export default function contribute(server: PluginServerContext) {
   const unsubscribeSettings = settingsHandle.subscribe((state) => applySettings(state));
 
   server.handle(revealPathRpc, async (input) => {
-    const requested = stripSelector(input.path);
-    if (!requested) return { revealed: null, error: "No path" };
-
-    const target = isAbsolute(requested) ? requested : resolve(input.cwd, requested);
+    const target = normalizeLocalPath(input.path, input.cwd);
+    if (!target) return { revealed: null, error: "No path" };
     try {
       const entry = await stat(target);
       revealWithShell(target, entry.isDirectory());
