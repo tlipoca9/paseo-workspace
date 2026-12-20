@@ -8,7 +8,6 @@ import {
   deliverTerminalNotification,
   formatTerminalNotification,
   resolveNotificationTurnBehavior,
-  runShellBatch,
   type BgTaskSnapshot,
   type NotificationAgentSnapshot,
 } from "./manager.ts";
@@ -47,37 +46,6 @@ function waitForStatus(
     check();
   });
 }
-
-test("runShellBatch executes independent commands concurrently and summarizes compactly", async () => {
-  const res = await runShellBatch(
-    [
-      { label: "first", command: "echo hello-1" },
-      { label: "second", command: "echo hello-2" },
-    ],
-    { cwd: process.cwd(), outputMode: "compact" },
-  );
-
-  assert.equal(res.anyFailed, false);
-  assert.equal(res.results.length, 2);
-  assert.ok(res.text.includes("[first] OK"));
-  assert.ok(res.text.includes("hello-1"));
-  assert.ok(res.text.includes("[second] OK"));
-  assert.ok(res.text.includes("hello-2"));
-});
-
-test("runShellBatch flags failure and preserves error output", async () => {
-  const res = await runShellBatch(
-    [
-      { label: "ok", command: "echo fine" },
-      { label: "boom", command: "echo bad-detail >&2; exit 2" },
-    ],
-    { cwd: process.cwd(), outputMode: "compact" },
-  );
-
-  assert.equal(res.anyFailed, true);
-  assert.ok(res.text.includes("[boom] FAIL (exit 2)"));
-  assert.ok(res.text.includes("bad-detail"));
-});
 
 test("BackgroundTaskManager starts task, streams logs, and fires terminal notification", async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-bg-shell-test-"));

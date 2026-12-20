@@ -4,7 +4,6 @@ import { z } from "zod";
 import {
   deliverTerminalNotification,
   MAX_LOG_READ_BYTES,
-  runShellBatch,
   type BackgroundTaskManager,
 } from "./manager.ts";
 
@@ -12,61 +11,6 @@ export function createBgShellTools(
   manager: BackgroundTaskManager,
   onPaseo?: (paseo: PaseoApi) => void,
 ): AgentToolDefinition[] {
-  const shellBatch = defineAgentTool({
-    name: "shell_batch",
-    title: "Run Parallel Shell Commands",
-    description:
-      "Run 2-16 independent short non-interactive shell commands concurrently in one call and return all results together. Ideal for parallel typecheck, lint, test, or read-only queries.",
-    input: z.object({
-      commands: z
-        .array(
-          z.object({
-            label: z.string().optional().describe("Short label for this command."),
-            command: z.string().min(1).describe("Self-contained shell command safe to run in parallel."),
-            cwd: z.string().optional().describe("Optional working directory override."),
-          }),
-        )
-        .min(2)
-        .max(16),
-      timeoutSeconds: z
-        .number()
-        .int()
-        .min(1)
-        .max(300)
-        .optional()
-        .describe("Per-command timeout in seconds (default 60)."),
-      outputMode: z
-        .enum(["compact", "full"])
-        .optional()
-        .describe('Output mode: "compact" (default, concise on exit 0, full on failure) or "full".'),
-    }),
-    async execute(input, { agent, paseo, signal }) {
-      onPaseo?.(paseo);
-      const agentWithWs = agent as typeof agent & { workspaceId?: string | null };
-      const outcome = await runShellBatch(input.commands, {
-        cwd: agent.cwd,
-        agentId: agent.id,
-        workspaceId: agentWithWs.workspaceId ?? null,
-        timeoutSeconds: input.timeoutSeconds,
-        outputMode: input.outputMode,
-        signal,
-      });
-      return {
-        ...(outcome.anyFailed ? { isError: true } : {}),
-        text: outcome.text,
-        structuredContent: {
-          anyFailed: outcome.anyFailed,
-          results: outcome.results.map((r) => ({
-            label: r.label,
-            exitCode: r.exitCode,
-            timedOut: r.timedOut,
-            durationMs: r.durationMs,
-          })),
-        },
-      };
-    },
-  });
-
   const bgRun = defineAgentTool({
     name: "bg_run",
     title: "Run Background Shell Task",
@@ -218,5 +162,5 @@ export function createBgShellTools(
     },
   });
 
-  return [shellBatch, bgRun, bgStatus, bgLogs, bgKill];
+  return [bgRun, bgStatus, bgLogs, bgKill];
 }

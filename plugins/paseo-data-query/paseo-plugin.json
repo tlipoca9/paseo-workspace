@@ -1,8 +1,0 @@
-{
-  "id": "paseo-data-query",
-  "name": "Paseo Data Query",
-  "description": "DuckDB-powered read-only SQL data exploration and querying over local JSON, JSONL, CSV, TSV, Parquet, YAML, text/log, glob, and SQLite/DuckDB files.",
-  "requirements": {
-    "paseo": ">=0.19.1"
-  }
-}

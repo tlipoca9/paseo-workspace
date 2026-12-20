@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -19,8 +19,6 @@ import { BG_RUNNER_SCRIPT } from "./runner-script.ts";
 export type { BgTaskSnapshot, BgTaskStatus };
 
 export const MAX_LOG_READ_BYTES = 50 * 1024;
-const DEFAULT_BATCH_TIMEOUT_SEC = 60;
-const MAX_BATCH_OUTPUT_BYTES = 32 * 1024;
 const MAX_PERSISTED_TASKS = 256;
 const RECONCILE_INTERVAL_MS = 1000;
 const STARTUP_GRACE_MS = 3000;
@@ -58,38 +56,9 @@ interface BgTaskRecord extends BgTaskSnapshot {
   onTerminal?: TerminalNotifier;
 }
 
-export interface BatchCommandInput {
-  label?: string;
-  command: string;
-  cwd?: string;
-}
-
-export interface BatchCommandResult {
-  label: string;
-  command: string;
-  exitCode: number | null;
-  timedOut: boolean;
-  durationMs: number;
-  output: string;
-  truncated: boolean;
-}
-
 function defaultShell(): string {
   if (process.platform === "darwin") return "/bin/zsh";
   return "/bin/sh";
-}
-
-function terminateProcessTree(child: ChildProcess | null, sig: NodeJS.Signals): void {
-  if (!child || child.pid === undefined) return;
-  try {
-    process.kill(-child.pid, sig);
-  } catch {
-    try {
-      child.kill(sig);
-    } catch {
-      // Process already exited.
-    }
-  }
 }
 
 function signalProcessGroupOrPid(pid: number | null | undefined, sig: NodeJS.Signals): void {
@@ -164,140 +133,6 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function runOneBatchCommand(
-  item: BatchCommandInput,
-  index: number,
-  defaultCwd: string,
-  timeoutMs: number,
-  env: NodeJS.ProcessEnv,
-  abortSignal?: AbortSignal,
-): Promise<BatchCommandResult> {
-  const label = item.label?.trim() || `cmd-${index + 1}`;
-  const cwd = item.cwd
-    ? path.isAbsolute(item.cwd)
-      ? item.cwd
-      : path.resolve(defaultCwd, item.cwd)
-    : defaultCwd;
-  const startedAt = Date.now();
-
-  return new Promise((resolve) => {
-    const child = spawn(defaultShell(), ["-c", item.command], {
-      cwd,
-      env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let truncated = false;
-    let timedOut = false;
-
-    const appendChunk = (chunk: Buffer) => {
-      if (totalBytes >= MAX_BATCH_OUTPUT_BYTES) {
-        truncated = true;
-        return;
-      }
-      const remaining = MAX_BATCH_OUTPUT_BYTES - totalBytes;
-      if (chunk.length > remaining) {
-        chunks.push(chunk.subarray(0, remaining));
-        totalBytes += remaining;
-        truncated = true;
-      } else {
-        chunks.push(chunk);
-        totalBytes += chunk.length;
-      }
-    };
-
-    child.stdout?.on("data", appendChunk);
-    child.stderr?.on("data", appendChunk);
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateProcessTree(child, "SIGTERM");
-      setTimeout(() => terminateProcessTree(child, "SIGKILL"), 2000).unref();
-    }, timeoutMs);
-    timer.unref();
-
-    const onAbort = () => {
-      terminateProcessTree(child, "SIGTERM");
-    };
-    abortSignal?.addEventListener("abort", onAbort, { once: true });
-
-    const finish = (exitCode: number | null) => {
-      clearTimeout(timer);
-      abortSignal?.removeEventListener("abort", onAbort);
-      resolve({
-        label,
-        command: item.command,
-        exitCode,
-        timedOut,
-        durationMs: Date.now() - startedAt,
-        output: Buffer.concat(chunks).toString("utf8").trimEnd(),
-        truncated,
-      });
-    };
-
-    child.on("error", (err) => {
-      chunks.push(Buffer.from(`spawn error: ${err.message}`, "utf8"));
-      finish(1);
-    });
-    child.on("close", (code) => {
-      finish(code);
-    });
-  });
-}
-
-export async function runShellBatch(
-  commands: readonly BatchCommandInput[],
-  options: {
-    cwd: string;
-    agentId?: string;
-    workspaceId?: string | null;
-    timeoutSeconds?: number;
-    outputMode?: "compact" | "full";
-    signal?: AbortSignal;
-  },
-): Promise<{
-  results: BatchCommandResult[];
-  anyFailed: boolean;
-  text: string;
-}> {
-  const timeoutMs = Math.max(1, options.timeoutSeconds ?? DEFAULT_BATCH_TIMEOUT_SEC) * 1000;
-  const outputMode = options.outputMode ?? "compact";
-  const env = buildAgentShellEnv({
-    agentId: options.agentId,
-    cwd: options.cwd,
-    workspaceId: options.workspaceId,
-  });
-  const results = await Promise.all(
-    commands.map((cmd, idx) => runOneBatchCommand(cmd, idx, options.cwd, timeoutMs, env, options.signal)),
-  );
-  const anyFailed = results.some((r) => r.timedOut || r.exitCode !== 0);
-
-  const sections = results.map((res) => {
-    const status = res.timedOut ? "TIMEOUT" : res.exitCode === 0 ? "OK" : `FAIL (exit ${res.exitCode})`;
-    const header = `=== [${res.label}] ${status} (${res.durationMs}ms) ===`;
-    if (!res.output) {
-      return `${header}\n(no output)`;
-    }
-    if (outputMode === "compact" && !res.timedOut && res.exitCode === 0) {
-      const lines = res.output.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      const tail = lines.slice(-5).join("\n");
-      const note = lines.length > 5 ? `(${lines.length - 5} earlier lines omitted)\n` : "";
-      return `${header}\n${note}${tail}`;
-    }
-    const suffix = res.truncated ? "\n... (output truncated at 32KB)" : "";
-    return `${header}\n${res.output}${suffix}`;
-  });
-
-  return {
-    results,
-    anyFailed,
-    text: sections.join("\n\n"),
-  };
 }
 
 export function formatTerminalNotification(task: BgTaskSnapshot): string {

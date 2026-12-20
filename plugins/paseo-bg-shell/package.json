@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Cross-provider parallel short shell checks and background shell tasks with automatic wake-up notifications",
+  "description": "Durable background shell tasks for Paseo with panel UI and automatic completion wake-up",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

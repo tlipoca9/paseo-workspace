@@ -1,8 +1,0 @@
-{
-  "id": "paseo-fast-search",
-  "name": "Paseo Fast Search",
-  "description": "Cross-provider batched fuzzy file search, ripgrep content search, read-only git queries, fast symbol outlines, and compact session-start repo snapshots.",
-  "requirements": {
-    "paseo": ">=0.18.2"
-  }
-}
