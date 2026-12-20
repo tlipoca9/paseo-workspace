@@ -4,3 +4,4 @@ Local Paseo plugins live under `plugins/` and local services under `services/`.
 Upstream reference checkout is at `.local/github.com/getpaseo/paseo`; personal fork checkout is at `~/code/github.com/tlipoca9/paseo` (`personal` branch).
 
 Read the `context-paseo-workspace` skill before comparing upstream vs fork behavior, verifying plugins against the daemon, or building/signing `Paseo.app`.
+Run `node scripts/check-all.mjs` to typecheck, test, and verify prompt-budget contracts across all plugins.
