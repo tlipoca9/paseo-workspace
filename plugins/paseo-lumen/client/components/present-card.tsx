@@ -15,12 +15,15 @@ import {
   useWorkspaceLayout,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
+import { Markdown as PaseoHostMarkdown } from "@getpaseo/plugin/client/ui";
 import {
   inspectPathRpc,
   loadArtifactRpc,
   openArtifactRpc,
+  renderMermaidRpc,
   type PresentCardData,
   type PresentKind,
+  type RenderMermaidOutput,
 } from "../../shared/present-contracts.ts";
 import { parseTableContent, tableToCsv, tableToMarkdown, type ParsedTable } from "../../shared/present-csv.ts";
 import { parseArtifactMarkdown, type MdBlock, type MdInline } from "../present-markdown.ts";
@@ -213,11 +216,62 @@ function AlertIcon() {
 
 function MaximizeIcon() {
   return (
-    <svg {...smallIconProps}>
+    <svg {...iconProps}>
       <path d="M9.8 2.5H13.5V6.2" />
       <path d="M13.5 2.5L9.2 6.8" />
       <path d="M6.2 13.5H2.5V9.8" />
       <path d="M2.5 13.5L6.8 9.2" />
+    </svg>
+  );
+}
+
+function ZoomInIcon() {
+  return (
+    <svg {...iconProps}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="M13.5 13.5L10.5 10.5" />
+      <path d="M7.2 5.2V9.2" />
+      <path d="M5.2 7.2H9.2" />
+    </svg>
+  );
+}
+
+function ZoomOutIcon() {
+  return (
+    <svg {...iconProps}>
+      <circle cx="7.2" cy="7.2" r="4.5" />
+      <path d="M13.5 13.5L10.5 10.5" />
+      <path d="M5.2 7.2H9.2" />
+    </svg>
+  );
+}
+
+function ScanResetIcon() {
+  return (
+    <svg {...iconProps}>
+      <path d="M2.5 5.4V3.8A1.3 1.3 0 0 1 3.8 2.5H5.4" />
+      <path d="M10.6 2.5H12.2A1.3 1.3 0 0 1 13.5 3.8V5.4" />
+      <path d="M13.5 10.6V12.2A1.3 1.3 0 0 1 12.2 13.5H10.6" />
+      <path d="M5.4 13.5H3.8A1.3 1.3 0 0 1 2.5 12.2V10.6" />
+    </svg>
+  );
+}
+
+function CodeViewIcon() {
+  return (
+    <svg {...iconProps}>
+      <path d="M5.4 4.6L2.2 8L5.4 11.4" />
+      <path d="M10.6 4.6L13.8 8L10.6 11.4" />
+    </svg>
+  );
+}
+
+function DiagramViewIcon() {
+  return (
+    <svg {...iconProps}>
+      <rect x="2.2" y="2.2" width="4.4" height="4.4" rx="1" />
+      <rect x="9.4" y="9.4" width="4.4" height="4.4" rx="1" />
+      <path d="M6.6 4.4H8.8A1.2 1.2 0 0 1 10 5.6V7.6A1.2 1.2 0 0 1 8.8 8.8H7.2A1.2 1.2 0 0 0 6 10V11.6H9.4" />
     </svg>
   );
 }
@@ -775,11 +829,604 @@ function MarkdownCodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+const MERMAID_RENDER_CACHE = new Map<string, RenderMermaidOutput>();
+const MAX_MERMAID_CACHE = 64;
+
+function cacheMermaidRender(code: string, result: RenderMermaidOutput): void {
+  if (MERMAID_RENDER_CACHE.size >= MAX_MERMAID_CACHE) {
+    const oldest = MERMAID_RENDER_CACHE.keys().next().value;
+    if (oldest !== undefined) MERMAID_RENDER_CACHE.delete(oldest);
+  }
+  MERMAID_RENDER_CACHE.set(code, result);
+}
+
+const ARCHIFY_TYPE_LABELS: Record<string, string> = {
+  workflow: "流程图",
+  architecture: "架构图",
+  sequence: "时序图",
+  lifecycle: "状态图",
+  erd: "实体关系图",
+  class: "类图",
+  pie: "饼图",
+  xychart: "折线/柱状图",
+  quadrant: "象限图",
+  sankey: "桑基图",
+  radar: "雷达图",
+  venn: "维恩图",
+};
+
+const ZOOM_MIN = 0.35;
+const ZOOM_MAX = 3;
+
+function clampZoom(value: number): number {
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(value.toFixed(2))));
+}
+
+function resolveSvgNativeDimensions(result: RenderMermaidOutput | null): { width: number; height: number } {
+  if (result?.width && result?.height && result.width > 0 && result.height > 0) {
+    return { width: result.width, height: result.height };
+  }
+  const vb = result?.svg?.match(/\bviewBox=["'][\d.-]+[ ,]+[\d.-]+[ ,]+([\d.]+)[ ,]+([\d.]+)["']/);
+  if (vb) {
+    const w = Number(vb[1]);
+    const h = Number(vb[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return { width: Math.round(w), height: Math.round(h) };
+    }
+  }
+  return { width: result?.width || 840, height: result?.height || 460 };
+}
+
+function cloneScopedArchifyForModal(result: RenderMermaidOutput): {
+  svg: string;
+  styles?: string;
+  scopeClass?: string;
+} {
+  const svg = result.svg ?? "";
+  const scope = result.scopeClass;
+  if (!scope) {
+    return { svg, styles: result.styles, scopeClass: scope };
+  }
+  const modalScope = `${scope}-zm`;
+  return {
+    svg: svg.split(scope).join(modalScope),
+    styles: result.styles ? result.styles.split(scope).join(modalScope) : undefined,
+    scopeClass: modalScope,
+  };
+}
+
+function MermaidDiagramBlock({
+  code,
+  cssVars,
+}: {
+  code: string;
+  cssVars?: React.CSSProperties;
+}) {
+  const normalizedCode = code.trim();
+  const renderMermaid = useRpc(renderMermaidRpc);
+  const cached = MERMAID_RENDER_CACHE.get(normalizedCode) ?? null;
+  const [result, setResult] = useState<RenderMermaidOutput | null>(cached);
+  const [loading, setLoading] = useState<boolean>(!cached);
+  const [showSource, setShowSource] = useState(false);
+  const [inlineZoom, setInlineZoom] = useState(1);
+  const [inlineDragging, setInlineDragging] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [fitZoom, setFitZoom] = useState(1);
+  const [dragging, setDragging] = useState(false);
+  const inlineViewportRef = useRef<HTMLDivElement | null>(null);
+  const inlineDragRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const zoomStageRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+
+  const nativeDims = useMemo(() => resolveSvgNativeDimensions(result), [result]);
+  const modalScoped = useMemo(
+    () => (modalOpen && result?.ok && result.svg ? cloneScopedArchifyForModal(result) : null),
+    [modalOpen, result],
+  );
+
+  useEffect(() => {
+    const hit = MERMAID_RENDER_CACHE.get(normalizedCode);
+    if (hit) {
+      setResult(hit);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    void renderMermaid({ code: normalizedCode })
+      .then((out) => {
+        if (cancelled) return;
+        // Cache successful renders and deterministic unsupported-syntax fallbacks,
+        // but avoid pinning transient runtime/worker failures in memory.
+        if (out.ok || (out.reason && !/not available|rpc failed|timed out/i.test(out.reason))) {
+          cacheMermaidRender(normalizedCode, out);
+        }
+        setResult(out);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        const fallback: RenderMermaidOutput = {
+          ok: false,
+          engine: "fallback",
+          reason: "rpc failed",
+        };
+        setResult(fallback);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [normalizedCode, renderMermaid]);
+
+  const computeFitZoom = useCallback((): number => {
+    const stage = zoomStageRef.current;
+    const stageW = stage ? stage.clientWidth : Math.min(1360, window.innerWidth * 0.94);
+    const stageH = stage ? stage.clientHeight : Math.min(860, window.innerHeight * 0.88);
+    const availW = Math.max(240, stageW - 96);
+    const availH = Math.max(200, stageH - 84);
+    const rawFit = Math.min(availW / nativeDims.width, availH / nativeDims.height);
+    return clampZoom(Math.min(1.85, rawFit));
+  }, [nativeDims.height, nativeDims.width]);
+
+  const applyZoom = useCallback(
+    (nextZoom: number) => {
+      const clamped = clampZoom(nextZoom);
+      const stage = zoomStageRef.current;
+      if (!stage) {
+        setZoom(clamped);
+        return;
+      }
+      const prevZoom = zoom;
+      const ratio = prevZoom > 0 ? clamped / prevZoom : 1;
+      const centerX = stage.scrollLeft + stage.clientWidth / 2;
+      const centerY = stage.scrollTop + stage.clientHeight / 2;
+      setZoom(clamped);
+      requestAnimationFrame(() => {
+        const el = zoomStageRef.current;
+        if (!el) return;
+        el.scrollLeft = Math.max(0, centerX * ratio - el.clientWidth / 2);
+        el.scrollTop = Math.max(0, centerY * ratio - el.clientHeight / 2);
+      });
+    },
+    [zoom],
+  );
+
+  // Auto-fit diagram comfortably into the fullscreen canvas on open.
+  useEffect(() => {
+    if (!modalOpen || Platform.OS !== "web" || typeof window === "undefined") return;
+    const raf = requestAnimationFrame(() => {
+      const fitted = computeFitZoom();
+      setFitZoom(fitted);
+      setZoom(fitted);
+      const stage = zoomStageRef.current;
+      if (stage) {
+        stage.scrollLeft = 0;
+        stage.scrollTop = 0;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [modalOpen, computeFitZoom]);
+
+  // Capture Escape and zoom hotkeys exclusively for the top-most diagram viewer.
+  useEffect(() => {
+    if (!modalOpen || Platform.OS !== "web" || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setModalOpen(false);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        applyZoom(zoom + 0.25);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        applyZoom(zoom - 0.25);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        const fitted = computeFitZoom();
+        setFitZoom(fitted);
+        applyZoom(fitted);
+      } else if (e.key === "1") {
+        e.preventDefault();
+        applyZoom(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [modalOpen, zoom, applyZoom, computeFitZoom]);
+
+  // Inline drag-to-pan when zoomed.
+  useEffect(() => {
+    if (!inlineDragging || Platform.OS !== "web" || typeof window === "undefined") return;
+    const onMouseMove = (e: MouseEvent) => {
+      const drag = inlineDragRef.current;
+      const vp = inlineViewportRef.current;
+      if (!drag || !vp) return;
+      vp.scrollLeft = drag.scrollLeft - (e.clientX - drag.startX);
+      vp.scrollTop = drag.scrollTop - (e.clientY - drag.startY);
+    };
+    const onMouseUp = () => {
+      inlineDragRef.current = null;
+      setInlineDragging(false);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [inlineDragging]);
+
+  // Inline modifier-wheel zoom (matches Paseo ZoomableViewport wheelActivation="modifier").
+  useEffect(() => {
+    if (showSource || Platform.OS !== "web") return;
+    const vp = inlineViewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0045);
+      setInlineZoom((prev) => clampZoom(prev * factor));
+    };
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    return () => vp.removeEventListener("wheel", onWheel);
+  }, [showSource, result]);
+
+  // Fullscreen drag-to-pan pointer listeners.
+  useEffect(() => {
+    if (!dragging || Platform.OS !== "web" || typeof window === "undefined") return;
+    const onMouseMove = (e: MouseEvent) => {
+      const drag = dragStateRef.current;
+      const stage = zoomStageRef.current;
+      if (!drag || !stage) return;
+      stage.scrollLeft = drag.scrollLeft - (e.clientX - drag.startX);
+      stage.scrollTop = drag.scrollTop - (e.clientY - drag.startY);
+    };
+    const onMouseUp = () => {
+      dragStateRef.current = null;
+      setDragging(false);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [dragging]);
+
+  // Fullscreen wheel/pinch zoom (matches Paseo MermaidFullscreenViewer wheelActivation="always").
+  useEffect(() => {
+    if (!modalOpen || Platform.OS !== "web") return;
+    const stage = zoomStageRef.current;
+    if (!stage) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0045);
+      setZoom((prev) => clampZoom(prev * factor));
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
+  }, [modalOpen]);
+
+  const hasArchify = Boolean(result?.ok && result.svg);
+  const diagramLabel =
+    ARCHIFY_TYPE_LABELS[result?.diagramType ?? ""] ?? result?.diagramType ?? "图表";
+
+  const renderArchifyBody = (override?: { svg: string; styles?: string; scopeClass?: string }) => {
+    const svgHtml = override?.svg ?? result?.svg;
+    if (!svgHtml || !result) return null;
+    if (result.engine === "archify-chart") {
+      return (
+        <div
+          className="pp-archify-chart"
+          data-theme="light"
+          style={
+            !override && result.width
+              ? ({ "--pp-af-native-w": `${result.width}px` } as React.CSSProperties)
+              : undefined
+          }
+          dangerouslySetInnerHTML={{ __html: svgHtml }}
+        />
+      );
+    }
+    const scopeClass = override?.scopeClass ?? result.scopeClass ?? "";
+    const stylesHtml = override ? override.styles : result.styles;
+    const stageClasses = [
+      "pp-archify-stage",
+      scopeClass,
+      result.bareLanes ? "pp-af-bare-lanes" : "",
+      result.singleLane ? "pp-af-single-lane" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return (
+      <div
+        className={stageClasses}
+        data-theme="light"
+        data-preset="classic"
+        style={
+          !override && result.width
+            ? ({ "--pp-af-native-w": `${result.width}px` } as React.CSSProperties)
+            : undefined
+        }
+      >
+        {stylesHtml ? <style>{stylesHtml}</style> : null}
+        <div className="pp-archify-svg" dangerouslySetInnerHTML={{ __html: svgHtml }} />
+      </div>
+    );
+  };
+
+  // Unsupported or failed Archify diagrams fall back cleanly to Paseo's native Mermaid renderer
+  // (which brings its own identical floating ZoomableViewport icon toolbar).
+  if (!loading && !hasArchify) {
+    if (typeof PaseoHostMarkdown === "function") {
+      return (
+        <div className="pp-mermaid-card is-native">
+          <div className="pp-mermaid-native">
+            <PaseoHostMarkdown>{`\`\`\`mermaid\n${code}\n\`\`\``}</PaseoHostMarkdown>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="pp-mermaid-card is-source">
+        <pre className="pp-codepre">
+          <code>{code}</code>
+        </pre>
+      </div>
+    );
+  }
+
+  const isInlineZoomed = Math.abs(inlineZoom - 1) > 0.02;
+  const isNearFit = Math.abs(zoom - fitZoom) < 0.03;
+
+  return (
+    <>
+      <div className={`pp-mermaid-card${showSource ? " is-source" : ""}`}>
+        {hasArchify && (
+          <div className="pp-diagram-toolbar" role="toolbar" aria-label={diagramLabel}>
+            {showSource ? (
+              <button
+                type="button"
+                className="pp-diagram-icon-btn"
+                onClick={() => setShowSource(false)}
+                title="查看图表"
+                aria-label="查看图表"
+              >
+                <DiagramViewIcon />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={inlineZoom >= ZOOM_MAX}
+                  onClick={() => setInlineZoom((z) => clampZoom(z + 0.25))}
+                  title="放大"
+                  aria-label="放大"
+                >
+                  <ZoomInIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={inlineZoom <= ZOOM_MIN}
+                  onClick={() => setInlineZoom((z) => clampZoom(z - 0.25))}
+                  title="缩小"
+                  aria-label="缩小"
+                >
+                  <ZoomOutIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={!isInlineZoomed}
+                  onClick={() => setInlineZoom(1)}
+                  title="重置缩放"
+                  aria-label="重置缩放"
+                >
+                  <ScanResetIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  onClick={() => setShowSource(true)}
+                  title="查看源码"
+                  aria-label="查看源码"
+                >
+                  <CodeViewIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  onClick={() => setModalOpen(true)}
+                  title="全屏查看"
+                  aria-label="全屏查看"
+                >
+                  <MaximizeIcon />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {loading ? (
+          <div className="pp-mermaid-loading" aria-busy="true">
+            <div className="pp-skel-line" style={{ width: "42%" }} />
+            <div className="pp-skel-line" style={{ width: "76%" }} />
+            <div className="pp-skel-line" style={{ width: "58%" }} />
+          </div>
+        ) : showSource ? (
+          <pre className="pp-codepre">
+            <code>{code}</code>
+          </pre>
+        ) : (
+          <div
+            ref={inlineViewportRef}
+            className={`pp-mermaid-inline-viewport${isInlineZoomed ? " is-zoomed" : ""}${inlineDragging ? " is-dragging" : ""}`}
+            onMouseDown={(e) => {
+              if (!isInlineZoomed || e.button !== 0) return;
+              const vp = inlineViewportRef.current;
+              if (!vp) return;
+              inlineDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                scrollLeft: vp.scrollLeft,
+                scrollTop: vp.scrollTop,
+              };
+              setInlineDragging(true);
+            }}
+          >
+            {isInlineZoomed ? (
+              <div
+                className="pp-mermaid-inline-canvas"
+                style={{
+                  width: `${Math.round(nativeDims.width * inlineZoom)}px`,
+                  height: `${Math.round(nativeDims.height * inlineZoom)}px`,
+                }}
+              >
+                {renderArchifyBody()}
+              </div>
+            ) : (
+              renderArchifyBody()
+            )}
+          </div>
+        )}
+      </div>
+
+      {modalOpen && hasArchify && modalScoped && (
+        <Modal
+          visible={modalOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setModalOpen(false)}
+        >
+          <div
+            className="pp-modal-backdrop pp-mermaid-zoom-backdrop"
+            style={cssVars}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setModalOpen(false);
+            }}
+          >
+            <div
+              className="pp-mermaid-zoom-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label={diagramLabel}
+            >
+              <div className="pp-diagram-toolbar" role="toolbar" aria-label="缩放控制">
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={zoom >= ZOOM_MAX}
+                  onClick={() => applyZoom(zoom + 0.25)}
+                  title="放大 (+)"
+                  aria-label="放大"
+                >
+                  <ZoomInIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={zoom <= ZOOM_MIN}
+                  onClick={() => applyZoom(zoom - 0.25)}
+                  title="缩小 (-)"
+                  aria-label="缩小"
+                >
+                  <ZoomOutIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  disabled={isNearFit}
+                  onClick={() => {
+                    const fitted = computeFitZoom();
+                    setFitZoom(fitted);
+                    applyZoom(fitted);
+                  }}
+                  title="适应窗口 (0)"
+                  aria-label="适应窗口"
+                >
+                  <ScanResetIcon />
+                </button>
+                <button
+                  type="button"
+                  className="pp-diagram-icon-btn"
+                  onClick={() => setModalOpen(false)}
+                  title="关闭 (Esc)"
+                  aria-label="关闭"
+                >
+                  <CloseIcon />
+                </button>
+              </div>
+              <div
+                ref={zoomStageRef}
+                className={`pp-mermaid-zoom-stage${dragging ? " is-dragging" : ""}`}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  const stage = zoomStageRef.current;
+                  if (!stage) return;
+                  dragStateRef.current = {
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    scrollLeft: stage.scrollLeft,
+                    scrollTop: stage.scrollTop,
+                  };
+                  setDragging(true);
+                }}
+                onDoubleClick={() => {
+                  if (isNearFit) {
+                    applyZoom(Math.max(1.5, fitZoom * 1.4));
+                  } else {
+                    const fitted = computeFitZoom();
+                    setFitZoom(fitted);
+                    applyZoom(fitted);
+                  }
+                }}
+              >
+                <div
+                  className="pp-mermaid-zoom-canvas"
+                  style={{
+                    width: `${Math.round(nativeDims.width * zoom)}px`,
+                    height: `${Math.round(nativeDims.height * zoom)}px`,
+                  }}
+                >
+                  {renderArchifyBody(modalScoped)}
+                </div>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface RenderBlocksOptions {
+  onOpenFile?: OpenFileHandler;
+  streaming?: boolean;
+  cssVars?: React.CSSProperties;
+}
+
 function renderBlocks(
   blocks: MdBlock[],
   keyPrefix: string,
-  onOpenFile?: OpenFileHandler,
+  options: RenderBlocksOptions,
 ): React.ReactNode {
+  const { onOpenFile, streaming, cssVars } = options;
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (block.type) {
@@ -802,6 +1449,15 @@ function renderBlocks(
           </p>
         );
       case "code":
+        if (block.lang.trim().toLowerCase() === "mermaid" && !streaming) {
+          return (
+            <MermaidDiagramBlock
+              key={key}
+              code={block.code}
+              cssVars={cssVars}
+            />
+          );
+        }
         return <MarkdownCodeBlock key={key} lang={block.lang} code={block.code} />;
       case "math":
         return (
@@ -825,7 +1481,7 @@ function renderBlocks(
       case "blockquote":
         return (
           <blockquote key={key} className="pp-quote">
-            {renderBlocks(block.blocks, key, onOpenFile)}
+            {renderBlocks(block.blocks, key, options)}
           </blockquote>
         );
       case "ul":
@@ -843,7 +1499,7 @@ function renderBlocks(
                   <span>
                     {renderInlines(item.children, `${key}-i${itemIdx}`, onOpenFile)}
                     {item.subBlocks
-                      ? renderBlocks(item.subBlocks, `${key}-i${itemIdx}-sub`, onOpenFile)
+                      ? renderBlocks(item.subBlocks, `${key}-i${itemIdx}-sub`, options)
                       : null}
                   </span>
                 </li>
@@ -851,7 +1507,7 @@ function renderBlocks(
                 <li key={`${key}-i${itemIdx}`}>
                   {renderInlines(item.children, `${key}-i${itemIdx}`, onOpenFile)}
                   {item.subBlocks
-                    ? renderBlocks(item.subBlocks, `${key}-i${itemIdx}-sub`, onOpenFile)
+                    ? renderBlocks(item.subBlocks, `${key}-i${itemIdx}-sub`, options)
                     : null}
                 </li>
               ),
@@ -874,7 +1530,7 @@ function renderBlocks(
               <li key={`${key}-o${itemIdx}`}>
                 {renderInlines(item.children, `${key}-o${itemIdx}`, onOpenFile)}
                 {item.subBlocks
-                  ? renderBlocks(item.subBlocks, `${key}-o${itemIdx}-sub`, onOpenFile)
+                  ? renderBlocks(item.subBlocks, `${key}-o${itemIdx}-sub`, options)
                   : null}
               </li>
             ))}
@@ -934,10 +1590,12 @@ function renderBlocks(
 function WebMarkdownView({
   text,
   fullView = false,
+  cssVars,
   onOpenFile,
 }: {
   text: string;
   fullView?: boolean;
+  cssVars?: React.CSSProperties;
   onOpenFile?: OpenFileHandler;
 }) {
   const [expanded, setExpanded] = useState(fullView);
@@ -952,7 +1610,13 @@ function WebMarkdownView({
     }
     const el = scrollRef.current;
     if (!el) return;
-    setNeedsClamp(el.scrollHeight > 470);
+    const measure = () => setNeedsClamp(el.scrollHeight > 470);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
   }, [blocks, fullView]);
 
   return (
@@ -962,7 +1626,9 @@ function WebMarkdownView({
           ref={scrollRef}
           className={`pp-md-scroll${!fullView && !expanded ? " is-clamped" : ""}`}
         >
-          <div className="pp-md">{renderBlocks(blocks, "md", onOpenFile)}</div>
+          <div className="pp-md">
+            {renderBlocks(blocks, "md", { onOpenFile, cssVars })}
+          </div>
         </div>
         {!fullView && needsClamp && !expanded && <div className="pp-md-fade" />}
       </div>
@@ -1306,6 +1972,7 @@ export function PresentArtifactCard({
         <WebMarkdownView
           text={state.text}
           fullView={fullView}
+          cssVars={cssVars}
           onOpenFile={handleOpenFileLink}
         />
       );
@@ -1615,7 +2282,13 @@ export function LumenAssistantMessage({
             </button>
           </div>
         )}
-        <div className="pp-md">{renderBlocks(blocks, "msg", handleOpenFileLink)}</div>
+        <div className="pp-md">
+          {renderBlocks(blocks, "msg", {
+            onOpenFile: handleOpenFileLink,
+            streaming: phase === "streaming",
+            cssVars,
+          })}
+        </div>
       </div>
 
       {modalOpen && (
@@ -1667,7 +2340,12 @@ export function LumenAssistantMessage({
                 </div>
               </div>
               <div className="pp-modal-body">
-                <WebMarkdownView text={text} fullView onOpenFile={handleOpenFileLink} />
+                <WebMarkdownView
+                  text={text}
+                  fullView
+                  cssVars={cssVars}
+                  onOpenFile={handleOpenFileLink}
+                />
               </div>
             </div>
           </div>

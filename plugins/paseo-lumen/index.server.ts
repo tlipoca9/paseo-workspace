@@ -26,9 +26,15 @@ import {
   updateBtwSettings,
 } from "./server/btw-runner";
 import { snapshotForAgent, subscribeAgentSnapshot } from "./server/btw-store";
+import { renderMermaidWithArchify, shutdownArchifyWorker } from "./server/mermaid-archify";
 import { ArtifactStore, normalizeLocalPath } from "./server/present-store";
 import { createPresentArtifactTool, PRESENT_SYSTEM_PROMPT } from "./server/present-tool";
-import { inspectPathRpc, loadArtifactRpc, openArtifactRpc } from "./shared/present-contracts";
+import {
+  inspectPathRpc,
+  loadArtifactRpc,
+  openArtifactRpc,
+  renderMermaidRpc,
+} from "./shared/present-contracts";
 import { promptAssistCancelRpc, promptAssistRunRpc } from "./shared/prompt-assist-contracts";
 
 function revealWithShell(target: string, isDirectory: boolean): void {
@@ -113,6 +119,10 @@ export default function contribute(server: PluginServerContext) {
       cwd: input.cwd,
       workspaceRoot: input.workspaceRoot,
     });
+  });
+
+  server.handle(renderMermaidRpc, async (input) => {
+    return renderMermaidWithArchify(input.code);
   });
 
   server.handle(openArtifactRpc, async (input) => {
@@ -221,6 +231,7 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     removeOpenHook();
     unsubscribeSettings();
+    shutdownArchifyWorker();
     shutdownBtwRunner();
   };
 }

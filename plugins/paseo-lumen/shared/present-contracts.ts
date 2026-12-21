@@ -94,3 +94,31 @@ export const inspectPathRpc = defineRpc({
     workspaceRelativePath: z.string().nullable(),
   }),
 });
+
+export const mermaidRenderEngineSchema = z.enum([
+  "archify",
+  "archify-chart",
+  "fallback",
+]);
+export type MermaidRenderEngine = z.output<typeof mermaidRenderEngineSchema>;
+
+export const renderMermaidRpc = defineRpc({
+  name: "present.render_mermaid",
+  input: z.object({
+    code: z.string().min(1).max(65536),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    engine: mermaidRenderEngineSchema,
+    diagramType: z.string().optional(),
+    svg: z.string().optional(),
+    styles: z.string().optional(),
+    scopeClass: z.string().optional(),
+    bareLanes: z.boolean().optional(),
+    singleLane: z.boolean().optional(),
+    width: z.number().optional(),
+    height: z.number().optional(),
+    reason: z.string().optional(),
+  }),
+});
+export type RenderMermaidOutput = z.output<typeof renderMermaidRpc.output>;

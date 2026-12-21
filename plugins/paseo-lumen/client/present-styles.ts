@@ -660,6 +660,438 @@ export const PRESENT_CSS = `
   color: var(--pp-fg);
 }
 
+/* Mermaid & Archify Diagram Blocks (unified with Paseo native ZoomableViewport toolbar) */
+.pp-md .pp-mermaid-card {
+  position: relative;
+  margin: 12px 0;
+  border-radius: 10px;
+  border: 1px solid var(--pp-divider);
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.pp-md .pp-mermaid-card.is-source {
+  background: var(--pp-code-bg);
+}
+
+.pp-md .pp-mermaid-card.is-native {
+  background: var(--pp-code-bg);
+}
+
+.pp-diagram-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.pp-md .pp-mermaid-card:hover .pp-diagram-toolbar,
+.pp-md .pp-mermaid-card:focus-within .pp-diagram-toolbar,
+.pp-mermaid-zoom-sheet .pp-diagram-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pp-diagram-icon-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.92);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.pp-diagram-icon-btn:hover:not(:disabled) {
+  background: #eef2f6;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+.pp-diagram-icon-btn:focus-visible {
+  outline: 2px solid var(--pp-accent);
+  outline-offset: -2px;
+}
+
+.pp-diagram-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.pp-md .pp-mermaid-card.is-source .pp-diagram-icon-btn {
+  background: var(--pp-header-bg);
+  border-color: var(--pp-border);
+  color: var(--pp-fg-muted);
+  box-shadow: none;
+}
+
+.pp-md .pp-mermaid-card.is-source .pp-diagram-icon-btn:hover:not(:disabled) {
+  background: var(--pp-hover-bg);
+  color: var(--pp-fg);
+}
+
+.pp-mermaid-inline-viewport {
+  overflow: auto;
+  max-height: 520px;
+  display: flex;
+  background: #ffffff;
+}
+
+.pp-mermaid-inline-viewport.is-zoomed {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pp-mermaid-inline-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.pp-mermaid-inline-viewport .pp-archify-stage,
+.pp-mermaid-inline-viewport .pp-archify-chart {
+  width: 100%;
+}
+
+.pp-mermaid-inline-canvas {
+  margin: auto;
+  flex-shrink: 0;
+  padding: 20px 22px;
+  box-sizing: content-box;
+}
+
+.pp-mermaid-inline-canvas .pp-archify-stage,
+.pp-mermaid-inline-canvas .pp-archify-chart {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: visible;
+  display: block;
+}
+
+.pp-mermaid-inline-canvas .pp-archify-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pp-mermaid-inline-canvas .pp-archify-stage .pp-archify-svg > svg,
+.pp-mermaid-inline-canvas .pp-archify-chart > svg {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  display: block;
+}
+
+.pp-archify-stage {
+  padding: 20px 22px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  background: #ffffff;
+  --bg: #ffffff;
+  --mask: #ffffff;
+  --panel: #ffffff;
+  --panel-border: #e5e7eb;
+  --grid: #e9edf2;
+  --canvas-dot: transparent;
+  --lane-fill: rgba(248, 250, 252, 0.65);
+  --lane-stroke: #cbd5e1;
+  --text: #111827;
+  --text-muted: #5b6474;
+  --text-dim: #9aa3b2;
+  --text-heading: #334155;
+  --arrow: #64748b;
+  --arrow-emphasis: #059669;
+  --arrow-security: #b43b57;
+  --arrow-dashed: #6d4fc2;
+  --edge-label: #5b6474;
+  --sigil-fill-mix: 10%;
+  --sigil-stroke-mix: 86%;
+  --frontend-stroke: #0891b2;
+  --backend-stroke: #059669;
+  --database-stroke: #7c3aed;
+  --cloud-stroke: #d97706;
+  --security-stroke: #e11d48;
+  --messagebus-stroke: #ea580c;
+  --external-stroke: #64748b;
+  --frontend-card-fill: #eaf6f8;
+  --backend-card-fill: #eaf6f2;
+  --database-card-fill: #f4eefd;
+  --cloud-card-fill: #fcf3ea;
+  --security-card-fill: #fcecef;
+  --messagebus-card-fill: #fdf1ea;
+  --external-card-fill: #f2f3f5;
+  --frontend-fill: rgba(34, 211, 238, 0.15);
+  --backend-fill: rgba(52, 211, 153, 0.18);
+  --database-fill: rgba(167, 139, 250, 0.2);
+  --cloud-fill: rgba(251, 191, 36, 0.18);
+  --security-fill: rgba(251, 113, 133, 0.15);
+  --messagebus-fill: rgba(251, 146, 60, 0.15);
+  --external-fill: rgba(148, 163, 184, 0.18);
+}
+
+.pp-archify-svg {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
+.pp-archify-stage .pp-archify-svg > svg {
+  display: block;
+  width: min(100%, var(--pp-af-native-w, 960px));
+  max-width: none;
+  height: auto;
+  margin-inline: auto;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", monospace;
+}
+
+.pp-archify-stage .pp-archify-svg > svg > rect[fill^="url("] {
+  display: none;
+}
+
+/* Exact RFC classic light styling across architecture, workflow, sequence, and lifecycle */
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] .c-region {
+  fill: rgba(217, 119, 6, 0.03);
+  stroke: #d1ae85;
+  stroke-dasharray: none;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] .c-security-group {
+  fill: rgba(225, 29, 72, 0.03);
+  stroke: #d86a88;
+  stroke-dasharray: 4 3;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-graph-role="structural-frame-label-mask"] {
+  rx: 5px;
+  fill: #fbf1e6;
+  stroke: #f1cba0;
+  stroke-width: 0.8px;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-composition-frame-kind="security-group"] > [data-graph-role="structural-frame-label-mask"] {
+  fill: #fcebef;
+  stroke: #f4aebd;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect {
+  rx: 10px;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask) {
+  stroke-width: 1.25px;
+  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.045)) drop-shadow(0 6px 14px rgba(15, 23, 42, 0.055));
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-frontend { fill: #eaf6f8; stroke: #5eafc7; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-backend { fill: #eaf6f2; stroke: #5cb29e; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-database { fill: #f4eefd; stroke: #9f7ee8; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-cloud { fill: #fcf3ea; stroke: #d3a066; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-security { fill: #fcecef; stroke: #d76e8b; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-messagebus { fill: #fdf1ea; stroke: #dc8f6a; }
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] [data-node-id] > rect:not(.c-mask).c-external { fill: #f2f3f5; stroke: #919fb1; }
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] g[data-edge-from] > rect.c-mask {
+  rx: 6px;
+  fill: #ffffff;
+  stroke: none;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] g[data-edge-from] > rect[data-loopback-pill] {
+  rx: 10px;
+  fill: #ffffff;
+  stroke: #d5dbe4;
+  stroke-width: 1px;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] g[data-edge-from] > rect[data-loopback-pill="dashed"] {
+  fill: #faf8ff;
+  stroke: #d8ccf4;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] g[data-edge-from] > rect[data-loopback-pill="security"] {
+  fill: #fff8f9;
+  stroke: #f0b8c5;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] g[data-edge-from] > rect[data-loopback-pill="emphasis"] {
+  fill: #f4fbf8;
+  stroke: #a7e0cc;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] .c-lane-wash {
+  fill: rgba(17, 24, 39, 0.026);
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-preset="classic"] .c-lane-rule {
+  stroke: #e5e7eb;
+  opacity: 1;
+}
+
+.pp-archify-stage .pp-archify-svg .c-lane {
+  stroke-dasharray: none;
+}
+
+.pp-archify-stage .pp-archify-svg svg[data-motion-choreography="sequence"] [data-edge-from] text {
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 3.5px;
+  stroke-linejoin: round;
+}
+
+.pp-af-bare-lanes rect[data-composition-frame-kind="lane"],
+.pp-af-bare-lanes rect[data-composition-frame-kind="lane"] + text {
+  display: none;
+}
+
+.pp-af-single-lane .phase-rule,
+.pp-af-single-lane .phase-chip,
+.pp-af-single-lane .phase-chip + text {
+  transform: translateY(30px);
+}
+
+.pp-archify-chart {
+  padding: 20px 22px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  background: #ffffff;
+  --pele-font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Inter", system-ui, sans-serif;
+  --pele-font-mono: var(--pp-font-mono);
+  --pele-title-weight: 600;
+  --pele-bg: #ffffff;
+  --pele-fg: #0f172a;
+  --pele-muted: #475569;
+  --pele-line: #e2e8f0;
+  --pele-surface: #ffffff;
+  --pele-surface-alt: #f8fafc;
+  --pele-border: #cbd5e1;
+  --pele-accent: #0052d9;
+  --pele-series-1: #0052d9;
+  --pele-series-2: #0e7490;
+  --pele-series-3: #047857;
+  --pele-series-4: #d97706;
+  --pele-series-5: #dc2626;
+  --pele-series-6: #7c3aed;
+  --pele-series-7: #475569;
+  --pele-series-8: #0284c7;
+}
+
+.pp-archify-chart .pele-slice-labels {
+  fill: #ffffff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.pp-archify-chart > svg {
+  display: block;
+  width: min(100%, var(--pp-af-native-w, 720px));
+  height: auto;
+  margin-inline: auto;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Inter", system-ui, sans-serif;
+}
+
+.pp-mermaid-native {
+  padding: 12px 14px;
+  background: var(--pp-code-bg);
+}
+
+.pp-mermaid-loading {
+  padding: 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #ffffff;
+}
+
+/* Fullscreen Lightbox Diagram Viewer (frameless white canvas + Paseo-native floating icon toolbar) */
+.pp-mermaid-zoom-backdrop {
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.pp-mermaid-zoom-sheet {
+  position: relative;
+  width: min(1360px, 94vw);
+  height: min(90vh, 940px);
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pp-mermaid-zoom-sheet .pp-diagram-toolbar {
+  top: 12px;
+  right: 12px;
+}
+
+.pp-mermaid-zoom-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #ffffff;
+  display: flex;
+  position: relative;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pp-mermaid-zoom-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.pp-mermaid-zoom-canvas {
+  margin: auto;
+  flex-shrink: 0;
+  padding: 36px 44px;
+  box-sizing: content-box;
+}
+
+.pp-mermaid-zoom-canvas .pp-archify-stage,
+.pp-mermaid-zoom-canvas .pp-archify-chart {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: visible;
+  display: block;
+}
+
+.pp-mermaid-zoom-canvas .pp-archify-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pp-mermaid-zoom-canvas .pp-archify-stage .pp-archify-svg > svg,
+.pp-mermaid-zoom-canvas .pp-archify-chart > svg {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  display: block;
+}
+
 /* LaTeX math (KaTeX MathML output) */
 .pp-md .pp-math-block {
   margin: 10px 0 12px;
