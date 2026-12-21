@@ -5,21 +5,63 @@ import type {
   BtwSnapshot,
   BtwThinkingOption,
   BtwTurn,
-} from "../shared/btw-contracts";
+} from "../shared/btw-contracts.ts";
 import {
   formatBtwThinkingLabel,
   pickFastThinkingOptionFromList,
   resolveBtwThinkingOption,
-} from "../shared/btw-thinking";
-import { getSharedLumenAnimationGate } from "./animation-gate";
-import { renderBtwMarkdown } from "./btw-markdown";
+} from "../shared/btw-thinking.ts";
+import { getSharedLumenAnimationGate } from "./animation-gate.ts";
+import { renderBtwMarkdown } from "./btw-markdown.ts";
 import {
   GEMINI_BLINK_CLOSED_URI,
   GEMINI_BLINK_HALF_URI,
   GEMINI_BLINK_OPEN_URI,
   GEMINI_IDLE_STAR_URI,
-} from "./mascot-assets";
-import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme";
+} from "./mascot-assets.ts";
+import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme.ts";
+
+export const BTW_OVERLAY_COPY = {
+  dialogLabel: "顺便问一句",
+  badge: "顺便问一句",
+  clearTitle: "清空对话",
+  minimizeTitle: "收起 (Esc)",
+  closeTitle: "关闭",
+  emptyTitle: "顺便问一句，不打断主对话",
+  emptyBody: "会自动参考当前会话上下文；随时切换模式、模型或思考强度也不会丢失这里的对话。",
+  placeholderDefault: "顺便问一句，或快速查一下…",
+  placeholderQuote: "针对选中内容继续提问，或直接回车解释…",
+  placeholderFollowUp: "继续追问…",
+  askAction: "提问",
+  sendAction: "发送",
+  stopAction: "停止",
+  copyAction: "复制",
+  copiedAction: "已复制",
+  insertAction: "插入输入框",
+  insertTitle: "将这段回复插入主输入框",
+  thinkingFallback: "正在思考…",
+  streamingFallback: "正在回复…",
+  canceledStatus: "已取消",
+  removeQuoteTitle: "移除引用片段",
+  modePickerTitle: "选择执行模式",
+  modelPickerTitle: "选择模型",
+  thinkingPickerTitle: "选择思考强度",
+  followMain: "跟随主会话",
+  chatOnly: "纯对话",
+  followMainModeDesc: "自动匹配主会话当前的执行模式",
+  chatOnlyModeDesc: "仅基于当前对话上下文纯文字回复（不调用工具，响应最快）",
+  loadingModes: "正在加载可用模式…",
+  providerModesSuffix: "可用模式",
+  modelFilterPlaceholder: "搜索提供商或模型…",
+  loadingModels: "正在加载可用模型…",
+  noMatchingModels: "未找到匹配的模型",
+  loadingThinking: "正在加载思考强度…",
+  noThinkingOptions: "当前模型没有可调思考强度",
+  fastThinkingPrefix: "快速",
+  fastThinkingDesc: "使用最低思考开销，响应更轻快",
+  followMainThinkingDesc: "与主会话当前的思考强度保持一致",
+  thinkingEffortGroup: "思考强度",
+} as const;
 
 export interface BtwOverlayCallbacks {
   onSubmit(question: string, mode: BtwMode, targetOverride: string, thinkingOptionId: string): void;
@@ -58,15 +100,6 @@ export interface BtwOverlayViewState {
 
 const ROOT_ID = "paseo-lumen-btw-root";
 
-function formatElapsed(ms: number): string {
-  const sec = Math.max(0, ms) / 1000;
-  if (sec < 10) return `${sec.toFixed(1)}s`;
-  if (sec < 60) return `${Math.round(sec)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${mins}m ${rem}s`;
-}
-
 function shortModelName(model?: string | null): string {
   if (!model) return "default";
   const slash = model.lastIndexOf("/");
@@ -75,14 +108,34 @@ function shortModelName(model?: string | null): string {
 }
 
 function humanizeModeId(id: string): string {
-  if (!id) return "Follow main";
+  if (!id) return BTW_OVERLAY_COPY.followMain;
   const lower = id.toLowerCase();
-  if (lower === "chat-only" || lower === "fast") return "Chat only";
+  if (lower === "chat-only" || lower === "fast") return BTW_OVERLAY_COPY.chatOnly;
   if (lower === "inspect" || lower === "plan") return "Plan";
   if (lower === "full-access") return "Full access";
   if (lower === "accept-edits") return "Accept edits";
   if (lower === "auto-review") return "Auto-review";
   return id.charAt(0).toUpperCase() + id.slice(1);
+}
+
+/**
+ * Formats concise turn metadata (status, model/provider, thinking effort, and mode)
+ * for the /btw footer.
+ */
+export function formatBtwTurnMeta(
+  turn: Pick<BtwTurn, "status" | "model" | "provider" | "thinkingLabel" | "modeLabel" | "mode">,
+): string {
+  const parts: string[] = [];
+  if (turn.status === "canceled") parts.push(BTW_OVERLAY_COPY.canceledStatus);
+  if (turn.model) {
+    parts.push(shortModelName(turn.model));
+  } else if (turn.provider) {
+    parts.push(turn.provider);
+  }
+  if (turn.thinkingLabel) parts.push(turn.thinkingLabel);
+  const modeText = turn.modeLabel || humanizeModeId(turn.mode);
+  if (modeText) parts.push(modeText);
+  return parts.join(" · ");
 }
 
 function modeTierFor(modeId: string, option?: BtwModeOption): "dangerous" | "safe" | "normal" {
@@ -145,36 +198,24 @@ function applyThemeVars(root: HTMLElement, tokens: LumenTokens): void {
   s.setProperty("--lumen-btw-star-rose", tokens.starRose);
   s.setProperty("--lumen-btw-bg", tokens.surface0);
   s.setProperty("--lumen-btw-popover-bg", tokens.surface1);
-  s.setProperty(
-    "--lumen-btw-header-bg",
-    tokens.isDark ? "rgba(255, 255, 255, 0.025)" : "rgba(36, 28, 58, 0.025)",
-  );
+  s.setProperty("--lumen-btw-header-bg", tokens.surface1);
   s.setProperty("--lumen-btw-input-bg", tokens.surfaceCode);
-  s.setProperty(
-    "--lumen-btw-seg-bg",
-    tokens.isDark ? "rgba(255, 255, 255, 0.04)" : "rgba(36, 28, 58, 0.04)",
-  );
+  s.setProperty("--lumen-btw-seg-bg", tokens.surface2);
   s.setProperty("--lumen-btw-code-bg", tokens.surfaceCode);
-  s.setProperty("--lumen-btw-border", tokens.geminiBorder);
+  s.setProperty("--lumen-btw-border", tokens.border);
   s.setProperty("--lumen-btw-divider", tokens.borderSubtle);
-  s.setProperty(
-    "--lumen-btw-hover",
-    tokens.isDark ? "rgba(255, 255, 255, 0.07)" : "rgba(36, 28, 58, 0.06)",
-  );
-  s.setProperty("--lumen-btw-pill-bg", tokens.geminiSurface);
-  s.setProperty("--lumen-btw-pill-border", tokens.geminiBorder);
-  s.setProperty(
-    "--lumen-btw-rail",
-    tokens.isDark ? "rgba(183, 156, 255, 0.42)" : "rgba(120, 88, 228, 0.30)",
-  );
+  s.setProperty("--lumen-btw-hover", tokens.surface2);
+  s.setProperty("--lumen-btw-pill-bg", tokens.accentBg);
+  s.setProperty("--lumen-btw-pill-border", tokens.accentBorder);
+  s.setProperty("--lumen-btw-rail", tokens.geminiRail);
   s.setProperty("--lumen-btw-danger", tokens.danger);
   s.setProperty("--lumen-btw-danger-bg", tokens.dangerBg);
   s.setProperty("--lumen-btw-danger-border", tokens.dangerBorder);
   s.setProperty(
     "--lumen-btw-shadow",
     tokens.isDark
-      ? "0 18px 46px rgba(8, 6, 18, 0.58), 0 0 0 1px rgba(183, 156, 255, 0.16)"
-      : "0 14px 36px rgba(36, 28, 58, 0.14), 0 0 0 1px rgba(120, 88, 228, 0.12)",
+      ? "0 16px 40px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32)"
+      : "0 14px 34px rgba(33, 31, 28, 0.12), 0 1px 3px rgba(33, 31, 28, 0.08)",
   );
 }
 
@@ -208,11 +249,8 @@ export class LumenBtwOverlay {
   private rafAnchor: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private observedComposer: Element | null = null;
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
   private unsubTheme: (() => void) | null = null;
   private unsubAnimationGate: (() => void) | null = null;
-  private unsubHostMotion: (() => void) | null = null;
-  private isDormant = false;
   private state: BtwOverlayViewState = {
     visible: false,
     agentLabel: "",
@@ -299,14 +337,14 @@ export class LumenBtwOverlay {
         ? matched.label
         : mainMode
           ? humanizeModeId(mainMode)
-          : "Follow main";
+          : BTW_OVERLAY_COPY.followMain;
       return {
         label,
         tier: modeTierFor(mainMode || "auto", matched),
       };
     }
     if (current.toLowerCase() === "chat-only" || current.toLowerCase() === "fast") {
-      return { label: "Chat only", tier: "safe" };
+      return { label: BTW_OVERLAY_COPY.chatOnly, tier: "safe" };
     }
     const matched = modes.find((m) => m.id.toLowerCase() === current.toLowerCase());
     return {
@@ -333,9 +371,9 @@ export class LumenBtwOverlay {
     card.className = "lumen-btw-card";
     card.dataset.lumenAnimating = "false";
     card.setAttribute("role", "dialog");
-    card.setAttribute("aria-label", "Lumen side thread (/btw)");
+    card.setAttribute("aria-label", BTW_OVERLAY_COPY.dialogLabel);
 
-    // Minimal header: mascot + btw badge on left, clear/minimize/close on right
+    // Minimal header: mascot + title on left, clear/minimize/close on right
     const header = document.createElement("div");
     header.className = "lumen-btw-header";
 
@@ -350,7 +388,7 @@ export class LumenBtwOverlay {
 
     const badge = document.createElement("span");
     badge.className = "lumen-btw-badge";
-    badge.textContent = "btw";
+    badge.textContent = BTW_OVERLAY_COPY.badge;
 
     headerLeft.append(mascot, badge);
 
@@ -360,21 +398,21 @@ export class LumenBtwOverlay {
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "lumen-btw-icon-btn";
-    clearBtn.title = "Clear /btw thread";
+    clearBtn.title = BTW_OVERLAY_COPY.clearTitle;
     clearBtn.textContent = "⌫";
     clearBtn.addEventListener("click", () => this.callbacks.onClear());
 
     const minBtn = document.createElement("button");
     minBtn.type = "button";
     minBtn.className = "lumen-btw-icon-btn";
-    minBtn.title = "Minimize to composer pill (Esc)";
+    minBtn.title = BTW_OVERLAY_COPY.minimizeTitle;
     minBtn.textContent = "−";
     minBtn.addEventListener("click", () => this.callbacks.onMinimize());
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "lumen-btw-icon-btn";
-    closeBtn.title = "Hide /btw (keeps warm cache)";
+    closeBtn.title = BTW_OVERLAY_COPY.closeTitle;
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", () => this.callbacks.onClose());
 
@@ -399,7 +437,7 @@ export class LumenBtwOverlay {
     const modelPopoverSearch = document.createElement("input");
     modelPopoverSearch.type = "text";
     modelPopoverSearch.className = "lumen-btw-popover-search";
-    modelPopoverSearch.placeholder = "Filter provider or model…";
+    modelPopoverSearch.placeholder = BTW_OVERLAY_COPY.modelFilterPlaceholder;
     modelPopoverSearch.addEventListener("input", () => {
       this.modelQuery = modelPopoverSearch.value;
       this.renderModelList();
@@ -436,9 +474,9 @@ export class LumenBtwOverlay {
         const payload = copyBtn.getAttribute("data-lumen-copy") ?? "";
         copyText(payload);
         const orig = copyBtn.textContent;
-        copyBtn.textContent = "Copied";
+        copyBtn.textContent = BTW_OVERLAY_COPY.copiedAction;
         setTimeout(() => {
-          if (copyBtn.isConnected) copyBtn.textContent = orig ?? "Copy";
+          if (copyBtn.isConnected) copyBtn.textContent = orig ?? BTW_OVERLAY_COPY.copyAction;
         }, 1400);
       }
     });
@@ -458,7 +496,7 @@ export class LumenBtwOverlay {
     const quoteClear = document.createElement("button");
     quoteClear.type = "button";
     quoteClear.className = "lumen-btw-quote-clear";
-    quoteClear.title = "Remove quoted snippet";
+    quoteClear.title = BTW_OVERLAY_COPY.removeQuoteTitle;
     quoteClear.textContent = "×";
     quoteClear.addEventListener("click", () => this.callbacks.onClearQuote());
     quoteBar.append(quoteMark, quoteText, quoteClear);
@@ -469,7 +507,7 @@ export class LumenBtwOverlay {
     const textarea = document.createElement("textarea");
     textarea.className = "lumen-btw-textarea";
     textarea.rows = 1;
-    textarea.placeholder = "Ask a side question or run a quick command…";
+    textarea.placeholder = BTW_OVERLAY_COPY.placeholderDefault;
     textarea.addEventListener("input", () => {
       this.autoSizeTextarea();
       this.syncSendButton();
@@ -503,12 +541,12 @@ export class LumenBtwOverlay {
     modeBtn.type = "button";
     modeBtn.className = "lumen-btw-picker-btn";
     modeBtn.setAttribute("aria-expanded", "false");
-    modeBtn.title = "Choose execution mode (same modes as the main composer)";
+    modeBtn.title = BTW_OVERLAY_COPY.modePickerTitle;
     const modeDot = document.createElement("span");
     modeDot.className = "lumen-btw-mode-dot";
     const modeLabel = document.createElement("span");
     modeLabel.className = "lumen-btw-picker-label";
-    modeLabel.textContent = "Follow main";
+    modeLabel.textContent = BTW_OVERLAY_COPY.followMain;
     const modeCaret = document.createElement("span");
     modeCaret.textContent = "▾";
     modeCaret.style.opacity = "0.7";
@@ -523,10 +561,10 @@ export class LumenBtwOverlay {
     modelBtn.type = "button";
     modelBtn.className = "lumen-btw-picker-btn";
     modelBtn.setAttribute("aria-expanded", "false");
-    modelBtn.title = "Choose provider & model for /btw";
+    modelBtn.title = BTW_OVERLAY_COPY.modelPickerTitle;
     const modelLabel = document.createElement("span");
     modelLabel.className = "lumen-btw-picker-label";
-    modelLabel.textContent = "Follow main";
+    modelLabel.textContent = BTW_OVERLAY_COPY.followMain;
     const modelCaret = document.createElement("span");
     modelCaret.textContent = "▾";
     modelCaret.style.opacity = "0.7";
@@ -541,7 +579,7 @@ export class LumenBtwOverlay {
     thinkingBtn.type = "button";
     thinkingBtn.className = "lumen-btw-picker-btn";
     thinkingBtn.setAttribute("aria-expanded", "false");
-    thinkingBtn.title = "Choose thinking effort for /btw";
+    thinkingBtn.title = BTW_OVERLAY_COPY.thinkingPickerTitle;
     thinkingBtn.style.display = "none";
     const thinkingGlyph = document.createElement("span");
     thinkingGlyph.className = "lumen-btw-thinking-glyph";
@@ -564,7 +602,7 @@ export class LumenBtwOverlay {
     const sendBtn = document.createElement("button");
     sendBtn.type = "button";
     sendBtn.className = "lumen-btw-send-btn";
-    sendBtn.textContent = "Ask";
+    sendBtn.textContent = BTW_OVERLAY_COPY.askAction;
     sendBtn.addEventListener("click", () => {
       if (this.isRunning() && !this.textarea?.value.trim() && !this.state.quotedText) {
         this.callbacks.onCancel();
@@ -833,23 +871,25 @@ export class LumenBtwOverlay {
     const mainModeHint = this.state.mainModeId ? humanizeModeId(this.state.mainModeId) : "";
     addOption({
       id: "",
-      label: mainModeHint ? `✦ Follow main (${mainModeHint})` : "✦ Follow main session",
-      desc: "Match the main agent's active mode automatically",
+      label: mainModeHint
+        ? `✦ ${BTW_OVERLAY_COPY.followMain} (${mainModeHint})`
+        : `✦ ${BTW_OVERLAY_COPY.followMain}`,
+      desc: BTW_OVERLAY_COPY.followMainModeDesc,
     });
 
     const hasAsk = providerModes.some((m) => m.id.toLowerCase() === "ask");
     if (!hasAsk) {
       addOption({
         id: "chat-only",
-        label: "Chat only",
-        desc: "Text-only from conversation context (no tools, fastest)",
+        label: BTW_OVERLAY_COPY.chatOnly,
+        desc: BTW_OVERLAY_COPY.chatOnlyModeDesc,
       });
     }
 
     if (this.state.catalogLoading && providerModes.length === 0) {
       const loading = document.createElement("div");
       loading.className = "lumen-btw-popover-group";
-      loading.textContent = "Loading provider modes…";
+      loading.textContent = BTW_OVERLAY_COPY.loadingModes;
       list.append(loading);
       return;
     }
@@ -857,7 +897,7 @@ export class LumenBtwOverlay {
     if (providerModes.length > 0) {
       const heading = document.createElement("div");
       heading.className = "lumen-btw-popover-group";
-      heading.textContent = `${provider} modes`;
+      heading.textContent = `${provider} ${BTW_OVERLAY_COPY.providerModesSuffix}`;
       list.append(heading);
       for (const mode of providerModes) {
         addOption({ id: mode.id, label: mode.label, desc: mode.description });
@@ -873,14 +913,14 @@ export class LumenBtwOverlay {
     const q = this.modelQuery.trim().toLowerCase();
     const followSelected = !this.state.targetOverride;
 
-    if (!q || "follow main agent".includes(q)) {
+    if (!q || "follow main agent".includes(q) || BTW_OVERLAY_COPY.followMain.includes(q)) {
       const followBtn = document.createElement("button");
       followBtn.type = "button";
       followBtn.className = "lumen-btw-popover-item";
       followBtn.dataset.selected = String(followSelected);
       const mainHint = this.state.mainModel
-        ? `Follow main (${shortModelName(this.state.mainModel)})`
-        : "Follow main agent";
+        ? `${BTW_OVERLAY_COPY.followMain} (${shortModelName(this.state.mainModel)})`
+        : BTW_OVERLAY_COPY.followMain;
       followBtn.innerHTML = `<span>✦ ${mainHint}</span><span>${followSelected ? "✓" : ""}</span>`;
       followBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -894,7 +934,7 @@ export class LumenBtwOverlay {
     if (this.state.catalogLoading && this.state.models.length === 0) {
       const loading = document.createElement("div");
       loading.className = "lumen-btw-popover-group";
-      loading.textContent = "Loading available models…";
+      loading.textContent = BTW_OVERLAY_COPY.loadingModels;
       list.append(loading);
       return;
     }
@@ -922,7 +962,7 @@ export class LumenBtwOverlay {
     if (byProvider.size === 0) {
       const empty = document.createElement("div");
       empty.className = "lumen-btw-popover-group";
-      empty.textContent = "No matching models";
+      empty.textContent = BTW_OVERLAY_COPY.noMatchingModels;
       list.append(empty);
       return;
     }
@@ -971,7 +1011,7 @@ export class LumenBtwOverlay {
     if (this.state.catalogLoading && options.length === 0) {
       const loading = document.createElement("div");
       loading.className = "lumen-btw-popover-group";
-      loading.textContent = "Loading thinking options…";
+      loading.textContent = BTW_OVERLAY_COPY.loadingThinking;
       list.append(loading);
       return;
     }
@@ -979,7 +1019,7 @@ export class LumenBtwOverlay {
     if (options.length === 0) {
       const empty = document.createElement("div");
       empty.className = "lumen-btw-popover-group";
-      empty.textContent = "Model has no thinking options";
+      empty.textContent = BTW_OVERLAY_COPY.noThinkingOptions;
       list.append(empty);
       return;
     }
@@ -1025,8 +1065,8 @@ export class LumenBtwOverlay {
     const fastLabel = fastOpt ? formatBtwThinkingLabel(fastOpt) : "Low";
     addOption({
       id: "",
-      label: `✦ Fast (${fastLabel})`,
-      desc: "Lowest thinking effort for snappy /btw answers",
+      label: `✦ ${BTW_OVERLAY_COPY.fastThinkingPrefix} (${fastLabel})`,
+      desc: BTW_OVERLAY_COPY.fastThinkingDesc,
     });
 
     const mainThinking = this.state.mainThinkingOptionId?.trim() ?? "";
@@ -1036,14 +1076,14 @@ export class LumenBtwOverlay {
     if (matchedMain) {
       addOption({
         id: "follow",
-        label: `✦ Follow main (${formatBtwThinkingLabel(matchedMain)})`,
-        desc: "Match the main agent's active thinking level",
+        label: `✦ ${BTW_OVERLAY_COPY.followMain} (${formatBtwThinkingLabel(matchedMain)})`,
+        desc: BTW_OVERLAY_COPY.followMainThinkingDesc,
       });
     }
 
     const heading = document.createElement("div");
     heading.className = "lumen-btw-popover-group";
-    heading.textContent = "Thinking effort";
+    heading.textContent = BTW_OVERLAY_COPY.thinkingEffortGroup;
     list.append(heading);
 
     for (const opt of options) {
@@ -1114,10 +1154,12 @@ export class LumenBtwOverlay {
     const running = this.isRunning();
     const hasDraft = Boolean(this.textarea?.value.trim() || this.state.quotedText.trim());
     if (running && !hasDraft) {
-      this.sendBtn.textContent = "Stop";
+      this.sendBtn.textContent = BTW_OVERLAY_COPY.stopAction;
       this.sendBtn.disabled = false;
     } else {
-      this.sendBtn.textContent = this.state.snapshot?.turns.length ? "Send" : "Ask";
+      this.sendBtn.textContent = this.state.snapshot?.turns.length
+        ? BTW_OVERLAY_COPY.sendAction
+        : BTW_OVERLAY_COPY.askAction;
       this.sendBtn.disabled = !hasDraft;
     }
   }
@@ -1132,61 +1174,21 @@ export class LumenBtwOverlay {
     }
   }
 
-  private refreshElapsedLabels(): void {
-    if (!this.bodyEl || !this.state.visible) return;
-    const nodes = this.bodyEl.querySelectorAll<HTMLElement>("[data-lumen-started]");
-    const now = Date.now();
-    for (const node of nodes) {
-      const started = Number(node.dataset.lumenStarted);
-      if (Number.isFinite(started)) {
-        node.textContent = formatElapsed(now - started);
-      }
-    }
-  }
-
-  private syncTickTimer(shouldTick: boolean): void {
-    if (shouldTick && !this.tickTimer) {
-      this.tickTimer = setInterval(() => {
-        if (!this.bodyEl || !this.state.visible || this.isDormant) return;
-        this.refreshElapsedLabels();
-      }, 200);
-    } else if (!shouldTick && this.tickTimer) {
-      clearInterval(this.tickTimer);
-      this.tickTimer = null;
-    }
-  }
-
   private syncAnimationGate(running: boolean): void {
     if (this.state.visible && running && this.card) {
       const gate = getSharedLumenAnimationGate();
-      if (!this.unsubHostMotion) {
-        this.isDormant = gate.getHostMotionState().isDormant;
-        this.unsubHostMotion = gate.subscribeHostMotion((hostState) => {
-          this.isDormant = hostState.isDormant;
-          const active = this.state.visible && this.isRunning();
-          this.syncTickTimer(active && !this.isDormant);
-          if (active && !this.isDormant) {
-            this.refreshElapsedLabels();
-          }
-        });
-      }
       if (!this.unsubAnimationGate) {
         this.applyAnimatingAttr(gate.isTargetAnimating(this.card));
         this.unsubAnimationGate = gate.subscribeRunningTarget(this.card, (shouldAnimate) => {
           this.applyAnimatingAttr(shouldAnimate);
         });
       }
-      this.syncTickTimer(!this.isDormant);
       return;
     }
 
     this.unsubAnimationGate?.();
     this.unsubAnimationGate = null;
-    this.unsubHostMotion?.();
-    this.unsubHostMotion = null;
-    this.isDormant = false;
     this.applyAnimatingAttr(false);
-    this.syncTickTimer(false);
   }
 
   private renderTurnNode(turn: BtwTurn): HTMLDivElement {
@@ -1227,19 +1229,17 @@ export class LumenBtwOverlay {
       const dot = document.createElement("span");
       dot.className = "lumen-btw-activity-dot";
       const text = document.createElement("span");
-      text.textContent = turn.activity || (turn.answer ? "Streaming…" : "Thinking…");
-      const elapsed = document.createElement("span");
-      elapsed.className = "lumen-btw-meta";
-      elapsed.dataset.lumenStarted = String(turn.startedAt);
-      elapsed.textContent = formatElapsed(Date.now() - turn.startedAt);
+      text.textContent =
+        turn.activity ||
+        (turn.answer ? BTW_OVERLAY_COPY.streamingFallback : BTW_OVERLAY_COPY.thinkingFallback);
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.className = "lumen-btw-action-btn";
       stopBtn.dataset.tone = "danger";
-      stopBtn.textContent = "Stop";
+      stopBtn.textContent = BTW_OVERLAY_COPY.stopAction;
       stopBtn.style.marginLeft = "auto";
       stopBtn.addEventListener("click", () => this.callbacks.onCancel());
-      act.append(dot, text, elapsed, stopBtn);
+      act.append(dot, text, stopBtn);
       wrap.append(act);
     }
 
@@ -1261,12 +1261,12 @@ export class LumenBtwOverlay {
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "lumen-btw-action-btn";
-        copyBtn.textContent = "Copy";
+        copyBtn.textContent = BTW_OVERLAY_COPY.copyAction;
         copyBtn.addEventListener("click", () => {
           copyText(turn.answer);
-          copyBtn.textContent = "Copied";
+          copyBtn.textContent = BTW_OVERLAY_COPY.copiedAction;
           setTimeout(() => {
-            if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+            if (copyBtn.isConnected) copyBtn.textContent = BTW_OVERLAY_COPY.copyAction;
           }, 1400);
         });
 
@@ -1274,8 +1274,8 @@ export class LumenBtwOverlay {
         insertBtn.type = "button";
         insertBtn.className = "lumen-btw-action-btn";
         insertBtn.dataset.tone = "primary";
-        insertBtn.title = "Insert this answer into the main agent composer";
-        insertBtn.textContent = "Insert into composer";
+        insertBtn.title = BTW_OVERLAY_COPY.insertTitle;
+        insertBtn.textContent = BTW_OVERLAY_COPY.insertAction;
         insertBtn.addEventListener("click", () => this.callbacks.onInsert(turn.answer));
 
         group.append(copyBtn, insertBtn);
@@ -1283,19 +1283,7 @@ export class LumenBtwOverlay {
 
       const meta = document.createElement("span");
       meta.className = "lumen-btw-meta";
-      const parts: string[] = [];
-      if (turn.status === "canceled") parts.push("Canceled");
-      if (turn.elapsedMs !== null) parts.push(formatElapsed(turn.elapsedMs));
-      if (turn.cacheState) parts.push(turn.cacheState);
-      if (turn.model) {
-        parts.push(shortModelName(turn.model));
-      } else if (turn.provider) {
-        parts.push(turn.provider);
-      }
-      if (turn.thinkingLabel) parts.push(turn.thinkingLabel);
-      const modeText = turn.modeLabel || humanizeModeId(turn.mode);
-      if (modeText) parts.push(modeText);
-      meta.textContent = parts.join(" · ");
+      meta.textContent = formatBtwTurnMeta(turn);
 
       actionsRow.append(group, meta);
       wrap.append(actionsRow);
@@ -1346,7 +1334,7 @@ export class LumenBtwOverlay {
       } else if (this.state.mainModel) {
         this.modelLabelEl.textContent = shortModelName(this.state.mainModel);
       } else {
-        this.modelLabelEl.textContent = "Follow main";
+        this.modelLabelEl.textContent = BTW_OVERLAY_COPY.followMain;
       }
     }
 
@@ -1386,7 +1374,7 @@ export class LumenBtwOverlay {
         : turns
             .map(
               (t) =>
-                `${t.id}|${t.status}|${t.answer.length}|${t.activity ?? ""}|${t.error ?? ""}|${t.elapsedMs ?? ""}|${t.cacheState ?? ""}|${t.modeLabel ?? t.mode}|${t.thinkingLabel ?? ""}`,
+                `${t.id}|${t.status}|${t.answer.length}|${t.activity ?? ""}|${t.error ?? ""}|${t.modeLabel ?? t.mode}|${t.thinkingLabel ?? ""}`,
             )
             .join(";");
 
@@ -1402,14 +1390,11 @@ export class LumenBtwOverlay {
         const empty = document.createElement("div");
         empty.className = "lumen-btw-empty";
         empty.innerHTML =
-          `<div class="lumen-btw-empty-title">Parallel side conversation without interrupting the main session</div>` +
-          `<div>Follows your main session context and keeps multi-turn memory even when you switch mode, model, or thinking effort below.</div>` +
+          `<div class="lumen-btw-empty-title">${BTW_OVERLAY_COPY.emptyTitle}</div>` +
+          `<div>${BTW_OVERLAY_COPY.emptyBody}</div>` +
           `<div class="lumen-btw-empty-hints">` +
-          `<span class="lumen-btw-kbd">Mode ▾</span>` +
-          `<span class="lumen-btw-kbd">Model ▾</span>` +
-          `<span class="lumen-btw-kbd">Thinking ▾</span>` +
-          `<span class="lumen-btw-kbd">⌘⇧B toggle</span>` +
-          `<span class="lumen-btw-kbd">Esc hide</span>` +
+          `<span class="lumen-btw-kbd">⌘⇧B 开关</span>` +
+          `<span class="lumen-btw-kbd">Esc 收起</span>` +
           `</div>`;
         this.bodyEl.append(empty);
       } else {
@@ -1440,10 +1425,10 @@ export class LumenBtwOverlay {
 
     if (this.textarea) {
       this.textarea.placeholder = this.state.quotedText.trim()
-        ? "Ask about the quoted selection (or press Enter to explain)…"
+        ? BTW_OVERLAY_COPY.placeholderQuote
         : turns.length > 0
-          ? "Follow up…"
-          : "Ask a side question or run a quick command…";
+          ? BTW_OVERLAY_COPY.placeholderFollowUp
+          : BTW_OVERLAY_COPY.placeholderDefault;
     }
     this.syncSendButton();
     this.repositionNow();

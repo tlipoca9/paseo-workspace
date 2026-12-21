@@ -1,13 +1,8 @@
 /**
- * Constraint brief (Refactoring UI Workflow B + Paseo Lumen aesthetic):
- * - Content hierarchy:
- *   1. Primary: artifact body (rich Markdown, interactive Table, Image, HTML) & card title (13.5px / 600).
- *   2. Secondary: kind icon badge + caption (12px muted) + table column headers (11px uppercase tracked muted).
- *   3. Tertiary: metadata (kind label, size, row count in tabular-nums) & ghost actions (Copy, Reveal, Open, Collapse).
- * - Actions: ghost tertiary buttons in header (hover-only tint), zero heavy bordered button clusters;
- *   single expand CTA when content is clamped.
- * - Tokens: derived strictly from Paseo `theme.colors` via `buildPresentTokens` (Lumen starlight tones,
- *   hairline translucent dividers, subtle inset top highlight).
+ * Inline artifact card renderer for `present_artifact` tool results (Markdown,
+ * interactive Table, Image, HTML, File, and Link).
+ *
+ * Derives all visual tokens from Paseo's `PluginTheme` via `buildPresentTokens`.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1000,7 +995,7 @@ export function PresentArtifactCard({
   const loadArtifact = useRpc(loadArtifactRpc);
   const openArtifact = useRpc(openArtifactRpc);
 
-  const tokens: PresentTokens = useMemo(() => buildPresentTokens(colors), [colors]);
+  const tokens: PresentTokens = useMemo(() => buildPresentTokens(theme), [theme]);
   const tone = tokens.tones[data.kind];
 
   const [collapsed, setCollapsed] = useState(false);
@@ -1522,7 +1517,7 @@ export function LumenAssistantMessage({
   theme,
 }: PluginTimelineItemProps<AssistantMessageData>) {
   const { text, phase } = item.data;
-  const tokens: PresentTokens = useMemo(() => buildPresentTokens(theme.colors), [theme.colors]);
+  const tokens: PresentTokens = useMemo(() => buildPresentTokens(theme), [theme]);
   const tone = tokens.tones.markdown;
   const blocks = useMemo(() => parseArtifactMarkdown(text), [text]);
   const [modalOpen, setModalOpen] = useState(false);

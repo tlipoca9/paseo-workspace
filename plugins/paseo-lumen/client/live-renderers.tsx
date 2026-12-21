@@ -125,7 +125,7 @@ const LiveToolCallRendererMemo = memo(function LiveToolCallRendererMemo({
   item,
   theme,
 }: PluginTimelineItemProps<LiveToolCallPayload>) {
-  const tokens = getLumenTokens(theme.colors);
+  const tokens = getLumenTokens(theme);
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   return (
@@ -154,7 +154,7 @@ const LiveReasoningRendererMemo = memo(function LiveReasoningRendererMemo({
   item,
   theme,
 }: PluginTimelineItemProps<LiveReasoningPayload>) {
-  const tokens = getLumenTokens(theme.colors);
+  const tokens = getLumenTokens(theme);
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   return (
@@ -182,7 +182,7 @@ const LiveStepTrailRendererMemo = memo(function LiveStepTrailRendererMemo({
   item,
   theme,
 }: PluginTimelineItemProps<StepTrailPayload>) {
-  const tokens = getLumenTokens(theme.colors);
+  const tokens = getLumenTokens(theme);
   const agentRunning = useAgent(agentId, (agent) => agent.status === "running") === true;
   const actor = useAgentPersonaName(agentId);
   const geminiStyle = isGeminiActor(actor);

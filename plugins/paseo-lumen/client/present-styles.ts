@@ -63,135 +63,89 @@ function parseRgb(color: string): [number, number, number] | null {
   return null;
 }
 
-function isDarkColor(color: string): boolean {
+function withAlpha(color: string, alpha: number, fallback: string): string {
   const rgb = parseRgb(color);
-  if (!rgb) return true;
-  const lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
-  return lum < 0.5;
+  if (!rgb) return fallback;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
 }
 
-export function buildPresentTokens(colors: PluginTheme["colors"]): PresentTokens {
-  const isDark = isDarkColor(colors.surface0 || colors.surface1);
+function makeKindTone(fg: string, label: string, isDark: boolean): KindTone {
+  return {
+    fg,
+    bg: withAlpha(fg, isDark ? 0.13 : 0.09, "transparent"),
+    border: withAlpha(fg, isDark ? 0.26 : 0.2, "transparent"),
+    label,
+  };
+}
 
-  const tones: Record<PresentKind, KindTone> = isDark
-    ? {
-        table: {
-          fg: "#7dd3fc",
-          bg: "rgba(56, 189, 248, 0.12)",
-          border: "rgba(56, 189, 248, 0.24)",
-          label: "Table",
-        },
-        markdown: {
-          fg: "#c4b5fd",
-          bg: "rgba(167, 139, 250, 0.12)",
-          border: "rgba(167, 139, 250, 0.24)",
-          label: "Markdown",
-        },
-        image: {
-          fg: "#6ee7b7",
-          bg: "rgba(52, 211, 153, 0.12)",
-          border: "rgba(52, 211, 153, 0.24)",
-          label: "Image",
-        },
-        html: {
-          fg: "#fcd34d",
-          bg: "rgba(251, 191, 36, 0.12)",
-          border: "rgba(251, 191, 36, 0.24)",
-          label: "HTML",
-        },
-        file: {
-          fg: colors.foregroundMuted,
-          bg: "rgba(255, 255, 255, 0.06)",
-          border: "rgba(255, 255, 255, 0.12)",
-          label: "File",
-        },
-        link: {
-          fg: "#f0abfc",
-          bg: "rgba(232, 121, 249, 0.12)",
-          border: "rgba(232, 121, 249, 0.24)",
-          label: "Link",
-        },
-      }
-    : {
-        table: {
-          fg: "#0369a1",
-          bg: "rgba(2, 132, 199, 0.09)",
-          border: "rgba(2, 132, 199, 0.22)",
-          label: "Table",
-        },
-        markdown: {
-          fg: "#6d28d9",
-          bg: "rgba(124, 58, 237, 0.09)",
-          border: "rgba(124, 58, 237, 0.22)",
-          label: "Markdown",
-        },
-        image: {
-          fg: "#047857",
-          bg: "rgba(5, 150, 105, 0.09)",
-          border: "rgba(5, 150, 105, 0.22)",
-          label: "Image",
-        },
-        html: {
-          fg: "#b45309",
-          bg: "rgba(217, 119, 6, 0.09)",
-          border: "rgba(217, 119, 6, 0.22)",
-          label: "HTML",
-        },
-        file: {
-          fg: colors.foregroundMuted,
-          bg: "rgba(15, 23, 42, 0.05)",
-          border: "rgba(15, 23, 42, 0.12)",
-          label: "File",
-        },
-        link: {
-          fg: "#a21caf",
-          bg: "rgba(192, 38, 211, 0.09)",
-          border: "rgba(192, 38, 211, 0.22)",
-          label: "Link",
-        },
-      };
+export function buildPresentTokens(theme: PluginTheme): PresentTokens {
+  const { colors } = theme;
+  const isDark = theme.appearance === "dark";
+  const accentText = colors.accentText || colors.accent;
+  const statusInfo = colors.statusInfo || accentText;
+  const fgSubtle =
+    colors.foregroundSubtle ||
+    withAlpha(colors.foregroundMuted, isDark ? 0.72 : 0.76, colors.foregroundMuted);
+
+  const tones: Record<PresentKind, KindTone> = {
+    table: makeKindTone(statusInfo, "Table", isDark),
+    markdown: makeKindTone(accentText, "Markdown", isDark),
+    image: makeKindTone(colors.statusSuccess, "Image", isDark),
+    html: makeKindTone(colors.statusWarning, "HTML", isDark),
+    file: {
+      fg: colors.foregroundMuted,
+      bg: colors.surface2,
+      border: colors.border,
+      label: "File",
+    },
+    link: makeKindTone(colors.accent, "Link", isDark),
+  };
 
   return {
     isDark,
     cardBg: colors.surface1,
-    headerBg: isDark ? "rgba(255, 255, 255, 0.024)" : "rgba(36, 28, 58, 0.025)",
+    headerBg: colors.surface2,
     bodyBg: colors.surface0,
-    codeBg: isDark ? "rgba(0, 0, 0, 0.26)" : "rgba(15, 23, 42, 0.035)",
-    border: isDark ? "rgba(255, 255, 255, 0.09)" : "rgba(36, 28, 58, 0.11)",
-    divider: isDark ? "rgba(255, 255, 255, 0.065)" : "rgba(36, 28, 58, 0.075)",
-    hoverBg: isDark ? "rgba(255, 255, 255, 0.065)" : "rgba(36, 28, 58, 0.055)",
+    codeBg: colors.surfaceCode || colors.surface0,
+    border: colors.border,
+    divider: withAlpha(colors.border, isDark ? 0.72 : 0.78, colors.border),
+    hoverBg: colors.surface2,
     fg: colors.foreground,
     fgMuted: colors.foregroundMuted,
-    fgSubtle: isDark ? "rgba(255, 255, 255, 0.42)" : "rgba(15, 23, 42, 0.46)",
-    accent: isDark ? "#b89cff" : "#7c3aed",
-    starBlue: isDark ? "#e0d4ff" : "#5b21b6",
-    starBlueBg: isDark ? "rgba(167, 139, 250, 0.10)" : "rgba(124, 58, 237, 0.07)",
-    starBlueBorder: isDark ? "rgba(167, 139, 250, 0.20)" : "rgba(124, 58, 237, 0.18)",
-    starLavender: isDark ? "#c4b5fd" : "#6d28d9",
-    starEmerald: isDark ? "#8fd4a4" : "#047857",
-    starAmber: isDark ? "#e8be7d" : "#b45309",
-    starRose: isDark ? "#e8a2ad" : "#be123c",
+    fgSubtle,
+    accent: colors.accent,
+    starBlue: statusInfo,
+    starBlueBg: colors.statusInfoTint || withAlpha(statusInfo, isDark ? 0.14 : 0.09, "transparent"),
+    starBlueBorder: withAlpha(statusInfo, isDark ? 0.26 : 0.2, colors.border),
+    starLavender: accentText,
+    starEmerald: colors.statusSuccess,
+    starAmber: colors.statusWarning,
+    starRose: colors.statusDanger,
     danger: colors.statusDanger,
-    dangerBg: isDark ? "rgba(239, 68, 68, 0.10)" : "rgba(220, 38, 38, 0.07)",
-    dangerBorder: isDark ? "rgba(239, 68, 68, 0.28)" : "rgba(220, 38, 38, 0.24)",
+    dangerBg:
+      colors.statusDangerTint ||
+      withAlpha(colors.statusDanger, isDark ? 0.14 : 0.09, "transparent"),
+    dangerBorder: withAlpha(colors.statusDanger, isDark ? 0.3 : 0.24, colors.statusDanger),
     success: colors.statusSuccess,
     shadow: isDark
-      ? "0 2px 10px rgba(0, 0, 0, 0.26), 0 1px 2px rgba(0, 0, 0, 0.20)"
-      : "0 2px 10px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04)",
+      ? "0 2px 10px rgba(0, 0, 0, 0.24), 0 1px 2px rgba(0, 0, 0, 0.18)"
+      : "0 2px 10px rgba(33, 31, 28, 0.06), 0 1px 2px rgba(33, 31, 28, 0.04)",
     insetHighlight: isDark
-      ? "inset 0 1px 0 rgba(255, 255, 255, 0.05)"
-      : "inset 0 1px 0 rgba(255, 255, 255, 0.75)",
+      ? "inset 0 1px 0 rgba(255, 255, 255, 0.04)"
+      : "inset 0 1px 0 rgba(255, 255, 255, 0.72)",
     fontUi:
-      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif',
+      theme.fontFamily?.ui ||
+      'var(--paseo-ui-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif)',
     fontMono:
-      'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace',
+      theme.fontFamily?.mono ||
+      'var(--paseo-mono-font, ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace)',
     tones,
   };
 }
 
 const STYLE_ELEMENT_ID = "paseo-present-lumen-styles";
 
-const PRESENT_CSS = `
+export const PRESENT_CSS = `
 .pp-card {
   position: relative;
   border-radius: 12px;
@@ -404,11 +358,11 @@ const PRESENT_CSS = `
 
 /* Editorial Markdown typography */
 .pp-md > :first-child {
-  margin-top: 0 !important;
+  margin-top: 0;
 }
 
 .pp-md > :last-child {
-  margin-bottom: 0 !important;
+  margin-bottom: 0;
 }
 
 .pp-md .pp-h1 {
@@ -473,6 +427,7 @@ const PRESENT_CSS = `
   color: var(--pp-accent);
   text-decoration: none;
   border-bottom: 1px solid color-mix(in srgb, var(--pp-accent) 42%, transparent);
+  overflow-wrap: anywhere;
   transition: border-color 120ms ease, color 120ms ease;
 }
 
@@ -530,16 +485,18 @@ const PRESENT_CSS = `
 .pp-md .pp-inline-code {
   font-family: var(--pp-font-mono);
   font-size: 11.5px;
-  line-height: 1.25;
-  padding: 0.5px 5px;
+  line-height: 1.45;
+  padding: 1px 5px;
   margin: 0;
   border-radius: 4.5px;
   background: var(--pp-star-blue-bg);
   border: 1px solid var(--pp-star-blue-border);
   color: var(--pp-star-blue);
-  white-space: nowrap;
-  display: inline-block;
-  vertical-align: baseline;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .pp-md .pp-ul,
@@ -565,6 +522,8 @@ const PRESENT_CSS = `
   position: relative;
   margin: 5px 0;
   padding-left: 22px;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .pp-md .pp-ul > li:not(.pp-task-item)::before {
@@ -1005,9 +964,7 @@ const PRESENT_CSS = `
   position: fixed;
   inset: 0;
   z-index: 9500;
-  background: rgba(6, 8, 14, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(12, 12, 14, 0.68);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1080,12 +1037,21 @@ const PRESENT_CSS = `
 /* Borderless Editorial Assistant Message (no card chrome, hover-only expand for rich content) */
 .pp-prose-wrap {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   font-family: var(--pp-font-ui);
   font-size: 13.5px;
   line-height: 1.7;
   color: var(--pp-fg);
+  overflow-wrap: break-word;
   user-select: text;
   -webkit-user-select: text;
+}
+
+.pp-md {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .pp-md,

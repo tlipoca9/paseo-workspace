@@ -133,9 +133,7 @@ const TrailNode = memo(function TrailNode({
           style={{
             border: `1.5px solid ${starColor}`,
             backgroundColor: tokens.surface1,
-            boxShadow: isGemini
-              ? "0 0 0 3px rgba(174, 142, 255, 0.22), 0 0 8px rgba(137, 180, 255, 0.35)"
-              : `0 0 0 3px ${tokens.accentBg}`,
+            boxShadow: `0 0 0 3px ${tokens.accentBg}`,
           }}
         >
           <span
@@ -143,7 +141,7 @@ const TrailNode = memo(function TrailNode({
               width: 4.5,
               height: 4.5,
               borderRadius: 999,
-              backgroundColor: isGemini ? tokens.starBlue : tokens.accent,
+              backgroundColor: starColor,
             }}
           />
         </span>
@@ -190,7 +188,7 @@ const TrailNode = memo(function TrailNode({
     );
   }
 
-  // Reasoning node echoes Gemini-chan's 4-point star emblem
+  // Reasoning node
   if (kind === "lumen-reasoning") {
     return (
       <View
@@ -198,9 +196,9 @@ const TrailNode = memo(function TrailNode({
           width: 15,
           height: 15,
           borderRadius: 999,
-          backgroundColor: isGemini ? "rgba(174, 142, 255, 0.14)" : tokens.accentBg,
+          backgroundColor: tokens.accentBg,
           borderWidth: 1,
-          borderColor: isGemini ? "rgba(174, 142, 255, 0.38)" : tokens.accentBorder,
+          borderColor: tokens.accentBorder,
           alignItems: "center",
           justifyContent: "center",
         }}
@@ -218,16 +216,16 @@ const TrailNode = memo(function TrailNode({
     );
   }
 
-  // Completed tool step: calm starlight-tinted node with crisp minimal check
+  // Completed tool step: calm semantic node with crisp minimal check
   return (
     <View
       style={{
         width: 14,
         height: 14,
         borderRadius: 999,
-        backgroundColor: isGemini ? "rgba(137, 180, 255, 0.13)" : tokens.successBg,
+        backgroundColor: tokens.successBg,
         borderWidth: 1,
-        borderColor: isGemini ? "rgba(174, 142, 255, 0.36)" : tokens.borderSubtle,
+        borderColor: tokens.borderSubtle,
         alignItems: "center",
         justifyContent: "center",
       }}
@@ -237,7 +235,7 @@ const TrailNode = memo(function TrailNode({
           fontSize: 8.5,
           fontWeight: "700",
           lineHeight: 10,
-          color: isGemini ? tokens.starBlue : tokens.success,
+          color: tokens.success,
         }}
       >
         ✓
@@ -324,42 +322,25 @@ export const StepTrailCard = memo(function StepTrailCard({
 
   const headlineStyle = useMemo(
     () => ({
-      fontSize: 13,
+      fontSize: tokens.fontSize.ui,
       lineHeight: 18,
-      fontWeight: "600" as const,
+      fontWeight: "500" as const,
       fontFamily: tokens.fontUi,
-      color: tokens.foreground,
+      color: presentation.isActive ? tokens.foreground : tokens.foregroundMuted,
       flexShrink: 1,
     }),
-    [tokens.fontUi, tokens.foreground],
+    [tokens.fontSize.ui, tokens.fontUi, tokens.foreground, tokens.foregroundMuted, presentation.isActive],
   );
 
-  const shellBorder = presentation.isActive
-    ? isGemini
-      ? tokens.geminiBorder
-      : tokens.accentBorder
-    : isGemini && expanded
-      ? tokens.geminiBorder
-      : tokens.borderSubtle;
-
-  const summaryBg = presentation.isActive
-    ? isGemini
-      ? tokens.geminiSurface
-      : tokens.accentBg
-    : tokens.surface1;
-
   const railBgStyle = useMemo(
-    () =>
-      isWeb && isGemini
-        ? ({ backgroundImage: tokens.geminiRail } as object)
-        : ({ backgroundColor: tokens.border } as object),
-    [isGemini, tokens.geminiRail, tokens.border],
+    () => ({ backgroundColor: tokens.border } as object),
+    [tokens.border],
   );
 
   return (
     <View
       ref={rootRef}
-      style={{ marginVertical: 5 }}
+      style={{ marginVertical: 2 }}
       testID="lumen-step-trail"
       {...(isWeb
         ? ({
@@ -368,7 +349,7 @@ export const StepTrailCard = memo(function StepTrailCard({
           } as object)
         : {})}
     >
-      {/* Summary Header Card */}
+      {/* Light Inline Disclosure Line */}
       <Pressable
         onPress={handleToggle}
         accessibilityRole="button"
@@ -378,17 +359,15 @@ export const StepTrailCard = memo(function StepTrailCard({
         style={[
           {
             borderWidth: 1,
-            borderColor: shellBorder,
-            borderRadius: 11,
-            borderBottomLeftRadius: expanded ? 0 : 11,
-            borderBottomRightRadius: expanded ? 0 : 11,
-            backgroundColor: summaryBg,
-            paddingVertical: 10,
-            paddingHorizontal: 14,
+            borderColor: "transparent",
+            borderRadius: tokens.radius.control,
+            backgroundColor: presentation.isActive ? tokens.accentBg : "transparent",
+            paddingVertical: 5,
+            paddingHorizontal: 8,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 10,
+            gap: 8,
             overflow: "hidden",
           },
           hoverVars as object,
@@ -403,49 +382,33 @@ export const StepTrailCard = memo(function StepTrailCard({
             } as object)
           : {})}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
           <MascotBadge
             mode={presentation.mascotMode}
             isActive={presentation.isActive}
             animating={shouldAnimate}
             tokens={tokens}
           />
-          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
+            <View style={{ flexDirection: "row", alignItems: "baseline", flexShrink: 1, minWidth: 0 }}>
               <Text style={headlineStyle}>{headlineParts.base}</Text>
               {headlineParts.hasEllipsis ? (
                 <AnimatedEllipsis style={headlineStyle} active={shouldAnimate} />
               ) : null}
             </View>
-            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 5, minWidth: 0 }}>
-              <Text
-                style={{
-                  fontSize: 11.5,
-                  lineHeight: 16,
-                  fontWeight: "500",
-                  fontFamily: tokens.fontUi,
-                  color: tokens.foregroundMuted,
-                  flexShrink: 0,
-                }}
-              >
-                {countLabel}
-              </Text>
-              {settledDurationLabel ? (
-                <Text
-                  style={{
-                    fontSize: 11.5,
-                    lineHeight: 16,
-                    fontWeight: "400",
-                    fontFamily: tokens.fontUi,
-                    fontVariant: ["tabular-nums"],
-                    color: tokens.foregroundSubtle,
-                    flexShrink: 0,
-                  }}
-                >
-                  · {settledDurationLabel}
-                </Text>
-              ) : null}
-            </View>
+            <Text
+              style={{
+                fontSize: tokens.fontSize.xs,
+                lineHeight: 16,
+                fontWeight: "400",
+                fontFamily: tokens.fontUi,
+                color: tokens.foregroundSubtle,
+                flexShrink: 0,
+              }}
+            >
+              {countLabel}
+              {settledDurationLabel ? ` · ${settledDurationLabel}` : ""}
+            </Text>
           </View>
         </View>
 
@@ -506,18 +469,14 @@ export const StepTrailCard = memo(function StepTrailCard({
 
       {/* Lazy-mounted StepTrail Expanded Body — ZERO children mounted while collapsed */}
       {expanded ? (
-        <View>
+        <View style={{ paddingLeft: 10, paddingTop: 4, paddingBottom: 2 }}>
           <View
             style={{
-              borderLeftWidth: 1,
-              borderRightWidth: 1,
-              borderColor: shellBorder,
-              backgroundColor: tokens.surfaceBody,
-              paddingTop: canSwitchFiles ? 8 : 10,
-              paddingBottom: 10,
-              paddingRight: 12,
-              paddingLeft: activeView === "files" ? 12 : 8,
-              gap: 7,
+              paddingTop: canSwitchFiles ? 4 : 6,
+              paddingBottom: 6,
+              paddingRight: 4,
+              paddingLeft: activeView === "files" ? 4 : 2,
+              gap: 6,
             }}
           >
             {canSwitchFiles ? (
@@ -676,21 +635,15 @@ export const StepTrailCard = memo(function StepTrailCard({
             accessibilityRole="button"
             style={[
               {
-                minHeight: 30,
-                paddingVertical: 6,
-                paddingHorizontal: 12,
-                borderWidth: 1,
-                borderColor: shellBorder,
-                borderTopColor: tokens.borderSubtle,
-                borderTopLeftRadius: 0,
-                borderTopRightRadius: 0,
-                borderBottomLeftRadius: 11,
-                borderBottomRightRadius: 11,
-                backgroundColor: tokens.surface1,
+                alignSelf: "flex-start",
+                minHeight: 26,
+                paddingVertical: 4,
+                paddingHorizontal: 8,
+                borderRadius: tokens.radius.control,
+                backgroundColor: "transparent",
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
-                gap: 6,
+                gap: 5,
               },
               hoverVars as object,
             ]}

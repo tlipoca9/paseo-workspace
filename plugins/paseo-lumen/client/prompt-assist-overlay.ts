@@ -2,9 +2,26 @@ import type {
   PromptAssistCandidate,
   PromptAssistKind,
   PromptAssistTone,
-} from "../shared/prompt-assist-contracts";
-import type { BtwCacheState } from "../shared/btw-contracts";
-import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme";
+} from "../shared/prompt-assist-contracts.ts";
+import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme.ts";
+
+export const PROMPT_ASSIST_COPY = {
+  title: "润色或继续",
+  optimizeSubtitle: "润色草稿",
+  suggestSubtitle: "下一步建议",
+  optimizingStatus: "正在润色草稿…",
+  suggestingStatus: "正在生成下一步建议…",
+  stopAction: "停止",
+  retryAction: "重试",
+  replaceAction: "替换输入框",
+  useAction: "使用此建议",
+  copyAction: "复制",
+  copiedAction: "已复制",
+  regenerateAction: "重新生成",
+  closeTitle: "关闭 (Esc)",
+  emptySuggestions: "暂时没有合适的建议，可以点击重新生成。",
+  failedFallback: "生成失败，请稍后重试。",
+} as const;
 
 export interface PromptAssistOverlayCallbacks {
   onApply(prompt: string): void;
@@ -24,29 +41,34 @@ export interface PromptAssistOverlayState {
   candidates: PromptAssistCandidate[];
   refinedPrompt: string | null;
   changeSummary: string | null;
-  cacheState: BtwCacheState | null;
   provider: string | null;
   model: string | null;
   thinkingLabel: string | null;
-  elapsedMs: number | null;
 }
 
 const ROOT_ID = "paseo-lumen-prompt-assist-root";
-
-function formatElapsed(ms: number): string {
-  const sec = Math.max(0, ms) / 1000;
-  if (sec < 10) return `${sec.toFixed(1)}s`;
-  if (sec < 60) return `${Math.round(sec)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${mins}m ${rem}s`;
-}
 
 function shortModelName(model?: string | null): string {
   if (!model) return "default";
   const slash = model.lastIndexOf("/");
   const clean = slash >= 0 ? model.slice(slash + 1) : model;
   return clean.length > 26 ? `${clean.slice(0, 25)}…` : clean;
+}
+
+/**
+ * Formats model/provider and thinking metadata for the Prompt Assist footer.
+ */
+export function formatPromptAssistMeta(
+  state: Pick<PromptAssistOverlayState, "model" | "provider" | "thinkingLabel">,
+): string {
+  const parts: string[] = [];
+  if (state.model) {
+    parts.push(shortModelName(state.model));
+  } else if (state.provider) {
+    parts.push(state.provider);
+  }
+  if (state.thinkingLabel) parts.push(state.thinkingLabel);
+  return parts.join(" · ");
 }
 
 function copyText(text: string): void {
@@ -99,40 +121,31 @@ function applyThemeVars(root: HTMLElement, tokens: LumenTokens): void {
   s.setProperty("--lumen-btw-star-lavender", tokens.starLavender);
   s.setProperty("--lumen-btw-star-rose", tokens.starRose);
   s.setProperty("--lumen-btw-bg", tokens.surface0);
-  s.setProperty(
-    "--lumen-btw-header-bg",
-    tokens.isDark ? "rgba(255, 255, 255, 0.025)" : "rgba(36, 28, 58, 0.025)",
-  );
+  s.setProperty("--lumen-btw-header-bg", tokens.surface1);
   s.setProperty("--lumen-btw-input-bg", tokens.surfaceCode);
-  s.setProperty(
-    "--lumen-btw-seg-bg",
-    tokens.isDark ? "rgba(255, 255, 255, 0.04)" : "rgba(36, 28, 58, 0.04)",
-  );
-  s.setProperty("--lumen-btw-seg-active-bg", tokens.geminiSurface);
-  s.setProperty("--lumen-btw-seg-active-border", tokens.geminiBorder);
-  s.setProperty("--lumen-btw-border", tokens.geminiBorder);
+  s.setProperty("--lumen-btw-seg-bg", tokens.surface2);
+  s.setProperty("--lumen-btw-seg-active-bg", tokens.accentBg);
+  s.setProperty("--lumen-btw-seg-active-border", tokens.accentBorder);
+  s.setProperty("--lumen-btw-border", tokens.border);
   s.setProperty("--lumen-btw-divider", tokens.borderSubtle);
-  s.setProperty(
-    "--lumen-btw-hover",
-    tokens.isDark ? "rgba(255, 255, 255, 0.07)" : "rgba(36, 28, 58, 0.06)",
-  );
-  s.setProperty("--lumen-btw-pill-bg", tokens.geminiSurface);
-  s.setProperty("--lumen-btw-pill-border", tokens.geminiBorder);
+  s.setProperty("--lumen-btw-hover", tokens.surface2);
+  s.setProperty("--lumen-btw-pill-bg", tokens.accentBg);
+  s.setProperty("--lumen-btw-pill-border", tokens.accentBorder);
   s.setProperty("--lumen-btw-danger", tokens.danger);
   s.setProperty("--lumen-btw-danger-bg", tokens.dangerBg);
   s.setProperty("--lumen-btw-danger-border", tokens.dangerBorder);
   s.setProperty(
     "--lumen-btw-shadow",
     tokens.isDark
-      ? "0 18px 46px rgba(8, 6, 18, 0.58), 0 0 0 1px rgba(183, 156, 255, 0.16)"
-      : "0 14px 36px rgba(36, 28, 58, 0.14), 0 0 0 1px rgba(120, 88, 228, 0.12)",
+      ? "0 16px 40px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32)"
+      : "0 14px 34px rgba(33, 31, 28, 0.12), 0 1px 3px rgba(33, 31, 28, 0.08)",
   );
 }
 
 const TONE_OPTIONS: readonly { value: PromptAssistTone; label: string }[] = [
-  { value: "concise", label: "Concise" },
-  { value: "balanced", label: "Balanced" },
-  { value: "detailed", label: "Detailed" },
+  { value: "concise", label: "简洁" },
+  { value: "balanced", label: "均衡" },
+  { value: "detailed", label: "详细" },
 ];
 
 export class LumenPromptAssistOverlay {
@@ -141,9 +154,7 @@ export class LumenPromptAssistOverlay {
   private subtitleEl: HTMLSpanElement | null = null;
   private bodyEl: HTMLDivElement | null = null;
   private footerEl: HTMLDivElement | null = null;
-  private elapsedEl: HTMLSpanElement | null = null;
 
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
   private rafAnchor: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private observedComposer: Element | null = null;
@@ -159,11 +170,9 @@ export class LumenPromptAssistOverlay {
     candidates: [],
     refinedPrompt: null,
     changeSummary: null,
-    cacheState: null,
     provider: null,
     model: null,
     thinkingLabel: null,
-    elapsedMs: null,
   };
 
   private readonly callbacks: PromptAssistOverlayCallbacks;
@@ -187,7 +196,7 @@ export class LumenPromptAssistOverlay {
     const card = document.createElement("div");
     card.className = "lumen-pa-card";
     card.setAttribute("role", "dialog");
-    card.setAttribute("aria-label", "Lumen Prompt Assist");
+    card.setAttribute("aria-label", PROMPT_ASSIST_COPY.title);
 
     const header = document.createElement("div");
     header.className = "lumen-pa-header";
@@ -199,7 +208,7 @@ export class LumenPromptAssistOverlay {
     star.textContent = "✦";
     const title = document.createElement("span");
     title.className = "lumen-pa-title";
-    title.textContent = "Prompt Assist";
+    title.textContent = PROMPT_ASSIST_COPY.title;
     const subtitle = document.createElement("span");
     subtitle.className = "lumen-pa-subtitle";
     headerLeft.append(star, title, subtitle);
@@ -207,7 +216,7 @@ export class LumenPromptAssistOverlay {
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "lumen-btw-icon-btn";
-    closeBtn.title = "Close (Esc)";
+    closeBtn.title = PROMPT_ASSIST_COPY.closeTitle;
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", () => {
       if (this.state.status === "loading") {
@@ -303,40 +312,20 @@ export class LumenPromptAssistOverlay {
     }
   }
 
-  private syncTickTimer(running: boolean): void {
-    if (running && !this.tickTimer) {
-      this.tickTimer = setInterval(() => {
-        if (!this.elapsedEl || !this.state.startedAt) return;
-        this.elapsedEl.textContent = formatElapsed(Date.now() - this.state.startedAt);
-      }, 200);
-    } else if (!running && this.tickTimer) {
-      clearInterval(this.tickTimer);
-      this.tickTimer = null;
-    }
-  }
-
   private formatMetaText(): string {
-    const parts: string[] = [];
-    if (this.state.elapsedMs !== null) parts.push(formatElapsed(this.state.elapsedMs));
-    if (this.state.cacheState) parts.push(this.state.cacheState);
-    if (this.state.model) {
-      parts.push(shortModelName(this.state.model));
-    } else if (this.state.provider) {
-      parts.push(this.state.provider);
-    }
-    if (this.state.thinkingLabel) parts.push(this.state.thinkingLabel);
-    return parts.join(" · ");
+    return formatPromptAssistMeta(this.state);
   }
 
   private renderContent(): void {
     if (!this.bodyEl || !this.footerEl || !this.subtitleEl) return;
 
     this.subtitleEl.textContent =
-      this.state.kind === "optimize" ? "Optimize draft" : "Next prompt suggestions";
+      this.state.kind === "optimize"
+        ? PROMPT_ASSIST_COPY.optimizeSubtitle
+        : PROMPT_ASSIST_COPY.suggestSubtitle;
 
     this.bodyEl.innerHTML = "";
     this.footerEl.innerHTML = "";
-    this.elapsedEl = null;
 
     if (this.state.status === "loading") {
       const act = document.createElement("div");
@@ -345,23 +334,19 @@ export class LumenPromptAssistOverlay {
       dot.className = "lumen-btw-activity-dot";
       const label = document.createElement("span");
       label.textContent =
-        this.state.kind === "optimize" ? "Optimizing your prompt…" : "Drafting next prompts…";
-      const elapsed = document.createElement("span");
-      elapsed.className = "lumen-btw-meta";
-      elapsed.textContent = this.state.startedAt
-        ? formatElapsed(Date.now() - this.state.startedAt)
-        : "0.0s";
-      this.elapsedEl = elapsed;
+        this.state.kind === "optimize"
+          ? PROMPT_ASSIST_COPY.optimizingStatus
+          : PROMPT_ASSIST_COPY.suggestingStatus;
 
       const stopBtn = document.createElement("button");
       stopBtn.type = "button";
       stopBtn.className = "lumen-btw-action-btn";
       stopBtn.dataset.tone = "danger";
       stopBtn.style.marginLeft = "auto";
-      stopBtn.textContent = "Stop";
+      stopBtn.textContent = PROMPT_ASSIST_COPY.stopAction;
       stopBtn.addEventListener("click", () => this.callbacks.onCancel());
 
-      act.append(dot, label, elapsed, stopBtn);
+      act.append(dot, label, stopBtn);
       this.bodyEl.append(act);
       this.footerEl.style.display = "none";
       return;
@@ -370,7 +355,7 @@ export class LumenPromptAssistOverlay {
     if (this.state.status === "error") {
       const err = document.createElement("div");
       err.className = "lumen-btw-error";
-      err.textContent = this.state.error || "Prompt Assist failed.";
+      err.textContent = this.state.error || PROMPT_ASSIST_COPY.failedFallback;
       this.bodyEl.append(err);
 
       const left = document.createElement("div");
@@ -379,7 +364,7 @@ export class LumenPromptAssistOverlay {
       retryBtn.type = "button";
       retryBtn.className = "lumen-btw-action-btn";
       retryBtn.dataset.tone = "primary";
-      retryBtn.textContent = "Retry";
+      retryBtn.textContent = PROMPT_ASSIST_COPY.retryAction;
       retryBtn.addEventListener("click", () => this.callbacks.onRegenerate());
       left.append(retryBtn);
 
@@ -410,18 +395,18 @@ export class LumenPromptAssistOverlay {
         replaceBtn.type = "button";
         replaceBtn.className = "lumen-btw-action-btn";
         replaceBtn.dataset.tone = "primary";
-        replaceBtn.textContent = "Replace composer";
+        replaceBtn.textContent = PROMPT_ASSIST_COPY.replaceAction;
         replaceBtn.addEventListener("click", () => this.callbacks.onApply(refined));
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "lumen-btw-action-btn";
-        copyBtn.textContent = "Copy";
+        copyBtn.textContent = PROMPT_ASSIST_COPY.copyAction;
         copyBtn.addEventListener("click", () => {
           copyText(refined);
-          copyBtn.textContent = "Copied";
+          copyBtn.textContent = PROMPT_ASSIST_COPY.copiedAction;
           setTimeout(() => {
-            if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+            if (copyBtn.isConnected) copyBtn.textContent = PROMPT_ASSIST_COPY.copyAction;
           }, 1400);
         });
 
@@ -448,7 +433,7 @@ export class LumenPromptAssistOverlay {
       const regenBtn = document.createElement("button");
       regenBtn.type = "button";
       regenBtn.className = "lumen-btw-action-btn";
-      regenBtn.textContent = "Regenerate";
+      regenBtn.textContent = PROMPT_ASSIST_COPY.regenerateAction;
       regenBtn.addEventListener("click", () => this.callbacks.onRegenerate());
       left.append(regenBtn);
 
@@ -465,7 +450,7 @@ export class LumenPromptAssistOverlay {
     if (this.state.candidates.length === 0) {
       const empty = document.createElement("div");
       empty.className = "lumen-btw-empty";
-      empty.textContent = "No next-step suggestions were returned. Try regenerating.";
+      empty.textContent = PROMPT_ASSIST_COPY.emptySuggestions;
       this.bodyEl.append(empty);
     } else {
       for (const cand of this.state.candidates) {
@@ -478,7 +463,7 @@ export class LumenPromptAssistOverlay {
     const regenBtn = document.createElement("button");
     regenBtn.type = "button";
     regenBtn.className = "lumen-btw-action-btn";
-    regenBtn.textContent = "Regenerate";
+    regenBtn.textContent = PROMPT_ASSIST_COPY.regenerateAction;
     regenBtn.addEventListener("click", () => this.callbacks.onRegenerate());
     left.append(regenBtn);
 
@@ -508,13 +493,13 @@ export class LumenPromptAssistOverlay {
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "lumen-btw-action-btn";
-    copyBtn.textContent = "Copy";
+    copyBtn.textContent = PROMPT_ASSIST_COPY.copyAction;
     copyBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       copyText(cand.prompt);
-      copyBtn.textContent = "Copied";
+      copyBtn.textContent = PROMPT_ASSIST_COPY.copiedAction;
       setTimeout(() => {
-        if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+        if (copyBtn.isConnected) copyBtn.textContent = PROMPT_ASSIST_COPY.copyAction;
       }, 1400);
     });
 
@@ -522,7 +507,7 @@ export class LumenPromptAssistOverlay {
     useBtn.type = "button";
     useBtn.className = "lumen-btw-action-btn";
     useBtn.dataset.tone = "primary";
-    useBtn.textContent = "Use prompt";
+    useBtn.textContent = PROMPT_ASSIST_COPY.useAction;
     useBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.callbacks.onApply(cand.prompt);
@@ -558,7 +543,6 @@ export class LumenPromptAssistOverlay {
     this.state = { ...this.state, ...patch };
     if (!this.state.visible) {
       if (this.root) this.root.style.display = "none";
-      this.syncTickTimer(false);
       return;
     }
 
@@ -567,13 +551,11 @@ export class LumenPromptAssistOverlay {
       applyThemeVars(this.root, getLatestLumenTokens());
       this.root.style.display = "block";
     }
-    this.syncTickTimer(this.state.status === "loading");
     this.renderContent();
     this.repositionNow();
   }
 
   public destroy(): void {
-    this.syncTickTimer(false);
     if (this.rafAnchor !== null) {
       cancelAnimationFrame(this.rafAnchor);
       this.rafAnchor = null;

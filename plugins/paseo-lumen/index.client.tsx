@@ -27,7 +27,7 @@ import { presentCardDataSchema } from "./shared/present-contracts";
  * Returning `null` measures 0px width in `PluginToolbarSlot`, reserving zero gap.
  */
 function LumenThemeSyncItem({ theme }: PluginComposerItemProps) {
-  getLumenTokens(theme.colors);
+  getLumenTokens(theme);
   return null;
 }
 

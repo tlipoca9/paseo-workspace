@@ -78,8 +78,8 @@ export function createLumenPromptAssistController(client: PluginClientContext): 
       workspaceId,
       agentId,
       button: {
-        title: "Restore original prompt draft",
-        label: "Undo rewrite",
+        title: "恢复润色前的草稿",
+        label: "撤销润色",
         icon: "Undo2",
         behavior: {
           kind: "action",
@@ -183,11 +183,9 @@ export function createLumenPromptAssistController(client: PluginClientContext): 
       candidates: [],
       refinedPrompt: null,
       changeSummary: null,
-      cacheState: null,
       provider: null,
       model: null,
       thinkingLabel: null,
-      elapsedMs: null,
     });
 
     try {
@@ -208,11 +206,9 @@ export function createLumenPromptAssistController(client: PluginClientContext): 
         candidates: res.candidates,
         refinedPrompt: res.refinedPrompt,
         changeSummary: res.changeSummary,
-        cacheState: res.cacheState,
         provider: res.provider,
         model: res.model,
         thinkingLabel: res.thinkingLabel,
-        elapsedMs: res.elapsedMs,
       });
     } catch (err) {
       if (disposed || mySeq !== runSeq) return;
@@ -315,8 +311,8 @@ export function createLumenPromptAssistController(client: PluginClientContext): 
   const removeSlash = client.addSlashCommand({
     name: "prompt",
     context: "agent",
-    description: "Suggest next prompts or optimize a draft prompt using the shared warm side cache",
-    argumentHint: "[draft prompt to optimize]",
+    description: "根据当前会话润色草稿或生成下一步提问建议",
+    argumentHint: "[待润色草稿]",
     async onSubmit(ctx) {
       const argDraft = ctx.args.trim();
       const composer = client.composers({ agentId: ctx.agent.id })[0] ?? null;
@@ -333,9 +329,9 @@ export function createLumenPromptAssistController(client: PluginClientContext): 
   const removeCommandCenter = client.addCommandCenterItem({
     id: "lumen-prompt-assist",
     context: "agent",
-    title: "Lumen: Draft or optimize prompt",
+    title: "润色或继续",
     icon: "WandSparkles",
-    keywords: ["prompt", "optimize", "rewrite", "next", "suggest", "assist", "lumen"],
+    keywords: ["prompt", "optimize", "rewrite", "next", "suggest", "assist", "lumen", "润色", "继续"],
     onSelect(ctx) {
       const composer = client.composers({ agentId: ctx.agent.id })[0] ?? null;
       void trigger({

@@ -20,7 +20,7 @@ export function LumenPromptAssistControl() {
 
   return (
     <Action
-      title={hasDraft ? "Optimize prompt (⌘⇧E)" : "Suggest next prompt (⌘⇧E)"}
+      title={hasDraft ? "润色草稿 (⌘⇧E)" : "润色或继续 (⌘⇧E)"}
       icon="WandSparkles"
       onPress={handlePress}
     />

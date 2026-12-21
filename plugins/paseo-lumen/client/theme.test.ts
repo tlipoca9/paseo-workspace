@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { LUMEN_CSS } from "./theme.ts";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { getLumenTokens, LUMEN_CSS } from "./theme.ts";
+import { buildPresentTokens } from "./present-styles.ts";
 import {
   LUMEN_ANIMATING_ATTR,
   PASEO_AMBIENT_MOTION_ATTR,
@@ -62,7 +64,6 @@ describe("LUMEN_CSS static backdrop blur removal", () => {
     for (const targetSelector of [
       ".lumen-btw-card",
       ".lumen-sel-pill",
-      '[data-testid="chat-outline-preview"]',
     ]) {
       const matching = rules.filter((r) => r.selector === targetSelector && r.media === null);
       assert.ok(matching.length >= 1, `expected base rule for ${targetSelector}`);
@@ -70,6 +71,33 @@ describe("LUMEN_CSS static backdrop blur removal", () => {
         assert.doesNotMatch(rule.body, /backdrop-filter/i);
       }
     }
+  });
+});
+
+describe("LUMEN_CSS quiet host harmonization", () => {
+  it("keeps /btw cards border-clean and leaves host chat-outline styles owned by Paseo", () => {
+    const rules = parseCssRules(LUMEN_CSS);
+
+    assert.equal(
+      rules.some((r) => r.selector === ".lumen-btw-card::before"),
+      false,
+      "Lumen /btw card uses clean border styling without decorative top pseudo-elements",
+    );
+    assert.equal(
+      rules.some((r) => r.selector.includes('[data-testid="chat-outline-rail"]')),
+      false,
+      "LUMEN_CSS leaves chat-outline-rail styling owned by host theme",
+    );
+    assert.equal(
+      rules.some((r) => r.selector.includes('[data-testid="chat-outline-preview"]')),
+      false,
+      "LUMEN_CSS leaves chat-outline-preview styling owned by host theme",
+    );
+    assert.doesNotMatch(
+      LUMEN_CSS,
+      /linear-gradient\([^)]*#89B4FF/i,
+      "LUMEN_CSS must not contain hardcoded neon rainbow gradients",
+    );
   });
 });
 
@@ -319,5 +347,82 @@ describe("LUMEN_CSS Markdown table wrapping & non-overflow invariants", () => {
         `expected narrow-viewport unpinning rule for ${selector}`,
       );
     }
+  });
+});
+
+const WARM_DARK_HOST_THEME: PluginTheme = {
+  appearance: "dark",
+  colors: {
+    surfaceSidebar: "#191816",
+    surfaceCode: "#161513",
+    surface0: "#1f1e1b",
+    surface1: "#262521",
+    surface2: "#302e29",
+    surface3: "#3a3732",
+    border: "#2c2a25",
+    borderStrong: "#3b3831",
+    foreground: "#f2efe9",
+    foregroundMuted: "#afa99e",
+    foregroundSubtle: "#8e887e",
+    accent: "#b85c3c",
+    accentText: "#e59678",
+    accentForeground: "#ffffff",
+    destructive: "#b84a40",
+    destructiveForeground: "#ffffff",
+    statusSuccess: "#6cb17b",
+    statusSuccessTint: "#6cb17b29",
+    statusWarning: "#c09664",
+    statusWarningTint: "#c0966429",
+    statusDanger: "#d8847b",
+    statusDangerTint: "#d8847b29",
+    statusInfo: "#8dbdf0",
+    statusInfoTint: "#8dbdf029",
+  },
+  radius: { sm: 4, control: 8, panel: 10, sheet: 14, pill: 999 },
+  spacing: { 1: 4, 2: 8, 3: 12, 4: 16, 6: 24 },
+  fontSize: { xs: 11, sm: 12, ui: 13, base: 14, code: 12 },
+  fontFamily: { ui: "Inter, sans-serif", mono: "JetBrains Mono, monospace" },
+};
+
+describe("getLumenTokens semantic derivation from expanded PluginTheme", () => {
+  it("derives surfaces, semantic accents, radius, and font sizes directly from host PluginTheme without neon fallbacks", () => {
+    const tokens = getLumenTokens(WARM_DARK_HOST_THEME);
+
+    assert.equal(tokens.isDark, true);
+    assert.equal(tokens.surface0, "#1f1e1b");
+    assert.equal(tokens.surface1, "#262521");
+    assert.equal(tokens.surface2, "#302e29");
+    assert.equal(tokens.surface3, "#3a3732");
+    assert.equal(tokens.surfaceCode, "#161513");
+    assert.equal(tokens.border, "#2c2a25");
+    assert.equal(tokens.foreground, "#f2efe9");
+    assert.equal(tokens.foregroundMuted, "#afa99e");
+    assert.equal(tokens.foregroundSubtle, "#8e887e");
+    assert.equal(tokens.accent, "#b85c3c");
+    assert.equal(tokens.success, "#6cb17b");
+    assert.equal(tokens.successBg, "#6cb17b29");
+    assert.equal(tokens.warning, "#c09664");
+    assert.equal(tokens.warningBg, "#c0966429");
+    assert.equal(tokens.danger, "#d8847b");
+    assert.equal(tokens.dangerBg, "#d8847b29");
+    assert.deepEqual(tokens.radius, WARM_DARK_HOST_THEME.radius);
+    assert.deepEqual(tokens.fontSize, WARM_DARK_HOST_THEME.fontSize);
+
+    // Derives accent tints directly from host clay-terracotta accent (rgb 184, 92, 60)
+    assert.match(tokens.geminiSurface, /184,\s*92,\s*60/);
+    assert.match(tokens.geminiBorder, /184,\s*92,\s*60/);
+    assert.match(tokens.borderHover, /184,\s*92,\s*60/);
+  });
+
+  it("derives PresentTokens from expanded PluginTheme semantic colors", () => {
+    const present = buildPresentTokens(WARM_DARK_HOST_THEME);
+    assert.equal(present.cardBg, "#262521");
+    assert.equal(present.bodyBg, "#1f1e1b");
+    assert.equal(present.codeBg, "#161513");
+    assert.equal(present.accent, "#b85c3c");
+    assert.equal(present.fgSubtle, "#8e887e");
+    assert.equal(present.danger, "#d8847b");
+    assert.equal(present.dangerBg, "#d8847b29");
+    assert.equal(present.success, "#6cb17b");
   });
 });

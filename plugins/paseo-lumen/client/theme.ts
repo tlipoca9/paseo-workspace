@@ -13,6 +13,7 @@ export interface LumenTokens {
   surface0: string;
   surface1: string;
   surface2: string;
+  surface3: string;
   surfaceRaised: string;
   surfaceBody: string;
   surfaceCode: string;
@@ -32,7 +33,9 @@ export interface LumenTokens {
   danger: string;
   dangerBg: string;
   dangerBorder: string;
-  // Gemini-chan starlight palette
+  radius: PluginTheme["radius"];
+  fontSize: PluginTheme["fontSize"];
+  // Semantic accent & highlight slots derived from host PluginTheme
   starBlue: string;
   starLavender: string;
   starLilac: string;
@@ -120,7 +123,28 @@ function isDarkColor(color: string): boolean {
   return luminance < 0.5;
 }
 
-const tokenCache = new WeakMap<PluginThemeColors, LumenTokens>();
+const DEFAULT_RADIUS: PluginTheme["radius"] = {
+  sm: 4,
+  control: 8,
+  panel: 10,
+  sheet: 14,
+  pill: 999,
+};
+
+const DEFAULT_FONT_SIZE: PluginTheme["fontSize"] = {
+  xs: 11,
+  sm: 12,
+  ui: 13,
+  base: 14,
+  code: 12,
+};
+
+const FALLBACK_UI_FONT =
+  'var(--paseo-ui-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif)';
+const FALLBACK_MONO_FONT =
+  'var(--paseo-mono-font, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace)';
+
+const tokenCache = new WeakMap<PluginTheme, LumenTokens>();
 let latestTokens: LumenTokens | null = null;
 const tokenListeners = new Set<(tokens: LumenTokens) => void>();
 
@@ -131,18 +155,18 @@ function syncDocumentTableVars(tokens: LumenTokens): void {
   root.setProperty("--lumen-tbl-head-bg", tokens.surface2);
   root.setProperty(
     "--lumen-tbl-row-alt",
-    tokens.isDark ? "rgba(255, 255, 255, 0.018)" : "rgba(15, 23, 42, 0.018)",
+    tokens.isDark ? "rgba(255, 255, 255, 0.018)" : "rgba(33, 31, 28, 0.02)",
   );
   root.setProperty(
     "--lumen-tbl-row-hover",
-    tokens.isDark ? "rgba(137, 180, 255, 0.065)" : "rgba(47, 102, 208, 0.05)",
+    withAlpha(tokens.accent, tokens.isDark ? 0.08 : 0.06, tokens.accentBg),
   );
   root.setProperty("--lumen-tbl-border", tokens.borderSubtle);
   root.setProperty("--lumen-tbl-border-strong", tokens.border);
   root.setProperty("--lumen-tbl-fg", tokens.foreground);
   root.setProperty("--lumen-tbl-head-fg", tokens.foreground);
   root.setProperty("--lumen-tbl-muted", tokens.foregroundMuted);
-  root.setProperty("--lumen-tbl-code-bg", tokens.surfaceRaised);
+  root.setProperty("--lumen-tbl-code-bg", tokens.surfaceCode);
   root.setProperty("--lumen-tbl-code-border", tokens.borderSubtle);
   root.setProperty("--lumen-tbl-font-ui", tokens.fontUi);
   root.setProperty("--lumen-tbl-font-mono", tokens.fontMono);
@@ -168,7 +192,7 @@ export function subscribeLumenTokens(listener: (tokens: LumenTokens) => void): (
   };
 }
 
-function buildFallbackColors(): PluginThemeColors {
+function buildFallbackTheme(): PluginTheme {
   let dark = true;
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     const bg =
@@ -182,177 +206,199 @@ function buildFallbackColors(): PluginThemeColors {
       dark = false;
     }
   }
-  return dark
-    ? ({
-        surface0: "#111319",
-        surface1: "#181B24",
-        surface2: "#222634",
-        border: "#2E3446",
-        foreground: "#ECEFF7",
-        foregroundMuted: "#9BA3B8",
-        accent: "#89B4FF",
-        statusSuccess: "#3FB950",
-        statusWarning: "#D29922",
-        statusDanger: "#F85149",
-      } as PluginThemeColors)
-    : ({
-        surface0: "#FFFFFF",
-        surface1: "#F6F8FC",
-        surface2: "#ECEFF6",
-        border: "#DCE1EC",
-        foreground: "#161B26",
-        foregroundMuted: "#5E687E",
-        accent: "#3E75E0",
-        statusSuccess: "#1A7F37",
-        statusWarning: "#9A6700",
-        statusDanger: "#CF222E",
-      } as PluginThemeColors);
+  const colors: PluginThemeColors = dark
+    ? {
+        surfaceSidebar: "#191816",
+        surfaceCode: "#161513",
+        surface0: "#1f1e1b",
+        surface1: "#262521",
+        surface2: "#302e29",
+        surface3: "#3a3732",
+        border: "#2c2a25",
+        borderStrong: "#3b3831",
+        foreground: "#f2efe9",
+        foregroundMuted: "#afa99e",
+        foregroundSubtle: "#8e887e",
+        accent: "#b85c3c",
+        accentText: "#e59678",
+        accentForeground: "#ffffff",
+        destructive: "#b84a40",
+        destructiveForeground: "#ffffff",
+        statusSuccess: "#6cb17b",
+        statusSuccessTint: "#6cb17b29",
+        statusWarning: "#c09664",
+        statusWarningTint: "#c0966429",
+        statusDanger: "#d8847b",
+        statusDangerTint: "#d8847b29",
+        statusInfo: "#8dbdf0",
+        statusInfoTint: "#8dbdf029",
+      }
+    : {
+        surfaceSidebar: "#f3f0ea",
+        surfaceCode: "#f4f1eb",
+        surface0: "#faf8f4",
+        surface1: "#ffffff",
+        surface2: "#ede8de",
+        surface3: "#e2dcd0",
+        border: "#e6e1d7",
+        borderStrong: "#d4cec2",
+        foreground: "#211f1c",
+        foregroundMuted: "#5e5950",
+        foregroundSubtle: "#6e685e",
+        accent: "#b35334",
+        accentText: "#9c462b",
+        accentForeground: "#ffffff",
+        destructive: "#b03a32",
+        destructiveForeground: "#faf8f4",
+        statusSuccess: "#3e704a",
+        statusSuccessTint: "#3e704a1f",
+        statusWarning: "#7b5d39",
+        statusWarningTint: "#7b5d391f",
+        statusDanger: "#9d433b",
+        statusDangerTint: "#9d433b1f",
+        statusInfo: "#255e9c",
+        statusInfoTint: "#255e9c1f",
+      };
+  return {
+    appearance: dark ? "dark" : "light",
+    colors,
+    radius: DEFAULT_RADIUS,
+    spacing: { 1: 4, 2: 8, 3: 12, 4: 16, 6: 24 },
+    fontSize: DEFAULT_FONT_SIZE,
+    fontFamily: { ui: FALLBACK_UI_FONT, mono: FALLBACK_MONO_FONT },
+  };
 }
 
 export function getLatestLumenTokens(): LumenTokens {
-  return latestTokens ?? getLumenTokens(buildFallbackColors());
+  return latestTokens ?? getLumenTokens(buildFallbackTheme());
 }
 
-export function getLumenTokens(colors: PluginThemeColors): LumenTokens {
-  const cached = tokenCache.get(colors);
+function buildTone(fg: string, isDark: boolean): ToneColors {
+  return {
+    fg,
+    bg: withAlpha(fg, isDark ? 0.13 : 0.09, "transparent"),
+    border: withAlpha(fg, isDark ? 0.26 : 0.2, "transparent"),
+  };
+}
+
+export function getLumenTokens(theme: PluginTheme): LumenTokens {
+  const cached = tokenCache.get(theme);
   if (cached) {
     notifyLatestTokens(cached);
     return cached;
   }
 
-  const isDark = isDarkColor(colors.surface0);
-  const starBlue = isDark ? "#97B8FF" : "#4C72E0";
-  const starLavender = isDark ? "#B79CFF" : "#7858E4";
-  const starLilac = isDark ? "#EC9AE6" : "#BD52C2";
-  const starGold = isDark ? "#F6D06F" : "#B87E14";
-  const starRose = isDark ? "#F279B4" : "#CC4B8C";
+  const { colors } = theme;
+  const isDark = theme.appearance === "dark";
+
+  const surface3 = colors.surface3 || colors.surface2;
+  const surfaceCode =
+    colors.surfaceCode ||
+    (isDark
+      ? shadeColor(colors.surface0, -8, 0.88, colors.surface0)
+      : shadeColor(colors.surface1, -4, 0.96, colors.surface1));
+  const foregroundSubtle =
+    colors.foregroundSubtle ||
+    withAlpha(colors.foregroundMuted, isDark ? 0.74 : 0.78, colors.foregroundMuted);
+  const accentText = colors.accentText || colors.accent;
+  const statusInfo = colors.statusInfo || accentText;
+  const borderStrong = colors.borderStrong || colors.border;
+
+  const starBlue = statusInfo;
+  const starLavender = accentText;
+  const starLilac = colors.accent;
+  const starGold = colors.statusWarning;
+  const starRose = colors.statusDanger;
+
+  const accentSurface = withAlpha(colors.accent, isDark ? 0.13 : 0.09, "transparent");
+  const accentBorder = withAlpha(colors.accent, isDark ? 0.34 : 0.28, colors.border);
+  const accentBorderHover = withAlpha(colors.accent, isDark ? 0.5 : 0.42, borderStrong);
 
   const tokens: LumenTokens = {
     isDark,
     surface0: colors.surface0,
     surface1: colors.surface1,
     surface2: colors.surface2,
-    surfaceRaised: isDark ? "rgba(255, 255, 255, 0.036)" : "rgba(36, 28, 58, 0.028)",
-    surfaceBody: isDark
-      ? shadeColor(colors.surface0, -6, 0.56, "rgba(20, 18, 36, 0.52)")
-      : shadeColor(colors.surface0, -5, 0.84, "rgba(248, 245, 255, 0.84)"),
-    surfaceCode: isDark
-      ? shadeColor(colors.surface0, -10, 0.78, "rgba(15, 13, 28, 0.72)")
-      : shadeColor(colors.surface1, -4, 0.94, "rgba(243, 238, 252, 0.94)"),
+    surface3,
+    surfaceRaised: colors.surface1,
+    surfaceBody: colors.surface0,
+    surfaceCode,
     border: colors.border,
-    borderSubtle: isDark ? "rgba(236, 224, 255, 0.09)" : "rgba(36, 28, 58, 0.09)",
-    borderHover: isDark ? "rgba(183, 156, 255, 0.42)" : "rgba(120, 88, 228, 0.32)",
+    borderSubtle: withAlpha(colors.border, isDark ? 0.72 : 0.78, colors.border),
+    borderHover: accentBorderHover,
     foreground: colors.foreground,
     foregroundMuted: colors.foregroundMuted,
-    foregroundSubtle: withAlpha(
-      colors.foregroundMuted,
-      isDark ? 0.74 : 0.78,
-      colors.foregroundMuted,
-    ),
+    foregroundSubtle,
     accent: colors.accent,
-    accentBg: withAlpha(colors.accent, isDark ? 0.14 : 0.1, "rgba(183, 156, 255, 0.14)"),
-    accentBorder: withAlpha(colors.accent, isDark ? 0.36 : 0.3, "rgba(183, 156, 255, 0.34)"),
+    accentBg: accentSurface,
+    accentBorder,
     success: colors.statusSuccess,
-    successBg: withAlpha(colors.statusSuccess, isDark ? 0.14 : 0.11, "rgba(63, 185, 80, 0.14)"),
+    successBg:
+      colors.statusSuccessTint ||
+      withAlpha(colors.statusSuccess, isDark ? 0.16 : 0.12, "transparent"),
     warning: colors.statusWarning,
-    warningBg: withAlpha(colors.statusWarning, isDark ? 0.14 : 0.12, "rgba(210, 153, 34, 0.14)"),
+    warningBg:
+      colors.statusWarningTint ||
+      withAlpha(colors.statusWarning, isDark ? 0.16 : 0.12, "transparent"),
     danger: colors.statusDanger,
-    dangerBg: withAlpha(colors.statusDanger, isDark ? 0.14 : 0.1, "rgba(248, 81, 73, 0.14)"),
-    dangerBorder: withAlpha(colors.statusDanger, isDark ? 0.36 : 0.28, "rgba(248, 81, 73, 0.34)"),
+    dangerBg:
+      colors.statusDangerTint ||
+      withAlpha(colors.statusDanger, isDark ? 0.16 : 0.12, "transparent"),
+    dangerBorder: withAlpha(colors.statusDanger, isDark ? 0.36 : 0.28, colors.statusDanger),
+    radius: theme.radius ?? DEFAULT_RADIUS,
+    fontSize: theme.fontSize ?? DEFAULT_FONT_SIZE,
     starBlue,
     starLavender,
     starLilac,
     starGold,
     starRose,
-    geminiSurface: isDark ? "rgba(183, 156, 255, 0.12)" : "rgba(120, 88, 228, 0.075)",
-    geminiBorder: isDark ? "rgba(183, 156, 255, 0.28)" : "rgba(120, 88, 228, 0.23)",
-    geminiBorderHover: isDark ? "rgba(236, 154, 230, 0.46)" : "rgba(120, 88, 228, 0.40)",
-    geminiRail: isDark
-      ? "linear-gradient(180deg, rgba(151, 184, 255, 0.56) 0%, rgba(183, 156, 255, 0.50) 52%, rgba(236, 154, 230, 0.38) 100%)"
-      : "linear-gradient(180deg, rgba(76, 114, 224, 0.36) 0%, rgba(120, 88, 228, 0.32) 52%, rgba(217, 104, 169, 0.24) 100%)",
-    thoughtBg: isDark ? "rgba(183, 156, 255, 0.065)" : "rgba(120, 88, 228, 0.05)",
-    thoughtBorder: isDark ? "rgba(183, 156, 255, 0.22)" : "rgba(120, 88, 228, 0.18)",
-    diffAddBg: isDark ? "rgba(63, 185, 80, 0.19)" : "rgba(34, 160, 72, 0.14)",
-    diffAddWordBg: isDark ? "rgba(63, 185, 80, 0.38)" : "rgba(34, 160, 72, 0.28)",
-    diffAddFg: isDark ? "#7EE787" : "#1A7F37",
-    diffRemoveBg: isDark ? "rgba(248, 81, 73, 0.19)" : "rgba(218, 54, 51, 0.13)",
-    diffRemoveWordBg: isDark ? "rgba(248, 81, 73, 0.38)" : "rgba(218, 54, 51, 0.26)",
-    diffRemoveFg: isDark ? "#FFA198" : "#CF222E",
-    diffHunkBg: isDark ? "rgba(137, 180, 255, 0.10)" : "rgba(62, 117, 224, 0.08)",
-    diffHunkFg: isDark ? "#A5C8FF" : "#3E75E0",
-    syntax: isDark
-      ? {
-          keyword: "#C9A8FF",
-          string: "#A5D6FF",
-          comment: "#7D8590",
-          number: "#F2B880",
-          property: "#89D4CE",
-        }
-      : {
-          keyword: "#6F42C1",
-          string: "#0A3069",
-          comment: "#6E7781",
-          number: "#953800",
-          property: "#0550AE",
-        },
+    geminiSurface: accentSurface,
+    geminiBorder: accentBorder,
+    geminiBorderHover: accentBorderHover,
+    geminiRail: withAlpha(colors.accent, isDark ? 0.36 : 0.28, colors.border),
+    thoughtBg: withAlpha(colors.accent, isDark ? 0.06 : 0.045, colors.surface1),
+    thoughtBorder: withAlpha(colors.accent, isDark ? 0.22 : 0.18, colors.border),
+    diffAddBg:
+      colors.statusSuccessTint ||
+      withAlpha(colors.statusSuccess, isDark ? 0.18 : 0.13, "transparent"),
+    diffAddWordBg: withAlpha(colors.statusSuccess, isDark ? 0.34 : 0.26, "transparent"),
+    diffAddFg: colors.statusSuccess,
+    diffRemoveBg:
+      colors.statusDangerTint ||
+      withAlpha(colors.statusDanger, isDark ? 0.18 : 0.13, "transparent"),
+    diffRemoveWordBg: withAlpha(colors.statusDanger, isDark ? 0.34 : 0.26, "transparent"),
+    diffRemoveFg: colors.statusDanger,
+    diffHunkBg:
+      colors.statusInfoTint || withAlpha(statusInfo, isDark ? 0.14 : 0.1, "transparent"),
+    diffHunkFg: statusInfo,
+    syntax: {
+      keyword: accentText,
+      string: colors.statusSuccess,
+      comment: foregroundSubtle,
+      number: colors.statusWarning,
+      property: statusInfo,
+    },
     tones: {
-      read: {
-        fg: isDark ? "#89B4FF" : "#2F66D0",
-        bg: isDark ? "rgba(137, 180, 255, 0.13)" : "rgba(47, 102, 208, 0.09)",
-        border: isDark ? "rgba(137, 180, 255, 0.26)" : "rgba(47, 102, 208, 0.18)",
-      },
-      edit: {
-        fg: isDark ? "#B89BFF" : "#6E4AD1",
-        bg: isDark ? "rgba(184, 155, 255, 0.13)" : "rgba(110, 74, 209, 0.09)",
-        border: isDark ? "rgba(184, 155, 255, 0.26)" : "rgba(110, 74, 209, 0.18)",
-      },
-      write: {
-        fg: isDark ? "#D7A6FF" : "#8F48C4",
-        bg: isDark ? "rgba(215, 166, 255, 0.13)" : "rgba(143, 72, 196, 0.09)",
-        border: isDark ? "rgba(215, 166, 255, 0.26)" : "rgba(143, 72, 196, 0.18)",
-      },
-      shell: {
-        fg: isDark ? "#9EB2CC" : "#495B75",
-        bg: isDark ? "rgba(158, 178, 204, 0.12)" : "rgba(73, 91, 117, 0.09)",
-        border: isDark ? "rgba(158, 178, 204, 0.22)" : "rgba(73, 91, 117, 0.16)",
-      },
-      git: {
-        fg: isDark ? "#F09B8A" : "#C4523E",
-        bg: isDark ? "rgba(240, 155, 138, 0.13)" : "rgba(196, 82, 62, 0.09)",
-        border: isDark ? "rgba(240, 155, 138, 0.25)" : "rgba(196, 82, 62, 0.18)",
-      },
-      search: {
-        fg: isDark ? "#7AD6E6" : "#177C8F",
-        bg: isDark ? "rgba(122, 214, 230, 0.12)" : "rgba(23, 124, 143, 0.09)",
-        border: isDark ? "rgba(122, 214, 230, 0.24)" : "rgba(23, 124, 143, 0.17)",
-      },
-      fetch: {
-        fg: isDark ? "#7ECAE8" : "#227599",
-        bg: isDark ? "rgba(126, 202, 232, 0.12)" : "rgba(34, 117, 153, 0.09)",
-        border: isDark ? "rgba(126, 202, 232, 0.24)" : "rgba(34, 117, 153, 0.17)",
-      },
-      mcp: {
-        fg: isDark ? "#E0A8FF" : "#9345C7",
-        bg: isDark ? "rgba(224, 168, 255, 0.13)" : "rgba(147, 69, 199, 0.09)",
-        border: isDark ? "rgba(224, 168, 255, 0.25)" : "rgba(147, 69, 199, 0.18)",
-      },
-      task: {
-        fg: isDark ? "#F0A3D6" : "#B5458F",
-        bg: isDark ? "rgba(240, 163, 214, 0.13)" : "rgba(181, 69, 143, 0.09)",
-        border: isDark ? "rgba(240, 163, 214, 0.25)" : "rgba(181, 69, 143, 0.18)",
-      },
+      read: buildTone(statusInfo, isDark),
+      edit: buildTone(accentText, isDark),
+      write: buildTone(colors.accent, isDark),
+      shell: buildTone(colors.foregroundMuted, isDark),
+      git: buildTone(colors.statusWarning, isDark),
+      search: buildTone(statusInfo, isDark),
+      fetch: buildTone(statusInfo, isDark),
+      mcp: buildTone(accentText, isDark),
+      task: buildTone(accentText, isDark),
       neutral: {
         fg: colors.foregroundMuted,
-        bg: isDark ? "rgba(255, 255, 255, 0.06)" : "rgba(15, 23, 42, 0.05)",
-        border: isDark ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.10)",
+        bg: colors.surface2,
+        border: colors.border,
       },
     },
-    fontUi: 'var(--paseo-ui-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif)',
-    fontMono:
-      'var(--paseo-mono-font, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace)',
+    fontUi: theme.fontFamily?.ui || FALLBACK_UI_FONT,
+    fontMono: theme.fontFamily?.mono || FALLBACK_MONO_FONT,
   };
 
-  tokenCache.set(colors, tokens);
+  tokenCache.set(theme, tokens);
   notifyLatestTokens(tokens);
   return tokens;
 }
@@ -394,19 +440,11 @@ export const LUMEN_CSS = `
 }
 .lumen-mascot-active {
   position: relative;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  border: 1px solid rgba(155, 134, 255, 0.55);
-  background: radial-gradient(
-    circle at 30% 18%,
-    rgba(66, 133, 244, 0.42) 0%,
-    rgba(155, 114, 203, 0.30) 56%,
-    rgba(217, 101, 112, 0.22) 100%
-  );
-  box-shadow:
-    0 0 14px rgba(138, 120, 255, 0.32),
-    inset 0 0 10px rgba(137, 180, 255, 0.22);
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--lumen-hover-border, var(--lumen-btw-pill-border, rgba(128, 128, 128, 0.28)));
+  background: var(--lumen-hover, var(--lumen-btw-pill-bg, transparent));
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -446,11 +484,9 @@ export const LUMEN_CSS = `
   animation: lumen-mascot-motion 3.4s ease-in-out infinite, lumen-mascot-f3 3.4s ease-in-out infinite;
 }
 .lumen-mascot-idle {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: 6px;
-  border: 1px solid rgba(174, 142, 255, 0.28);
-  background-color: rgba(174, 142, 255, 0.11);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -591,23 +627,6 @@ export const LUMEN_CSS = `
   overflow: hidden;
   animation: lumen-btw-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.lumen-btw-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1.5px;
-  background: linear-gradient(
-    90deg,
-    rgba(151, 184, 255, 0.72) 0%,
-    rgba(183, 156, 255, 0.88) 38%,
-    rgba(236, 154, 230, 0.78) 76%,
-    rgba(246, 208, 111, 0.56) 100%
-  );
-  pointer-events: none;
-  z-index: 2;
-}
 .lumen-btw-header {
   display: flex;
   align-items: center;
@@ -645,9 +664,8 @@ export const LUMEN_CSS = `
   flex-shrink: 0;
 }
 .lumen-btw-mascot[data-running="true"] {
-  border-color: rgba(155, 134, 255, 0.62);
-  background: radial-gradient(circle at 30% 18%, rgba(66, 133, 244, 0.44) 0%, rgba(155, 114, 203, 0.30) 56%, rgba(217, 101, 112, 0.22) 100%);
-  box-shadow: 0 0 10px rgba(138, 120, 255, 0.32);
+  border-color: var(--lumen-btw-pill-border);
+  background: var(--lumen-btw-pill-bg);
 }
 .lumen-btw-badge {
   font-family: var(--lumen-btw-font-mono);
@@ -786,8 +804,8 @@ export const LUMEN_CSS = `
   color: var(--lumen-btw-fg);
 }
 .lumen-btw-picker-btn[data-tier="dangerous"] {
-  border-color: rgba(242, 121, 180, 0.42);
-  color: var(--lumen-btw-star-rose);
+  border-color: var(--lumen-btw-danger-border);
+  color: var(--lumen-btw-danger);
 }
 .lumen-btw-mode-dot {
   width: 6px;
@@ -970,7 +988,6 @@ export const LUMEN_CSS = `
   height: 6px;
   border-radius: 999px;
   background: var(--lumen-btw-star-lavender);
-  box-shadow: 0 0 8px var(--lumen-btw-star-lavender);
   flex-shrink: 0;
 }
 .lumen-btw-answer-wrap {
@@ -1032,7 +1049,11 @@ export const LUMEN_CSS = `
   border-radius: 5px;
   background: var(--lumen-btw-code-bg);
   border: 1px solid var(--lumen-btw-divider);
+  white-space: normal;
   overflow-wrap: anywhere;
+  word-break: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .lumen-btw-codeblock {
   margin: 7px 0;
@@ -1258,33 +1279,72 @@ export const LUMEN_CSS = `
   color: var(--lumen-btw-fg);
 }
 
-/* ── Selection-to-/btw floating pill ──────────────────────────────────── */
+/* ── Selection floating action bar ────────────────────────────────────── */
 .lumen-sel-pill {
   position: fixed;
   z-index: 9600;
-  appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
+  gap: 2px;
+  padding: 3px;
   border-radius: 999px;
   border: 1px solid var(--lumen-btw-pill-border);
   background: var(--lumen-btw-bg);
   color: var(--lumen-btw-fg);
   font-family: var(--lumen-btw-font-ui);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   box-shadow: var(--lumen-btw-shadow);
-  cursor: pointer;
   animation: lumen-btw-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
-  transition: transform 110ms ease, filter 110ms ease;
 }
-.lumen-sel-pill:hover {
-  filter: brightness(1.08);
-  transform: translateY(-1px);
+.lumen-sel-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--lumen-btw-fg);
+  font-family: var(--lumen-btw-font-ui);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1;
+  padding: 6px 10px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+.lumen-sel-btn:hover {
+  background: var(--lumen-btw-hover);
+}
+.lumen-sel-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.lumen-sel-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--lumen-btw-divider);
+  flex-shrink: 0;
 }
 .lumen-sel-star {
   color: var(--lumen-btw-star-lavender);
+}
+.lumen-sel-toast {
+  position: fixed;
+  z-index: 9610;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--lumen-btw-pill-border);
+  background: var(--lumen-btw-bg);
+  color: var(--lumen-btw-fg);
+  font-family: var(--lumen-btw-font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--lumen-btw-shadow);
+  pointer-events: none;
+  animation: lumen-btw-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* ── Polish Paseo native Markdown tables (editorial hierarchy + responsive sticky scroll) ── */
@@ -1392,7 +1452,7 @@ export const LUMEN_CSS = `
   background-color: color-mix(in srgb, var(--lumen-tbl-bg) 97%, var(--lumen-tbl-fg) 3%) !important;
 }
 .enrm-text tbody tr:hover td:first-child:not(:last-child) {
-  background-color: color-mix(in srgb, var(--lumen-tbl-bg) 92%, #89b4ff 8%) !important;
+  background-color: var(--lumen-tbl-row-hover) !important;
 }
 .enrm-text td code,
 .enrm-text th code {
@@ -1563,19 +1623,6 @@ export const LUMEN_CSS = `
   border: 1px solid var(--lumen-btw-divider);
 }
 
-/* ── Polish Paseo native left ChatOutlineRail in Lumen starlight style ── */
-[data-testid="chat-outline-rail"] [role="tab"][aria-selected="true"] > div {
-  background: linear-gradient(90deg, #89B4FF 0%, #AE8EFF 100%) !important;
-  box-shadow: 0 0 8px rgba(174, 142, 255, 0.42);
-}
-[data-testid="chat-outline-rail"] [role="tab"]:hover > div,
-[data-testid="chat-outline-rail"] [role="tab"]:focus-visible > div {
-  background: linear-gradient(90deg, #89B4FF 0%, #AE8EFF 55%, #E7A6FF 100%) !important;
-}
-[data-testid="chat-outline-preview"] {
-  border-color: rgba(174, 142, 255, 0.34) !important;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(174, 142, 255, 0.14) !important;
-}
 :root[data-paseo-ambient-motion="false"] .lumen-mascot-layer,
 :root[data-paseo-dormant="true"] .lumen-mascot-layer {
   will-change: auto !important;

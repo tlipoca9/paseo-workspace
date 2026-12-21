@@ -21,6 +21,24 @@ function contrastRatio(a: string, b: string): number {
 
 test("Lumen themes satisfy Paseo's schema and WCAG contrast floors", () => {
   assert.equal(LUMEN_THEMES.length, 2);
+  assert.deepEqual(
+    LUMEN_THEMES.map((t) => t.id),
+    ["lumen-starlight", "lumen-daylight"],
+  );
+
+  const dark = LUMEN_THEMES.find((t) => t.id === "lumen-starlight")!;
+  assert.equal(dark.appearance, "dark");
+  assert.equal(dark.colors.background, "#1b1d26");
+  assert.equal(dark.colors.raised, "#222531");
+  assert.equal(dark.colors.control, "#2d3142");
+  assert.equal(dark.colors.sidebar, "#161820");
+
+  const light = LUMEN_THEMES.find((t) => t.id === "lumen-daylight")!;
+  assert.equal(light.appearance, "light");
+  assert.equal(light.colors.background, "#faf8f4");
+  assert.equal(light.colors.raised, "#ffffff");
+  assert.equal(light.colors.control, "#ede8de");
+  assert.equal(light.colors.sidebar, "#f3f0ea");
 
   for (const theme of LUMEN_THEMES) {
     const c = theme.colors;

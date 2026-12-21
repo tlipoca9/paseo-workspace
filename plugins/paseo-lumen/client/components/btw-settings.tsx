@@ -15,7 +15,7 @@ const CONTEXT_TURN_OPTIONS = [4, 8, 10, 16, 24] as const;
 const IDLE_ARCHIVE_OPTIONS = [5, 10, 20, 30] as const;
 
 const LumenSettingsInner = memo(function LumenSettingsInner({ theme }: PluginSurfaceProps) {
-  const tokens = getLumenTokens(theme.colors);
+  const tokens = getLumenTokens(theme);
   const settings = useSettings(btwSettingsDefinition);
   const fetchModels = useRpc(btwListModelsRpc);
 

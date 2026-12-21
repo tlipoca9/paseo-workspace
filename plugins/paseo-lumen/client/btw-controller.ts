@@ -19,9 +19,11 @@ import { parseBtwSlashArgs } from "./btw-args";
 import { LumenBtwOverlay } from "./btw-overlay";
 import { hideActivePromptAssistOverlay } from "./prompt-assist-controller";
 import {
+  buildSelectionExplainPrompt,
   findVisibleAgentIdInDom,
   getSelectedChatText,
-  installLumenSelectionAsk,
+  installLumenSelectionBar,
+  pinSelectionToMemory,
 } from "./btw-selection";
 
 interface AgentMeta {
@@ -286,7 +288,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     }
 
     const running = turns.some((t) => t.status === "pending" || t.status === "running");
-    const label = running ? "btw · thinking…" : `btw · ${turns.length}`;
+    const label = running ? "顺便问 · 思考中…" : `顺便问 · ${turns.length}`;
 
     if (!entry.pill) {
       entry.pill = client.addComposerPill({
@@ -294,7 +296,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         workspaceId: entry.meta.workspaceId,
         agentId,
         button: {
-          title: "Lumen /btw",
+          title: "顺便问一句",
           label,
           icon: "Sparkles",
           behavior: {
@@ -454,14 +456,33 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
 
   async function openByAgentId(
     candidateId: string | null,
-    opts?: { focus?: boolean; modeOverride?: BtwMode; quote?: string },
+    opts?: {
+      focus?: boolean;
+      modeOverride?: BtwMode;
+      quote?: string;
+      autoSubmitQuestion?: string;
+    },
   ): Promise<void> {
     const targetId = candidateId ?? findVisibleAgentIdInDom() ?? lastObservedAgentId;
     if (!targetId) return;
 
+    const submitAutoQuestion = () => {
+      const q = opts?.autoSubmitQuestion?.trim();
+      if (!q) return;
+      const mode = opts?.modeOverride ?? explicitMode ?? undefined;
+      void askForAgent(
+        targetId,
+        q,
+        mode,
+        currentTargetOverride,
+        explicitThinking ?? undefined,
+      );
+    };
+
     const existing = sessions.get(targetId);
     if (existing) {
       openForAgent(existing.meta, opts);
+      submitAutoQuestion();
       // Quietly refresh main agent mode/model in background so Follow-main label stays up-to-date.
       void client.paseo.agents
         .ref(targetId)
@@ -511,6 +532,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
         },
         opts,
       );
+      submitAutoQuestion();
     } catch {
       // ignore if agent no longer exists
     }
@@ -583,15 +605,36 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
     syncPill(prevId);
   };
 
-  const removeSelectionAsk = installLumenSelectionAsk(({ text, agentId }) => {
-    void openByAgentId(agentId, { focus: true, quote: text });
+  const removeSelectionBar = installLumenSelectionBar({
+    onAsk({ text, agentId }) {
+      void openByAgentId(agentId, { focus: true, quote: text });
+    },
+    onExplain({ text, agentId }) {
+      void openByAgentId(agentId, {
+        focus: false,
+        quote: "",
+        autoSubmitQuestion: buildSelectionExplainPrompt(text),
+      });
+    },
+    async onRemember({ text, agentId }) {
+      const resolvedAgentId = agentId ?? findVisibleAgentIdInDom() ?? lastObservedAgentId;
+      const workspaceId = resolvedAgentId
+        ? sessions.get(resolvedAgentId)?.meta.workspaceId
+        : undefined;
+      return pinSelectionToMemory({
+        agentId: resolvedAgentId,
+        content: text,
+        relevance: "high",
+        workspaceId,
+      });
+    },
   });
 
   const removeSlash = client.addSlashCommand({
     name: "btw",
     context: "agent",
-    description: "Open a parallel side conversation without interrupting the main session",
-    argumentHint: "[-f|-r|-x] <question>",
+    description: "在不打断主对话的情况下顺便问一句",
+    argumentHint: "[-f|-r|-x] <问题>",
     async onSubmit(ctx) {
       const parsed = parseBtwSlashArgs(ctx.args);
       const agentAny = ctx.agent as unknown as Record<string, unknown>;
@@ -629,9 +672,9 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
   const removeCommandCenter = client.addCommandCenterItem({
     id: "lumen-btw-ask",
     context: "agent",
-    title: "Lumen: Ask /btw",
+    title: "顺便问一句 (/btw)",
     icon: "Sparkles",
-    keywords: ["btw", "side", "question", "quick", "lumen"],
+    keywords: ["btw", "side", "question", "quick", "lumen", "顺便问"],
     onSelect(ctx) {
       const agentAny = ctx.agent as unknown as Record<string, unknown>;
       const runtimeInfo = agentAny.runtimeInfo as Record<string, unknown> | undefined;
@@ -676,7 +719,7 @@ export function createLumenBtwController(client: PluginClientContext): () => voi
       cancelAnimationFrame(tabSyncRaf);
       tabSyncRaf = null;
     }
-    removeSelectionAsk();
+    removeSelectionBar();
     removeSlash();
     removeCommandCenter();
     if (typeof window !== "undefined") {

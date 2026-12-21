@@ -1,20 +1,126 @@
-import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme";
+import { getLatestLumenTokens, subscribeLumenTokens, type LumenTokens } from "./theme.ts";
 
 const PILL_ID = "paseo-lumen-sel-pill";
+const TOAST_ID = "paseo-lumen-sel-toast";
 const MIN_SELECTION_CHARS = 3;
 const MAX_SELECTION_CHARS = 3000;
+
+export const OM_PIN_NOTE_BRIDGE_KEY = Symbol.for("paseo.observationalMemory.pinNote");
+
+export interface OmPinNoteBridgeInput {
+  agentId: string;
+  content: string;
+  relevance?: "low" | "medium" | "high" | "critical";
+  workspaceId?: string;
+}
+
+export interface OmPinNoteBridgeOutput {
+  ok: boolean;
+  [key: string]: unknown;
+}
+
+export type OmPinNoteBridgeFn = (input: OmPinNoteBridgeInput) => Promise<OmPinNoteBridgeOutput>;
+
+export type SelectionActionId = "ask" | "explain" | "remember";
+
+export interface SelectionActionSpec {
+  readonly id: SelectionActionId;
+  readonly label: string;
+}
+
+export interface SelectionActionPayload {
+  text: string;
+  agentId: string | null;
+}
+
+export interface SelectionBarCallbacks {
+  onAsk(input: SelectionActionPayload): void;
+  onExplain(input: SelectionActionPayload): void;
+  onRemember?: (
+    input: SelectionActionPayload,
+  ) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string };
+}
+
+export function getOmPinNoteBridge(
+  scope: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
+): OmPinNoteBridgeFn | null {
+  const candidate = scope[OM_PIN_NOTE_BRIDGE_KEY];
+  return typeof candidate === "function" ? (candidate as OmPinNoteBridgeFn) : null;
+}
+
+export function isOmPinNoteBridgeAvailable(
+  scope: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
+): boolean {
+  return getOmPinNoteBridge(scope) !== null;
+}
+
+export function getSelectionBarActions(opts: {
+  canRemember: boolean;
+}): readonly SelectionActionSpec[] {
+  const actions: SelectionActionSpec[] = [
+    { id: "ask", label: "顺便问" },
+    { id: "explain", label: "解释" },
+  ];
+  if (opts.canRemember) {
+    actions.push({ id: "remember", label: "记住" });
+  }
+  return actions;
+}
+
+export function buildSelectionExplainPrompt(quote: string): string {
+  return `请简洁解释下面这段内容：\n\`\`\`\n${quote.trim()}\n\`\`\``;
+}
+
+export async function pinSelectionToMemory(
+  input: {
+    agentId: string | null;
+    content: string;
+    relevance?: "low" | "medium" | "high" | "critical";
+    workspaceId?: string;
+  },
+  scope: Record<PropertyKey, unknown> = globalThis as Record<PropertyKey, unknown>,
+): Promise<{ ok: boolean; message: string }> {
+  const bridge = getOmPinNoteBridge(scope);
+  if (!bridge) {
+    return { ok: false, message: "记忆功能未启用" };
+  }
+  const agentId = input.agentId?.trim() ?? "";
+  const content = input.content.trim();
+  if (!agentId) {
+    return { ok: false, message: "未找到当前会话" };
+  }
+  if (!content) {
+    return { ok: false, message: "没有可记住的内容" };
+  }
+  try {
+    const res = await bridge({
+      agentId,
+      content,
+      relevance: input.relevance ?? "high",
+      ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+    });
+    if (res && res.ok) {
+      return { ok: true, message: "已记住" };
+    }
+    return { ok: false, message: "保存失败" };
+  } catch {
+    return { ok: false, message: "保存失败" };
+  }
+}
 
 function applyPillTheme(el: HTMLElement, tokens: LumenTokens): void {
   el.style.setProperty("--lumen-btw-font-ui", tokens.fontUi);
   el.style.setProperty("--lumen-btw-fg", tokens.foreground);
   el.style.setProperty("--lumen-btw-star-lavender", tokens.starLavender);
   el.style.setProperty("--lumen-btw-bg", tokens.surface1);
-  el.style.setProperty("--lumen-btw-pill-border", tokens.geminiBorder);
+  el.style.setProperty("--lumen-btw-hover", tokens.surface2);
+  el.style.setProperty("--lumen-btw-divider", tokens.borderSubtle);
+  el.style.setProperty("--lumen-btw-pill-border", tokens.border);
   el.style.setProperty(
     "--lumen-btw-shadow",
     tokens.isDark
-      ? "0 8px 24px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(174, 142, 255, 0.22)"
-      : "0 8px 20px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(113, 82, 217, 0.16)",
+      ? "0 10px 26px rgba(0, 0, 0, 0.44), 0 1px 3px rgba(0, 0, 0, 0.28)"
+      : "0 10px 24px rgba(33, 31, 28, 0.12), 0 1px 3px rgba(33, 31, 28, 0.08)",
   );
 }
 
@@ -65,18 +171,39 @@ export function getSelectedChatText(): { text: string; agentId: string | null } 
   return { text, agentId };
 }
 
+function showSelectionToast(message: string, anchor: { left: number; top: number }): void {
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+  document.getElementById(TOAST_ID)?.remove();
+  const toast = document.createElement("div");
+  toast.id = TOAST_ID;
+  toast.className = "lumen-sel-toast";
+  toast.setAttribute("role", "status");
+  toast.textContent = message;
+  applyPillTheme(toast, getLatestLumenTokens());
+  const left = Math.max(12, Math.min(window.innerWidth - 140, anchor.left));
+  const top = Math.max(12, Math.min(window.innerHeight - 44, anchor.top));
+  toast.style.left = `${Math.round(left)}px`;
+  toast.style.top = `${Math.round(top)}px`;
+  document.body.appendChild(toast);
+  setTimeout(() => {
+    toast.remove();
+  }, 1800);
+}
+
 /**
- * Shows a subtle floating `✦ Ask /btw` pill right above text selected in the chat
- * stream, allowing instant side-questions without copy-pasting.
+ * Shows a calm 3-action floating bar (`顺便问` / `解释` / `记住`) above text selected in the chat
+ * stream. The `记住` action is dynamically hidden when the observational-memory bridge is absent.
  */
-export function installLumenSelectionAsk(onAsk: (input: { text: string; agentId: string | null }) => void): () => void {
+export function installLumenSelectionBar(callbacks: SelectionBarCallbacks): () => void {
   if (typeof document === "undefined" || typeof window === "undefined") {
     return () => {};
   }
 
-  let pill: HTMLButtonElement | null = null;
+  let pill: HTMLDivElement | null = null;
+  let lastCanRemember: boolean | null = null;
   let pendingText = "";
   let pendingAgentId: string | null = null;
+  let lastAnchor = { left: 16, top: 16 };
   let checkTimer: ReturnType<typeof setTimeout> | null = null;
 
   const hidePill = () => {
@@ -85,39 +212,89 @@ export function installLumenSelectionAsk(onAsk: (input: { text: string; agentId:
     pendingAgentId = null;
   };
 
-  const ensurePill = (): HTMLButtonElement => {
-    if (pill && document.body.contains(pill)) return pill;
+  const clearSelectionSafe = () => {
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAction = (actionId: SelectionActionId) => {
+    const text = pendingText;
+    const agentId = pendingAgentId;
+    const anchor = { ...lastAnchor };
+    hidePill();
+    clearSelectionSafe();
+    if (!text) return;
+
+    if (actionId === "ask") {
+      callbacks.onAsk({ text, agentId });
+      return;
+    }
+    if (actionId === "explain") {
+      callbacks.onExplain({ text, agentId });
+      return;
+    }
+    if (actionId === "remember") {
+      const run = callbacks.onRemember
+        ? Promise.resolve(callbacks.onRemember({ text, agentId }))
+        : pinSelectionToMemory({ agentId, content: text });
+      void run.then((res) => {
+        showSelectionToast(res.message || (res.ok ? "已记住" : "保存失败"), anchor);
+      });
+    }
+  };
+
+  const renderButtons = (container: HTMLDivElement, canRemember: boolean) => {
+    container.innerHTML = "";
+    const actions = getSelectionBarActions({ canRemember });
+    actions.forEach((action, index) => {
+      if (index > 0) {
+        const sep = document.createElement("span");
+        sep.className = "lumen-sel-sep";
+        sep.setAttribute("aria-hidden", "true");
+        container.appendChild(sep);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lumen-sel-btn";
+      btn.dataset.lumenSelAction = action.id;
+      btn.textContent = action.label;
+      btn.addEventListener("mousedown", (e) => {
+        // Prevent clearing selection before click runs
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handleAction(action.id);
+      });
+      container.appendChild(btn);
+    });
+    lastCanRemember = canRemember;
+  };
+
+  const ensurePill = (canRemember: boolean): HTMLDivElement => {
+    if (pill && document.body.contains(pill)) {
+      if (lastCanRemember !== canRemember) {
+        renderButtons(pill, canRemember);
+      }
+      return pill;
+    }
     document.getElementById(PILL_ID)?.remove();
-    const btn = document.createElement("button");
-    btn.id = PILL_ID;
-    btn.type = "button";
-    btn.className = "lumen-sel-pill";
-    btn.style.display = "none";
-    btn.innerHTML = `<span class="lumen-sel-star">✦</span><span>Ask /btw</span>`;
-    applyPillTheme(btn, getLatestLumenTokens());
-    btn.addEventListener("mousedown", (e) => {
-      // Prevent clearing selection before click runs
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const text = pendingText;
-      const agentId = pendingAgentId;
-      hidePill();
-      try {
-        window.getSelection()?.removeAllRanges();
-      } catch {
-        // ignore
-      }
-      if (text) {
-        onAsk({ text, agentId });
-      }
-    });
-    document.body.appendChild(btn);
-    pill = btn;
-    return btn;
+    const bar = document.createElement("div");
+    bar.id = PILL_ID;
+    bar.className = "lumen-sel-pill";
+    bar.setAttribute("role", "toolbar");
+    bar.setAttribute("aria-label", "选中文本快捷操作");
+    bar.style.display = "none";
+    applyPillTheme(bar, getLatestLumenTokens());
+    renderButtons(bar, canRemember);
+    document.body.appendChild(bar);
+    pill = bar;
+    return bar;
   };
 
   const evaluateSelection = () => {
@@ -139,21 +316,27 @@ export function installLumenSelectionAsk(onAsk: (input: { text: string; agentId:
       return;
     }
 
-    const btn = ensurePill();
-    applyPillTheme(btn, getLatestLumenTokens());
+    const canRemember = isOmPinNoteBridgeAvailable();
+    const bar = ensurePill(canRemember);
+    applyPillTheme(bar, getLatestLumenTokens());
     pendingText = found.text;
     pendingAgentId = found.agentId;
 
-    const pillWidth = 96;
-    const pillHeight = 30;
+    bar.style.display = "inline-flex";
+    const measuredWidth = bar.offsetWidth || (canRemember ? 176 : 122);
+    const pillHeight = bar.offsetHeight || 32;
     const centerX = rect.left + rect.width / 2;
-    const left = Math.max(12, Math.min(window.innerWidth - pillWidth - 12, centerX - pillWidth / 2));
+    const left = Math.max(
+      12,
+      Math.min(window.innerWidth - measuredWidth - 12, centerX - measuredWidth / 2),
+    );
     const preferTop = rect.top - pillHeight - 8;
-    const top = preferTop >= 12 ? preferTop : Math.min(window.innerHeight - pillHeight - 12, rect.bottom + 8);
+    const top =
+      preferTop >= 12 ? preferTop : Math.min(window.innerHeight - pillHeight - 12, rect.bottom + 8);
 
-    btn.style.left = `${Math.round(left)}px`;
-    btn.style.top = `${Math.round(top)}px`;
-    btn.style.display = "inline-flex";
+    lastAnchor = { left, top };
+    bar.style.left = `${Math.round(left)}px`;
+    bar.style.top = `${Math.round(top)}px`;
   };
 
   const scheduleCheck = () => {
@@ -191,6 +374,7 @@ export function installLumenSelectionAsk(onAsk: (input: { text: string; agentId:
     document.removeEventListener("keyup", scheduleCheck);
     document.removeEventListener("mousedown", handleMouseDown);
     window.removeEventListener("scroll", handleScroll, true);
+    document.getElementById(TOAST_ID)?.remove();
     pill?.remove();
     pill = null;
   };
