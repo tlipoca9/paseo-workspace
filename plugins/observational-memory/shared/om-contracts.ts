@@ -235,6 +235,27 @@ export const omTriggerActionRpc = defineRpc({
   }),
 });
 
+export const omPinNoteInputSchema = z.object({
+  agentId: z.string().trim().min(1),
+  content: z.string().trim().min(1).max(4_000),
+  relevance: omRelevanceSchema.default("high"),
+  workspaceId: z.string().trim().min(1).optional(),
+});
+export type OmPinNoteInput = z.input<typeof omPinNoteInputSchema>;
+
+export const omPinNoteOutputSchema = z.object({
+  ok: z.boolean(),
+  observation: omObservationItemSchema,
+  status: omAgentStatusSnapshotSchema,
+});
+export type OmPinNoteOutput = z.infer<typeof omPinNoteOutputSchema>;
+
+export const omPinNoteRpc = defineRpc({
+  name: "om_pin_note",
+  input: omPinNoteInputSchema,
+  output: omPinNoteOutputSchema,
+});
+
 export const omSubscribeAgent = defineSubscription({
   name: "om.subscribe-agent",
   input: z.object({ agentId: z.string() }),

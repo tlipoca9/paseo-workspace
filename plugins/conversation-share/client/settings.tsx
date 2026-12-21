@@ -2,8 +2,9 @@ import { useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Alert, Button, Card } from "@getpaseo/plugin/client/ui";
 import { readConfig, saveConfig, testConnection } from "../shared/contracts";
-import { Action, Card, ErrorText, Field, Heading, Notice } from "./components";
+import { ErrorText, Field, Heading } from "./components";
 import { palette, styles } from "./theme";
 
 export function ConnectionSettings({ theme }: PluginSurfaceProps) {
@@ -45,7 +46,7 @@ export function ConnectionSettings({ theme }: PluginSurfaceProps) {
           </View>
         ) : null}
         {config.data ? (
-          <Card theme={theme} style={{ gap: 20 }}>
+          <Card style={{ gap: 20 }}>
             <Field
               theme={theme}
               label="服务地址"
@@ -75,11 +76,10 @@ export function ConnectionSettings({ theme }: PluginSurfaceProps) {
             />
             <View style={{ height: 1, backgroundColor: c.borderSubtle }} />
             <View style={styles.row}>
-              <Action
-                theme={theme}
-                primary
+              <Button
+                variant="primary"
                 icon="Check"
-                busy={saving.isPending}
+                loading={saving.isPending}
                 disabled={!config.data}
                 onPress={() => {
                   testing.reset();
@@ -87,46 +87,39 @@ export function ConnectionSettings({ theme }: PluginSurfaceProps) {
                 }}
               >
                 {saving.isPending ? "保存中…" : "保存配置"}
-              </Action>
-              <Action
-                theme={theme}
+              </Button>
+              <Button
+                variant="secondary"
                 icon="Plug"
-                busy={testing.isPending}
+                loading={testing.isPending}
                 disabled={!config.data.hasToken || saving.isPending}
                 onPress={() => testing.mutate()}
               >
                 {testing.isPending ? "连接中…" : "测试已保存配置"}
-              </Action>
+              </Button>
             </View>
           </Card>
         ) : null}
         {testing.data ? (
-          <Notice theme={theme}>
-            连接成功 · v{testing.data.version}
-            {"\n"}
-            连续{" "}
-            {Number(
-              (testing.data.idleRetentionSeconds / 86400).toFixed(2),
-            )}{" "}
-            天无人访问的分享会自动移除
-          </Notice>
+          <Alert
+            tone="success"
+            title={`连接成功 · v${testing.data.version}`}
+            description={`连续 ${Number((testing.data.idleRetentionSeconds / 86400).toFixed(2))} 天无人访问的分享会自动移除`}
+          />
         ) : saving.isSuccess ? (
-          <Notice theme={theme}>配置已保存</Notice>
+          <Alert tone="success" description="配置已保存" />
         ) : null}
-        <ErrorText
-          error={config.error || saving.error || testing.error}
-          theme={theme}
-        />
+        <ErrorText error={config.error || saving.error || testing.error} />
         {config.isError ? (
-          <Action
-            theme={theme}
+          <Button
+            variant="secondary"
             icon="RefreshCw"
             onPress={() => {
               void config.refetch();
             }}
           >
             重试
-          </Action>
+          </Button>
         ) : null}
       </View>
     </View>

@@ -1,8 +1,8 @@
 {
   "id": "paseo-bg-shell",
   "name": "Paseo Background Shell",
-  "description": "Durable background shell tasks (bg_run/bg_status/bg_logs/bg_kill) with panel UI and automatic completion wake-up.",
+  "description": "Durable background shell tasks (bg_run/bg_status/bg_logs/bg_kill) with a bottom drawer panel, workspace activity indicators, and automatic completion wake-up.",
   "requirements": {
-    "paseo": ">=0.18.2"
+    "paseo": ">=0.19.1"
   }
 }

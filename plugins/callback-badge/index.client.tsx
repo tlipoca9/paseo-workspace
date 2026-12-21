@@ -1,15 +1,12 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
 import {
   defineTranslations,
-  useAgents,
-  useTranslation,
   type PluginClientContext,
-  type PluginWorkspaceRowBadgeItemProps,
+  type PluginText,
 } from "@getpaseo/plugin/client";
-import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import { createActivityIndicatorReconciler } from "./client/controller";
 import {
-  deriveCallbackBadgeState,
-  type FinishSubscriptionItem,
+  deriveWorkspaceActivityIndicators,
+  type CallbackActivityIndicatorState,
   type WatchedChildSummary,
 } from "./client/select";
 import { createCallbackStore } from "./client/store";
@@ -17,132 +14,111 @@ import { createCallbackStore } from "./client/store";
 const messages = defineTranslations({
   resources: {
     en: {
-      toggleTitle: "Waiting callbacks",
-      badge_one: "{{count}} callback",
-      badge_other: "{{count}} callbacks",
+      accessible_one: "Waiting on {{count}} callback",
+      accessible_other: "Waiting on {{count}} callbacks",
       accessibleWithNames_one: "Waiting on {{count}} callback: {{names}}",
       accessibleWithNames_other: "Waiting on {{count}} callbacks: {{names}}",
     },
     "zh-CN": {
-      toggleTitle: "等待回调",
-      badge_other: "等 {{count}} 个回调",
-      accessibleWithNames_other: "等待 {{count}} 个回调：{{names}}",
+      accessible_other: "正在等待 {{count}} 个回调",
+      accessibleWithNames_other: "正在等待 {{count}} 个回调：{{names}}",
     },
   },
 });
 
-const CHILD_TONE_WARNING = "warning";
-const CHILD_TONE_INFO = "info";
+interface ObservedAgent {
+  readonly id: string;
+  readonly background?: boolean;
+  readonly title?: string | null;
+  readonly status?: string;
+  readonly attentionReason?: string | null;
+}
 
-function ActiveWorkspaceCallbackBadge({
-  hostId,
-  workspaceSubs,
-}: {
-  hostId: string;
-  workspaceSubs: readonly FinishSubscriptionItem[];
-}) {
-  const { t } = useTranslation(messages);
-
-  const callerIds = useMemo(
-    () => new Set(workspaceSubs.map((sub) => sub.callerAgentId)),
-    [workspaceSubs],
-  );
-  const localChildIds = useMemo(
-    () => new Set(workspaceSubs.filter((sub) => !sub.serverId).map((sub) => sub.childAgentId)),
-    [workspaceSubs],
-  );
-
-  const backgroundCallerQuery = useMemo(
-    () => ({
-      hosts: [hostId],
-      where: (agent: { readonly id: string; readonly background: boolean }) =>
-        callerIds.has(agent.id) && agent.background,
-    }),
-    [hostId, callerIds],
-  );
-  const backgroundCallerRefs = useAgents(backgroundCallerQuery);
-
-  const watchedChildQuery = useMemo(
-    () => ({
-      hosts: [hostId],
-      where: (agent: { readonly id: string }) => localChildIds.has(agent.id),
-      groupBy: (agent: {
-        readonly id: string;
-        readonly title: string | null;
-        readonly status: string;
-        readonly attentionReason: string | null;
-      }) => ({
-        key: agent.id,
-        title: agent.title ?? undefined,
-        color:
-          agent.status === "error" || agent.attentionReason === "permission"
-            ? CHILD_TONE_WARNING
-            : CHILD_TONE_INFO,
-      }),
-    }),
-    [hostId, localChildIds],
-  );
-  const watchedChildGroups = useAgents(watchedChildQuery);
-
-  const badge = useMemo(() => {
-    const backgroundCallerIds = new Set(backgroundCallerRefs.map((ref) => ref.id));
-    const watchedChildrenById = new Map<string, WatchedChildSummary>();
-    for (const group of watchedChildGroups) {
-      watchedChildrenById.set(group.key, {
-        id: group.key,
-        title: group.title,
-        needsAttention: group.color === CHILD_TONE_WARNING,
-      });
-    }
-    return deriveCallbackBadgeState(workspaceSubs, {
-      backgroundCallerIds,
-      watchedChildrenById,
-    });
-  }, [workspaceSubs, backgroundCallerRefs, watchedChildGroups]);
-
-  if (!badge) return null;
-
-  const label = t("badge", { count: badge.count });
-  const accessibilityLabel =
-    badge.childNames.length > 0
-      ? t("accessibleWithNames", {
-          count: badge.count,
-          names: badge.childNames.join(", "),
-        })
-      : label;
-
-  return (
-    <WorkspaceRowBadge
-      icon="Clock"
-      label={label}
-      tone={badge.tone}
-      accessibilityLabel={accessibilityLabel}
-    />
-  );
+function formatIndicatorLabel(state: CallbackActivityIndicatorState): PluginText {
+  return state.childNames.length > 0
+    ? messages.message("accessibleWithNames", {
+        count: state.count,
+        names: state.childNames.join(", "),
+      })
+    : messages.message("accessible", { count: state.count });
 }
 
 export default function contribute(client: PluginClientContext) {
   const store = createCallbackStore(client.paseo.agents.finishSubscriptions);
+  const backgroundCallerIds = new Set<string>();
+  const watchedChildrenById = new Map<string, WatchedChildSummary>();
+  const lifetime = new AbortController();
+  let stopped = false;
 
-  function WorkspaceCallbackBadge({ host, workspaceId }: PluginWorkspaceRowBadgeItemProps) {
-    const getSnapshot = useCallback(
-      () => store.getWorkspaceSubscriptions(workspaceId),
-      [workspaceId],
-    );
-    const workspaceSubs = useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
-    if (workspaceSubs.length === 0) return null;
-    return <ActiveWorkspaceCallbackBadge hostId={host.id} workspaceSubs={workspaceSubs} />;
-  }
-
-  const removeBadge = client.addWorkspaceRowBadgeItem({
-    id: "waiting-callbacks",
-    title: messages.message("toggleTitle"),
-    icon: "Clock",
-    Component: WorkspaceCallbackBadge,
+  const reconciler = createActivityIndicatorReconciler<PluginText>({
+    addActivityIndicator: (contribution) => client.addActivityIndicator(contribution),
+    formatLabel: formatIndicatorLabel,
   });
 
+  const syncIndicators = () => {
+    if (stopped) return;
+    const desired = deriveWorkspaceActivityIndicators(store.getAllWorkspaceSubscriptions(), {
+      backgroundCallerIds,
+      watchedChildrenById,
+    });
+    reconciler.sync(desired);
+  };
+
+  const applyAgent = (agent: ObservedAgent) => {
+    if (agent.background) {
+      backgroundCallerIds.add(agent.id);
+    } else {
+      backgroundCallerIds.delete(agent.id);
+    }
+    watchedChildrenById.set(agent.id, {
+      id: agent.id,
+      title: agent.title ?? null,
+      needsAttention: agent.status === "error" || agent.attentionReason === "permission",
+    });
+  };
+
+  const unsubscribeStore = store.subscribe(syncIndicators);
+
+  void client.paseo.agents
+    .list({ subscribe: {}, signal: lifetime.signal })
+    .then(({ subscription }) => {
+      if (stopped) return;
+      subscription.subscribe({
+        snapshot: ({ entries }) => {
+          if (stopped) return;
+          backgroundCallerIds.clear();
+          watchedChildrenById.clear();
+          for (const { agent } of entries) {
+            applyAgent(agent);
+          }
+          syncIndicators();
+        },
+        update: (message) => {
+          if (stopped || message.type !== "agent_update") return;
+          const update = message.payload;
+          if (update.kind === "remove") {
+            backgroundCallerIds.delete(update.agentId);
+            watchedChildrenById.delete(update.agentId);
+          } else {
+            applyAgent(update.agent);
+          }
+          syncIndicators();
+        },
+      });
+    })
+    .catch((error) => {
+      if (!stopped) {
+        console.error("Callback Badge: agent observation failed", error);
+      }
+    });
+
+  syncIndicators();
+
   return () => {
-    removeBadge();
+    stopped = true;
+    lifetime.abort();
+    unsubscribeStore();
+    reconciler.dispose();
     store.dispose();
   };
 }

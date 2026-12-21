@@ -116,38 +116,52 @@ export function isIssueStatus(status: BgTaskStatus): boolean {
   return status === "failed" || status === "timed_out" || status === "interrupted";
 }
 
-export interface WorkspaceBadgeState {
-  readonly runningCount: number;
+export const SPLIT_LAYOUT_MIN_WIDTH = 620;
+
+export function isSplitLayoutWidth(width: number): boolean {
+  return Number.isFinite(width) && width >= SPLIT_LAYOUT_MIN_WIDTH;
+}
+
+export const RECENT_ATTENTION_WINDOW_MS = 30 * 60 * 1000;
+
+export type WorkspaceActivityIndicatorState =
+  | { readonly tone: "running"; readonly count: number }
+  | { readonly tone: "attention"; readonly count: number };
+
+type ActivityTaskInput = Pick<BgTaskSnapshot, "status" | "exitCode" | "startedAt" | "endedAt">;
+
+function isFailedOrNonZero(task: ActivityTaskInput): boolean {
+  return isIssueStatus(task.status) || (task.exitCode !== null && task.exitCode !== 0);
+}
+
+function isRecentTask(task: ActivityTaskInput, nowMs: number): boolean {
+  const ts = Date.parse(task.endedAt ?? task.startedAt);
+  if (Number.isNaN(ts)) return true;
+  return nowMs - ts <= RECENT_ATTENTION_WINDOW_MS;
 }
 
 /**
- * Sidebar workspace badges only surface actively running tasks so resolved or
- * historical non-zero exits never linger as permanent alarm indicators.
+ * Quiet workspace activity indicator derivation:
+ * - "running" while any task in the workspace is actively running
+ * - "attention" when a recent task failed or exited non-zero
+ * - null when clean/idle so the indicator is removed
  */
-export function resolveWorkspaceBadgeState(
-  tasks: readonly Pick<BgTaskSnapshot, "status">[],
-): WorkspaceBadgeState | null {
-  const runningCount = tasks.filter((task) => task.status === "running").length;
-  return runningCount > 0 ? { runningCount } : null;
-}
-
-export type ComposerPillState =
-  | { readonly kind: "running"; readonly count: number }
-  | { readonly kind: "tasks"; readonly count: number };
-
-/**
- * Composer pills highlight live running tasks and otherwise stay neutral so
- * historical failures do not keep red/yellow badges pinned in the composer.
- */
-export function resolveComposerPillState(
-  tasks: readonly Pick<BgTaskSnapshot, "status">[],
-): ComposerPillState | null {
+export function resolveWorkspaceActivityIndicator(
+  tasks: readonly ActivityTaskInput[],
+  nowMs: number = Date.now(),
+): WorkspaceActivityIndicatorState | null {
   if (tasks.length === 0) return null;
   const runningCount = tasks.filter((task) => task.status === "running").length;
   if (runningCount > 0) {
-    return { kind: "running", count: runningCount };
+    return { tone: "running", count: runningCount };
   }
-  return { kind: "tasks", count: tasks.length };
+  const recentIssueCount = tasks.filter(
+    (task) => isFailedOrNonZero(task) && isRecentTask(task, nowMs),
+  ).length;
+  if (recentIssueCount > 0) {
+    return { tone: "attention", count: recentIssueCount };
+  }
+  return null;
 }
 
 export type RelativeTimeParts =

@@ -40,7 +40,7 @@ export function createBgShellTools(
           const snapshot = await paseo.agents.ref(agent.id).refresh();
           workspaceId = snapshot?.agent?.workspaceId ?? null;
         } catch {
-          // Best-effort workspace association for sidebar badge.
+          // Best-effort workspace association for the workspace activity indicator.
         }
       }
       const task = await manager.start({

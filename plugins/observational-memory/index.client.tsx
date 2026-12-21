@@ -1,11 +1,24 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { omTriggerActionRpc } from "./shared/om-contracts.ts";
+import { omPinNoteRpc, omTriggerActionRpc, type OmPinNoteInput, type OmPinNoteOutput } from "./shared/om-contracts.ts";
 import { omMessages } from "./client/i18n.ts";
-import { createOmComposerController } from "./client/om-composer-controller.tsx";
+import { createOmActivityController } from "./client/om-activity-controller.ts";
 import { OmAgentPanel } from "./client/om-panel.tsx";
 import { OmSettingsScreen } from "./client/om-settings.tsx";
 
 const MEMORY_PANEL_ID = "memory";
+const OM_PIN_NOTE_BRIDGE_KEY = Symbol.for("paseo.observationalMemory.pinNote");
+
+type OmPinNoteBridgeFn = (input: OmPinNoteInput) => Promise<OmPinNoteOutput>;
+
+function registerOmPinNoteBridge(handler: OmPinNoteBridgeFn): () => void {
+  const scope = globalThis as Record<PropertyKey, unknown>;
+  scope[OM_PIN_NOTE_BRIDGE_KEY] = handler;
+  return () => {
+    if (scope[OM_PIN_NOTE_BRIDGE_KEY] === handler) {
+      delete scope[OM_PIN_NOTE_BRIDGE_KEY];
+    }
+  };
+}
 
 export default function contribute(client: PluginClientContext) {
   const removeSettings = client.addSettingsScreen({
@@ -19,6 +32,7 @@ export default function contribute(client: PluginClientContext) {
     id: MEMORY_PANEL_ID,
     title: omMessages.message("plugin.panelTitle"),
     icon: "Brain",
+    locations: ["drawer"],
     Component: OmAgentPanel,
   });
 
@@ -53,10 +67,12 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
-  const removePills = createOmComposerController(client, MEMORY_PANEL_ID);
+  const removeActivityIndicators = createOmActivityController(client, MEMORY_PANEL_ID);
+  const removePinNoteBridge = registerOmPinNoteBridge((input) => client.rpc(omPinNoteRpc, input));
 
   return () => {
-    removePills();
+    removePinNoteBridge();
+    removeActivityIndicators();
     removeSlashCommand();
     removeCommandCenter();
     removePanel();

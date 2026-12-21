@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
+import { Alert, Button, Card } from "@getpaseo/plugin/client/ui";
 import type { Publication } from "../shared/contracts";
 import { isPublishing } from "../shared/publication";
-import { Action, type Theme } from "./components";
-import { palette, radius, styles } from "./theme";
+import { palette, styles, type Theme } from "./theme";
 
 function size(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -54,16 +54,7 @@ export function UploadProgress({
     completed: "分享已生成",
   }[job.phase];
   return (
-    <View
-      style={{
-        gap: 8,
-        padding: 12,
-        borderRadius: radius.card,
-        borderWidth: 1,
-        borderColor: c.border,
-        backgroundColor: c.card,
-      }}
-    >
+    <Card style={{ gap: 8, padding: 12 }}>
       <View style={[styles.row, { justifyContent: "space-between" }]}>
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
           <Text
@@ -80,13 +71,13 @@ export function UploadProgress({
           </Text>
         </View>
         {active ? (
-          <Action theme={theme} quiet onPress={onCancel}>
+          <Button variant="ghost" size="sm" onPress={onCancel}>
             取消上传
-          </Action>
+          </Button>
         ) : (
-          <Action theme={theme} quiet onPress={onRetry}>
+          <Button variant="ghost" size="sm" onPress={onRetry}>
             继续上传
-          </Action>
+          </Button>
         )}
       </View>
       {job.phase === "uploading" || job.phase === "saving" ? (
@@ -101,7 +92,7 @@ export function UploadProgress({
             }}
             style={{
               height: 6,
-              borderRadius: 3,
+              borderRadius: theme.radius.pill,
               overflow: "hidden",
               backgroundColor: c.border,
             }}
@@ -134,10 +125,8 @@ export function UploadProgress({
       ) : job.phase === "preparing" ? (
         <ActivityIndicator size="small" color={c.foregroundMuted} />
       ) : null}
-      {job.phase === "failed" ? (
-        <Text style={[styles.caption, { color: c.statusDanger }]}>
-          {job.error}
-        </Text>
+      {job.phase === "failed" && job.error ? (
+        <Alert tone="error" size="sm" description={job.error} />
       ) : null}
       {reconnecting ? (
         <Text style={[styles.caption, { color: c.foregroundMuted }]}>
@@ -148,6 +137,6 @@ export function UploadProgress({
           可关闭面板，重新打开后继续查看进度
         </Text>
       ) : null}
-    </View>
+    </Card>
   );
 }

@@ -3,22 +3,22 @@ import {
   ActivityIndicator,
   Text,
   View,
-  type FlatList as NativeFlatList,
 } from "react-native";
 import { useMutation } from "@tanstack/react-query";
 import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/react-native";
-import { FlatList, copyText, ExternalLink } from "@getpaseo/plugin/client/ui";
-import { preview, type Entry } from "../shared/contracts";
 import {
-  Action,
+  Alert,
+  Button,
   Card,
-  ErrorText,
-  Field,
-  Heading,
-  type Theme,
-} from "./components";
-import { monoText, palette, styles } from "./theme";
+  CodeText,
+  CopyButton,
+  ExternalLink,
+  FlatList,
+  Icon,
+} from "@getpaseo/plugin/client/ui";
+import { preview, type Entry } from "../shared/contracts";
+import { ErrorText, Field, Heading } from "./components";
+import { palette, styles } from "./theme";
 import { PreviewEntry } from "./entry";
 import { selectThrough } from "./selection";
 import { useVisibleEnd } from "./use-visible-end";
@@ -44,9 +44,10 @@ function AgentPreview({
   const creation = usePublication(params.agentId);
   const [title, setTitle] = useState("");
   const [selected, setSelected] = useState(new Set<string>());
-  const [copyError, setCopyError] = useState<unknown>();
-  const [copied, setCopied] = useState(false);
-  const list = useRef<NativeFlatList<Entry>>(null);
+  const [linkError, setLinkError] = useState<unknown>();
+  const list = useRef<{
+    scrollToOffset(params: { offset: number; animated?: boolean }): void;
+  } | null>(null);
   const { viewport, rows, visibleEnd, refresh } = useVisibleEnd();
   const capture = useMutation({
     mutationFn: () => load({ agentId: params.agentId }),
@@ -69,8 +70,7 @@ function AgentPreview({
       return next;
     });
   const generate = () => {
-    setCopied(false);
-    setCopyError(undefined);
+    setLinkError(undefined);
     creation.start({
       draftId: capture.data!.draftId,
       title,
@@ -90,30 +90,34 @@ function AgentPreview({
         icon="Share2"
       >
         <View style={styles.row}>
-          <Action
-            theme={theme}
-            quiet
+          <Button
+            variant="ghost"
+            size="sm"
             icon="RefreshCw"
-            busy={capture.isPending}
+            loading={capture.isPending}
             disabled={creation.isPending}
             onPress={() => {
               creation.reset();
-              setCopied(false);
               capture.mutate();
             }}
           >
             {capture.isPending ? "读取会话…" : "重新加载"}
-          </Action>
-          <Action theme={theme} quiet icon="Link" onPress={openShares}>
+          </Button>
+          <Button variant="ghost" size="sm" icon="Link" onPress={openShares}>
             已分享链接
-          </Action>
-          <Action theme={theme} quiet icon="Settings2" onPress={openSettings}>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="Settings2"
+            onPress={openSettings}
+          >
             服务设置
-          </Action>
+          </Button>
         </View>
       </Heading>
       {capture.data && !capture.isPending ? (
-        <Card theme={theme} style={{ gap: 16 }}>
+        <Card style={{ gap: 16 }}>
           <Field
             theme={theme}
             label="分享标题"
@@ -122,14 +126,14 @@ function AgentPreview({
             maxLength={200}
           />
           {imageFailures > 0 ? (
-            <Text style={[styles.body, { color: c.statusDanger }]}>
-              {imageFailures}{" "}
-              条记录的图片未保存。请查看记录中的原因，恢复图片后重新加载，或取消选择这些记录。
-            </Text>
+            <Alert
+              tone="warning"
+              description={`${imageFailures} 条记录的图片未保存。请查看记录中的原因，恢复图片后重新加载，或取消选择这些记录。`}
+            />
           ) : null}
         </Card>
       ) : capture.isPending ? (
-        <Card theme={theme}>
+        <Card>
           <View style={styles.row}>
             <ActivityIndicator size="small" color={c.foregroundMuted} />
             <Text style={[styles.body, { color: c.foregroundMuted }]}>
@@ -139,33 +143,25 @@ function AgentPreview({
         </Card>
       ) : null}
       {creation.data ? (
-        <Card theme={theme}>
+        <Card style={{ gap: 12 }}>
           <View style={styles.row}>
             <Icon name="CircleCheck" size={16} color={c.statusSuccess} />
             <Text style={[styles.heading, { color: c.foreground }]}>
               分享链接已生成
             </Text>
           </View>
-          <Text
-            {...monoText}
-            selectable
-            style={[styles.code, { color: c.foregroundMuted }]}
-          >
+          <CodeText selectable tone="muted" size="sm">
             {creation.data.url}
-          </Text>
+          </CodeText>
           <View style={styles.row}>
-            <Action
-              theme={theme}
-              icon={copied ? "Check" : "Copy"}
-              onPress={() => {
-                void copyText(creation.data!.url)
-                  .then(() => setCopied(true))
-                  .catch(setCopyError);
-              }}
-            >
-              {copied ? "已复制" : "复制链接"}
-            </Action>
-            <ExternalLink href={creation.data.url} onError={setCopyError}>
+            <CopyButton
+              text={creation.data.url}
+              label="复制链接"
+              copiedLabel="已复制"
+              variant="secondary"
+              size="sm"
+            />
+            <ExternalLink href={creation.data.url} onError={setLinkError}>
               <Text style={[styles.label, { color: c.foreground, padding: 8 }]}>
                 打开阅读页
               </Text>
@@ -173,10 +169,7 @@ function AgentPreview({
           </View>
         </Card>
       ) : null}
-      <ErrorText
-        error={capture.error || creation.error || copyError}
-        theme={theme}
-      />
+      <ErrorText error={capture.error || creation.error || linkError} />
       {capture.data && !capture.isPending ? (
         <View
           style={[
@@ -189,9 +182,9 @@ function AgentPreview({
             {capture.data.snapshot.entries.length}
           </Text>
           <View style={styles.row}>
-            <Action
-              theme={theme}
-              quiet
+            <Button
+              variant="ghost"
+              size="sm"
               onPress={() =>
                 setSelected(
                   new Set(
@@ -201,10 +194,14 @@ function AgentPreview({
               }
             >
               全选
-            </Action>
-            <Action theme={theme} quiet onPress={() => setSelected(new Set())}>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onPress={() => setSelected(new Set())}
+            >
               清空选择
-            </Action>
+            </Button>
           </View>
         </View>
       ) : null}
@@ -214,7 +211,9 @@ function AgentPreview({
     <View style={{ flex: 1, minHeight: 0 }}>
       <View ref={viewport} onLayout={refresh} style={{ flex: 1, minHeight: 0 }}>
         <FlatList
-          ref={list}
+          ref={(node) => {
+            list.current = node;
+          }}
           style={{ flex: 1 }}
           key={capture.data?.draftId || "loading"}
           data={capture.isPending ? [] : capture.data?.snapshot.entries || []}
@@ -273,8 +272,9 @@ function AgentPreview({
               </Text>
             </View>
             <View style={[styles.row, { justifyContent: "space-between" }]}>
-              <Action
-                theme={theme}
+              <Button
+                variant="secondary"
+                size="sm"
                 icon="ListStart"
                 disabled={visibleEnd < 0 || creation.isPending}
                 onPress={() => {
@@ -284,17 +284,17 @@ function AgentPreview({
                 }}
               >
                 选择到这里
-              </Action>
-              <Action
-                theme={theme}
-                primary
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 icon="Share2"
-                busy={creation.isPending}
+                loading={creation.isPending}
                 disabled={!title.trim() || !selected.size}
                 onPress={generate}
               >
                 {creation.isPending ? "正在上传…" : "生成分享链接"}
-              </Action>
+              </Button>
             </View>
             <Text style={[styles.caption, { color: c.foregroundMuted }]}>
               选择从开头到当前可见的最后一条，取消后续记录。

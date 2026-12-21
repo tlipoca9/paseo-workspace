@@ -13,6 +13,7 @@ export interface FinishSubscriptionsSource {
 export interface CallbackStore {
   subscribe(listener: () => void): () => void;
   getWorkspaceSubscriptions(workspaceId: string): readonly FinishSubscriptionItem[];
+  getAllWorkspaceSubscriptions(): ReadonlyMap<string, readonly FinishSubscriptionItem[]>;
   dispose(): void;
 }
 
@@ -108,6 +109,9 @@ export function createCallbackStore(
     },
     getWorkspaceSubscriptions(workspaceId) {
       return byWorkspace.get(workspaceId) ?? EMPTY_SUBSCRIPTIONS;
+    },
+    getAllWorkspaceSubscriptions() {
+      return byWorkspace;
     },
     dispose() {
       if (disposed) return;

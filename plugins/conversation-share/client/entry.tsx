@@ -1,10 +1,14 @@
 import { useState, type Ref } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
-import { ScrollView, copyText } from "@getpaseo/plugin/client/ui";
+import {
+  Badge,
+  CodeText,
+  CopyButton,
+  Icon,
+  ScrollView,
+} from "@getpaseo/plugin/client/ui";
 import type { Entry } from "../shared/contracts";
-import { Action, ErrorText, type Theme } from "./components";
-import { monoText, palette, radius, styles } from "./theme";
+import { palette, styles, type Theme } from "./theme";
 import { SnapshotMarkdown } from "./snapshot-markdown";
 
 const labels = {
@@ -38,13 +42,11 @@ function CodeBlock({
   theme: Theme;
 }) {
   const c = palette(theme);
-  const [copied, setCopied] = useState(false);
-  const [error, setError] = useState<unknown>();
   return (
     <View
       style={{
         backgroundColor: c.code,
-        borderRadius: radius.block,
+        borderRadius: theme.radius.control,
         borderWidth: 1,
         borderColor: c.borderSubtle,
         overflow: "hidden",
@@ -56,6 +58,8 @@ function CodeBlock({
           justifyContent: "space-between",
           alignItems: "center",
           paddingLeft: 12,
+          paddingRight: 4,
+          paddingVertical: 4,
           borderBottomWidth: 1,
           borderBottomColor: c.borderSubtle,
           backgroundColor: c.card,
@@ -64,32 +68,21 @@ function CodeBlock({
         <Text style={[styles.label, { color: c.foregroundMuted }]}>
           {label}
         </Text>
-        <Action
-          theme={theme}
-          quiet
-          icon={copied ? "Check" : "Copy"}
-          onPress={() => {
-            setError(undefined);
-            void copyText(text)
-              .then(() => setCopied(true))
-              .catch(setError);
-          }}
-        >
-          {copied ? "已复制" : "复制"}
-        </Action>
+        <CopyButton
+          text={text}
+          label="复制"
+          copiedLabel="已复制"
+          size="sm"
+          variant="ghost"
+        />
       </View>
       <ScrollView style={{ maxHeight: 320 }} nestedScrollEnabled>
         <ScrollView horizontal contentContainerStyle={{ padding: 12 }}>
-          <Text
-            {...monoText}
-            selectable
-            style={[styles.code, { color: c.foreground }]}
-          >
+          <CodeText selectable size="code">
             {text}
-          </Text>
+          </CodeText>
         </ScrollView>
       </ScrollView>
-      <ErrorText error={error} theme={theme} />
     </View>
   );
 }
@@ -157,7 +150,7 @@ export function PreviewEntry({
           height: 36,
           alignItems: "center",
           justifyContent: "center",
-          borderRadius: radius.block,
+          borderRadius: theme.radius.control,
           backgroundColor: focused || pressed ? c.hover : "transparent",
         })}
       >
@@ -165,7 +158,7 @@ export function PreviewEntry({
           style={{
             width: 18,
             height: 18,
-            borderRadius: radius.chip,
+            borderRadius: theme.radius.sm,
             borderWidth: 1,
             borderColor: selected ? c.accent : c.foregroundMuted,
             backgroundColor: selected ? c.accent : "transparent",
@@ -191,7 +184,7 @@ export function PreviewEntry({
             style={{
               borderWidth: 1,
               borderColor: headerFocused ? c.accent : c.borderSubtle,
-              borderRadius: radius.card,
+              borderRadius: theme.radius.panel,
               overflow: "hidden",
               backgroundColor: c.surface0,
             }}
@@ -234,48 +227,23 @@ export function PreviewEntry({
                   {item.name || labels[item.kind]}
                 </Text>
                 {item.kind === "tool" && summary ? (
-                  <Text
-                    {...monoText}
-                    numberOfLines={1}
-                    style={[styles.code, { color: c.foreground }]}
-                  >
+                  <CodeText numberOfLines={1} size="xs">
                     {summary}
-                  </Text>
+                  </CodeText>
                 ) : null}
               </View>
               {item.status ? (
-                <View
-                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                >
-                  <Icon
-                    name={
-                      item.status === "failed"
-                        ? "CircleX"
-                        : item.status === "completed"
-                          ? "CircleCheck"
-                          : "Clock3"
-                    }
-                    size={12}
-                    color={
-                      item.status === "failed"
-                        ? c.statusDanger
-                        : c.foregroundMuted
-                    }
-                  />
-                  <Text
-                    style={[
-                      styles.caption,
-                      {
-                        color:
-                          item.status === "failed"
-                            ? c.statusDanger
-                            : c.foregroundMuted,
-                      },
-                    ]}
-                  >
-                    {statuses[item.status] || item.status}
-                  </Text>
-                </View>
+                <Badge
+                  label={statuses[item.status] || item.status}
+                  tone={
+                    item.status === "failed"
+                      ? "danger"
+                      : item.status === "completed"
+                        ? "success"
+                        : "neutral"
+                  }
+                  size="xs"
+                />
               ) : null}
               <Text style={[styles.caption, { color: c.foregroundMuted }]}>
                 #{index + 1}
@@ -336,9 +304,9 @@ export function PreviewEntry({
               width: item.kind === "user" ? undefined : "100%",
               paddingHorizontal: item.kind === "user" ? 12 : 0,
               paddingVertical: item.kind === "user" ? 8 : 4,
-              borderRadius: radius.card,
+              borderRadius: theme.radius.panel,
               borderTopRightRadius:
-                item.kind === "user" ? radius.chip : radius.card,
+                item.kind === "user" ? theme.radius.sm : theme.radius.panel,
               borderWidth: item.kind === "user" ? 1 : 0,
               borderColor: c.userBorder,
               backgroundColor:

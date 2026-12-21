@@ -1,29 +1,34 @@
-/**
- * Refactoring UI Constraint Brief (Workflow B / C):
- * - Content hierarchy:
- *   - Primary: Task name & live/terminal status (icon + semantic tint + label, never color alone).
- *   - Secondary: Command preview, elapsed/duration (tabular-nums), exit code, working dir.
- *   - Tertiary: Relative timestamps, PID, notification indicator, secondary log controls.
- * - Action pyramid:
- *   - One primary contextual action per task view (Stop when running; Re-run when failed/interrupted/done).
- *   - Secondary actions: Copy command/logs, Follow live tail, Head/Tail switch.
- *   - Tertiary actions: Dismiss, Clear finished, Open panel link.
- * - Scales & tokens:
- *   - All colors derived strictly from Paseo `theme.colors` (supports light & dark themes, WCAG AA).
- *   - Spacing scale: 4 / 8 / 12 / 16 / 20 px; outer group spacing > inner item spacing.
- *   - Type scale: 11 / 12 / 13 / 15 px with 2 UI weights (500 / 600) + monospace log/command well.
- *   - Empty states hide inert scope/filter toolbars; pure React Native primitives (no DOM/HTML).
- */
-
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pressable, Text, View } from "react-native";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { Pressable, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import {
   useRpc,
   useTranslation,
   type PluginAgentPanelProps,
-  type PluginButtonContentProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CodeText,
+  CopyButton,
+  EmptyState,
+  Icon,
+  IconButton,
+  PaneToolbar,
+  ScrollView,
+  SearchField,
+  SegmentedControl,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
 import {
   bgTaskDismissRpc,
   bgTaskKillRpc,
@@ -32,8 +37,9 @@ import {
   type BgTaskSnapshot,
 } from "../shared/contracts.ts";
 import { bgMessages, classifyHumanNote, statusLabelKey } from "./bg-i18n.ts";
+import { clearLogHighlights, syncLogHighlights } from "./bg-log-highlight.ts";
 import type { BgTasksStore } from "./bg-store.ts";
-import { deriveBgTokens, getStatusPresentation, type BgTokens } from "./bg-theme.ts";
+import { deriveBgTokens, getStatusPresentation } from "./bg-theme.ts";
 import {
   filterLogLines,
   formatBytes,
@@ -41,6 +47,7 @@ import {
   formatDuration,
   getRelativeTimeParts,
   isIssueStatus,
+  isSplitLayoutWidth,
   liveDurationMs,
   shortPath,
   stripAnsi,
@@ -53,470 +60,55 @@ interface ScrollToEndHandle {
 const LOG_FETCH_BYTES = 32 * 1024;
 const LIVE_POLL_MS = 1500;
 
-function useNowTick(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
+/**
+ * Leaf timer component: isolates the 1-second running-duration tick so the
+ * task list and log viewport never re-render every second.
+ */
+export const ElapsedDuration = memo(function ElapsedDuration({
+  task,
+  style,
+}: {
+  task: Pick<BgTaskSnapshot, "status" | "startedAt" | "durationMs">;
+  style?: TextStyle;
+}) {
+  const isRunning = task.status === "running";
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   useEffect(() => {
-    if (!active) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [active]);
-  return now;
-}
+  }, [isRunning, task.startedAt]);
 
-function StatusBadge({
-  status,
-  tokens,
-  label,
-}: {
-  status: BgTaskSnapshot["status"];
-  tokens: BgTokens;
-  label: string;
-}) {
-  const pres = getStatusPresentation(status, tokens);
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 5,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 6,
-        backgroundColor: pres.tint,
-        borderWidth: 1,
-        borderColor: pres.border,
-        alignSelf: "flex-start",
-      }}
-    >
-      <Icon name={pres.icon} size={12} color={pres.color} />
-      <Text style={{ color: pres.color, fontSize: 11, fontWeight: "600" }}>{label}</Text>
-    </View>
-  );
-}
-
-function IconButton({
-  icon,
-  label,
-  color,
-  tokens,
-  onPress,
-  disabled,
-  active,
-  size = 13,
-}: {
-  icon: string;
-  label: string;
-  color: string;
-  tokens: BgTokens;
-  onPress: () => void;
-  disabled?: boolean;
-  active?: boolean;
-  size?: number;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
-      hitSlop={4}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        width: 28,
-        height: 28,
-        borderRadius: 6,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: active
-          ? tokens.accentTint
-          : pressed
-            ? tokens.surface2
-            : "transparent",
-        opacity: disabled ? 0.45 : 1,
-      })}
-    >
-      <Icon name={icon} size={size} color={active ? tokens.accent : color} />
-    </Pressable>
-  );
-}
-
-export function BgTasksPopoverContent({
-  agentId,
-  workspaceId,
-  store,
-  theme,
-  layout,
-  close,
-  onOpenPanel,
-}: PluginButtonContentProps & {
-  agentId: string;
-  workspaceId: string;
-  store: BgTasksStore;
-  onOpenPanel: (workspaceId: string, agentId: string, taskId?: string) => void;
-}) {
-  const { t } = useTranslation(bgMessages);
-  const toast = useToast();
-  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-  const tasks = useMemo(
-    () => state.tasks.filter((task) => task.agentId === agentId),
-    [state.tasks, agentId],
-  );
-  const runningCount = useMemo(
-    () => tasks.filter((task) => task.status === "running").length,
-    [tasks],
-  );
-  const hasFinished = tasks.length > runningCount;
-  const now = useNowTick(runningCount > 0);
-  const tokens = useMemo(() => deriveBgTokens(theme.colors), [theme.colors]);
-
-  const killRpc = useRpc(bgTaskKillRpc);
-  const rerunRpc = useRpc(bgTaskRerunRpc);
-  const dismissRpc = useRpc(bgTaskDismissRpc);
-  const [busyId, setBusyId] = useState<string | null>(null);
-
-  const handleStop = useCallback(
-    async (task: BgTaskSnapshot) => {
-      setBusyId(task.id);
-      try {
-        const res = await killRpc({ taskId: task.id });
-        if (res.ok) {
-          toast.show(t("toastStopped", { name: task.name }), { variant: "info" });
-        } else {
-          toast.error(t("toastActionFailed", { error: res.error ?? "unknown" }));
-        }
-      } catch (err) {
-        toast.error(
-          t("toastActionFailed", { error: err instanceof Error ? err.message : String(err) }),
-        );
-      } finally {
-        setBusyId(null);
-      }
-    },
-    [killRpc, t, toast],
-  );
-
-  const handleRerun = useCallback(
-    async (task: BgTaskSnapshot) => {
-      setBusyId(task.id);
-      try {
-        const res = await rerunRpc({ taskId: task.id });
-        if (res.ok && res.task) {
-          store.selectTask(agentId, res.task.id);
-          toast.show(t("toastRerun", { name: res.task.name }), { variant: "success" });
-        } else {
-          toast.error(t("toastActionFailed", { error: res.error ?? "unknown" }));
-        }
-      } catch (err) {
-        toast.error(
-          t("toastActionFailed", { error: err instanceof Error ? err.message : String(err) }),
-        );
-      } finally {
-        setBusyId(null);
-      }
-    },
-    [agentId, rerunRpc, store, t, toast],
-  );
-
-  const handleClearFinished = useCallback(async () => {
-    try {
-      const res = await dismissRpc({ agentId });
-      if (res.removed > 0) {
-        toast.show(t("toastCleared", { count: res.removed }), { variant: "default" });
-      }
-    } catch (err) {
-      toast.error(
-        t("toastActionFailed", { error: err instanceof Error ? err.message : String(err) }),
-      );
-    }
-  }, [agentId, dismissRpc, t, toast]);
-
-  const summaryText =
-    runningCount > 0
-      ? t("popoverSummaryRunning", { running: runningCount, total: tasks.length })
-      : t("popoverSummaryTotal", { count: tasks.length });
+  const ms = isRunning
+    ? liveDurationMs(task as BgTaskSnapshot, nowMs)
+    : task.durationMs;
 
   return (
-    <View
-      style={{
-        minWidth: layout.compact ? undefined : 316,
-        maxWidth: layout.compact ? undefined : 380,
-        gap: 8,
-      }}
-    >
-      {/* Header */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-        }}
-      >
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>
-            {t("popoverTitle")}
-          </Text>
-          {tasks.length > 0 ? (
-            <Text
-              style={{
-                color: tokens.foregroundMuted,
-                fontSize: 11,
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {summaryText}
-            </Text>
-          ) : null}
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("popoverOpenPanel")}
-          onPress={() => {
-            onOpenPanel(workspaceId, agentId);
-            close();
-          }}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: 6,
-            backgroundColor: pressed ? tokens.surface2 : "transparent",
-          })}
-        >
-          <Text style={{ color: tokens.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-            {t("popoverOpenPanel")}
-          </Text>
-          <Icon name="ArrowUpRight" size={13} color={tokens.foregroundMuted} />
-        </Pressable>
-      </View>
-
-      {/* Body */}
-      {tasks.length === 0 ? (
-        <View
-          style={{
-            alignItems: "center",
-            paddingVertical: 20,
-            paddingHorizontal: 12,
-            gap: 8,
-          }}
-        >
-          <View
-            style={{
-              width: 36,
-              height: 36,
-              borderRadius: 18,
-              backgroundColor: tokens.neutralTint,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon name="Terminal" size={16} color={tokens.foregroundMuted} />
-          </View>
-          <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "600" }}>
-            {t("popoverEmptyTitle")}
-          </Text>
-          <Text
-            style={{
-              color: tokens.foregroundMuted,
-              fontSize: 12,
-              lineHeight: 17,
-              textAlign: "center",
-            }}
-          >
-            {t("popoverEmptyHint")}
-          </Text>
-        </View>
-      ) : (
-        <View
-          style={{
-            borderTopWidth: 1,
-            borderTopColor: tokens.hairline,
-          }}
-        >
-          {tasks.map((task, idx) => {
-            const pres = getStatusPresentation(task.status, tokens);
-            const preview = formatCommandPreview(task.command);
-            const classifiedNote = classifyHumanNote(task.status, task.note);
-            const noteText = classifiedNote
-              ? "key" in classifiedNote
-                ? t(classifiedNote.key)
-                : classifiedNote.raw
-              : null;
-            const isBusy = busyId === task.id;
-            const isIssue = isIssueStatus(task.status);
-            const durationText = formatDuration(liveDurationMs(task, now));
-
-            return (
-              <View
-                key={task.id}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingVertical: 8,
-                  borderBottomWidth: idx === tasks.length - 1 ? 0 : 1,
-                  borderBottomColor: tokens.hairline,
-                }}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={task.name}
-                  onPress={() => {
-                    store.selectTask(agentId, task.id);
-                    onOpenPanel(workspaceId, agentId, task.id);
-                    close();
-                  }}
-                  style={({ pressed }) => ({
-                    flex: 1,
-                    minWidth: 0,
-                    flexDirection: "row",
-                    alignItems: "flex-start",
-                    gap: 8,
-                    paddingHorizontal: 6,
-                    paddingVertical: 4,
-                    borderRadius: 6,
-                    backgroundColor: pressed ? tokens.surface2 : "transparent",
-                  })}
-                >
-                  <View style={{ paddingTop: 2 }}>
-                    <Icon name={pres.icon} size={15} color={pres.color} />
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "baseline",
-                        justifyContent: "space-between",
-                        gap: 8,
-                      }}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          flex: 1,
-                          color: tokens.foreground,
-                          fontSize: 13,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {task.name}
-                      </Text>
-                      <Text
-                        style={{
-                          color: tokens.foregroundMuted,
-                          fontSize: 11,
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {durationText}
-                      </Text>
-                    </View>
-
-                    {noteText ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: tokens.warning, fontSize: 11, lineHeight: 15 }}
-                      >
-                        {noteText}
-                      </Text>
-                    ) : (
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: tokens.foregroundMuted,
-                          fontSize: 11,
-                          fontFamily: tokens.monoFont,
-                        }}
-                      >
-                        {task.status === "failed" && task.exitCode !== null
-                          ? `${t("metaExitCode", { code: task.exitCode })} · ${preview.firstLine}`
-                          : preview.firstLine}
-                      </Text>
-                    )}
-                  </View>
-                </Pressable>
-
-                {/* Single contextual quick action (sibling Pressable, never nested) */}
-                {task.status === "running" ? (
-                  <IconButton
-                    icon="Square"
-                    label={t("actionStop")}
-                    color={tokens.danger}
-                    tokens={tokens}
-                    disabled={isBusy}
-                    size={12}
-                    onPress={() => void handleStop(task)}
-                  />
-                ) : isIssue ? (
-                  <IconButton
-                    icon="RotateCw"
-                    label={t("actionRerun")}
-                    color={tokens.accent}
-                    tokens={tokens}
-                    disabled={isBusy}
-                    size={13}
-                    onPress={() => void handleRerun(task)}
-                  />
-                ) : (
-                  <IconButton
-                    icon="X"
-                    label={t("actionDismiss")}
-                    color={tokens.foregroundMuted}
-                    tokens={tokens}
-                    disabled={isBusy}
-                    size={13}
-                    onPress={() => void dismissRpc({ taskId: task.id })}
-                  />
-                )}
-              </View>
-            );
-          })}
-        </View>
-      )}
-
-      {/* Quiet footer when finished tasks exist */}
-      {hasFinished ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "flex-start",
-            paddingTop: 6,
-            borderTopWidth: 1,
-            borderTopColor: tokens.hairline,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("popoverClearFinished")}
-            onPress={() => void handleClearFinished()}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 6,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: pressed ? tokens.surface2 : "transparent",
-            })}
-          >
-            <Icon name="Trash" size={12} color={tokens.foregroundMuted} />
-            <Text style={{ color: tokens.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-              {t("popoverClearFinished")}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-    </View>
+    <Text style={[{ fontVariant: ["tabular-nums"] }, style]}>
+      {formatDuration(ms)}
+    </Text>
   );
+});
+
+function markNoHighlight(node: unknown) {
+  if (
+    typeof node === "object" &&
+    node !== null &&
+    "setAttribute" in node &&
+    typeof (node as { setAttribute?: unknown }).setAttribute === "function"
+  ) {
+    (node as { setAttribute: (name: string, value: string) => void }).setAttribute(
+      "data-bg-no-highlight",
+      "true",
+    );
+  }
 }
 
 export function BgTasksAgentPanel({
   params,
   theme,
-  layout,
   store,
 }: PluginAgentPanelProps & { store: BgTasksStore }) {
   const { t } = useTranslation(bgMessages);
@@ -525,10 +117,13 @@ export function BgTasksAgentPanel({
   const allTasks = storeState.tasks;
   const requestedId = storeState.selectedByAgent[params.agentId] ?? null;
 
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const isSplit = containerWidth === null ? true : isSplitLayoutWidth(containerWidth);
+
   const [scope, setScope] = useState<"agent" | "all">("agent");
   const [statusFilter, setStatusFilter] = useState<"all" | "running" | "issues">("all");
   const [selectedId, setSelectedId] = useState<string | null>(requestedId);
-  const [mobileView, setMobileView] = useState<"list" | "detail">(
+  const [stackedView, setStackedView] = useState<"list" | "detail">(
     requestedId ? "detail" : "list",
   );
   const [commandExpanded, setCommandExpanded] = useState(false);
@@ -539,12 +134,22 @@ export function BgTasksAgentPanel({
   const [logTail, setLogTail] = useState(true);
   const [followLive, setFollowLive] = useState(true);
   const [logQuery, setLogQuery] = useState("");
-  const [copiedKey, setCopiedKey] = useState<"cmd" | "logs" | null>(null);
   const [busyAction, setBusyAction] = useState<"stop" | "rerun" | null>(null);
 
   const logScrollRef = useRef<ScrollToEndHandle | null>(null);
+  const logContentRef = useRef<unknown>(null);
+
   const attachLogScrollRef = useCallback((node: ScrollToEndHandle | null) => {
     logScrollRef.current = node;
+  }, []);
+
+  const attachLogContentRef = useCallback((node: unknown) => {
+    logContentRef.current = node;
+  }, []);
+
+  const handleContainerLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
   }, []);
 
   const logsRpc = useRpc(bgTaskLogsRpc);
@@ -552,18 +157,17 @@ export function BgTasksAgentPanel({
   const rerunRpc = useRpc(bgTaskRerunRpc);
   const dismissRpc = useRpc(bgTaskDismissRpc);
 
-  const tokens = useMemo(() => deriveBgTokens(theme.colors), [theme.colors]);
+  const tokens = useMemo(() => deriveBgTokens(theme), [theme]);
 
-  // Honor deep-link task selection coming from the Popover.
   useEffect(() => {
     if (!requestedId) return;
     setSelectedId(requestedId);
     setCommandExpanded(false);
     setLogQuery("");
-    if (layout.compact) {
-      setMobileView("detail");
+    if (!isSplit) {
+      setStackedView("detail");
     }
-  }, [requestedId, layout.compact]);
+  }, [requestedId, isSplit]);
 
   const sessionTasks = useMemo(
     () => allTasks.filter((task) => task.agentId === params.agentId),
@@ -591,12 +195,11 @@ export function BgTasksAgentPanel({
     return scopedTasks.filter((task) => isIssueStatus(task.status));
   }, [scopedTasks, showStatusFilter, statusFilter]);
 
-  const hasAnyRunning = allTasks.some((task) => task.status === "running");
-  const now = useNowTick(hasAnyRunning);
+  const snapshotNowMs = useMemo(() => Date.now(), [allTasks]);
 
   const renderRelativeTime = useCallback(
     (iso: string) => {
-      const parts = getRelativeTimeParts(iso, now);
+      const parts = getRelativeTimeParts(iso, snapshotNowMs);
       if (!parts) return "";
       switch (parts.kind) {
         case "justNow":
@@ -609,7 +212,7 @@ export function BgTasksAgentPanel({
           return t("timeDaysAgo", { count: parts.count });
       }
     },
-    [now, t],
+    [snapshotNowMs, t],
   );
 
   const selectedTask: BgTaskSnapshot | null = useMemo(() => {
@@ -659,27 +262,25 @@ export function BgTasksAgentPanel({
     [logText, logQuery],
   );
 
-  const markCopied = useCallback((kind: "cmd" | "logs") => {
-    setCopiedKey(kind);
-    setTimeout(() => {
-      setCopiedKey((prev) => (prev === kind ? null : prev));
-    }, 1500);
-  }, []);
-
-  const handleCopy = useCallback(
-    async (text: string, kind: "cmd" | "logs") => {
-      try {
-        await copyText(text);
-        markCopied(kind);
-        toast.show(t(kind === "cmd" ? "toastCommandCopied" : "toastLogsCopied"), {
-          variant: "success",
-        });
-      } catch {
-        toast.error(t("toastCopyFailed"));
-      }
-    },
-    [markCopied, t, toast],
-  );
+  // Highlight matching log filter terms with native CSS.highlights (zero <mark> DOM mutation).
+  useEffect(() => {
+    syncLogHighlights({
+      container: logContentRef.current,
+      query: logQuery,
+      backgroundColor: tokens.warningTint,
+      textColor: tokens.foreground,
+    });
+    return () => {
+      clearLogHighlights();
+    };
+  }, [
+    logQuery,
+    filteredLogs.lines,
+    cleanLogText,
+    selectedTask?.id,
+    tokens.warningTint,
+    tokens.foreground,
+  ]);
 
   const handleStop = useCallback(
     async (task: BgTaskSnapshot) => {
@@ -740,45 +341,41 @@ export function BgTasksAgentPanel({
     }
   }, [dismissRpc, params.agentId, scope, t, toast]);
 
-  // Global empty state: hide all inert tabs, filters, and toolbars (§8.4).
+  const scopeOptions = useMemo(
+    () =>
+      [
+        { value: "agent" as const, label: t("scopeSession") },
+        { value: "all" as const, label: t("scopeAll", { count: allTasks.length }) },
+      ] as const,
+    [allTasks.length, t],
+  );
+
+  const statusFilterOptions = useMemo(() => {
+    const opts: Array<{ value: "all" | "running" | "issues"; label: string }> = [
+      { value: "all", label: `${t("filterAll")} ${scopedTasks.length}` },
+    ];
+    if (runningInScope > 0) {
+      opts.push({ value: "running", label: `${t("filterRunning")} ${runningInScope}` });
+    }
+    if (issuesInScope > 0) {
+      opts.push({ value: "issues", label: `${t("filterIssues")} ${issuesInScope}` });
+    }
+    return opts;
+  }, [issuesInScope, runningInScope, scopedTasks.length, t]);
+
+  // Global empty state: keep surface calm and hide inert toolbars.
   if (allTasks.length === 0) {
     return (
       <View
+        onLayout={handleContainerLayout}
         style={{
           flex: 1,
           backgroundColor: tokens.surface0,
-          alignItems: "center",
           justifyContent: "center",
-          padding: 24,
-          gap: 10,
+          padding: tokens.spacing[6],
         }}
       >
-        <View
-          style={{
-            width: 44,
-            height: 44,
-            borderRadius: 22,
-            backgroundColor: tokens.neutralTint,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon name="Terminal" size={20} color={tokens.foregroundMuted} />
-        </View>
-        <Text style={{ color: tokens.foreground, fontSize: 15, fontWeight: "600" }}>
-          {t("emptyTitle")}
-        </Text>
-        <Text
-          style={{
-            color: tokens.foregroundMuted,
-            fontSize: 13,
-            lineHeight: 19,
-            textAlign: "center",
-            maxWidth: 340,
-          }}
-        >
-          {t("emptyBody")}
-        </Text>
+        <EmptyState icon="Terminal" title={t("emptyTitle")} description={t("emptyBody")} />
       </View>
     );
   }
@@ -788,134 +385,61 @@ export function BgTasksAgentPanel({
   const renderTaskRail = () => (
     <View
       style={{
-        width: layout.compact ? undefined : 280,
-        flex: layout.compact ? 1 : undefined,
+        width: isSplit ? 268 : undefined,
+        flex: isSplit ? undefined : 1,
         flexShrink: 0,
         backgroundColor: tokens.surface1,
-        borderRightWidth: layout.compact ? 0 : 1,
-        borderRightColor: tokens.hairline,
+        borderRightWidth: isSplit ? 1 : 0,
+        borderRightColor: tokens.border,
       }}
     >
-      {/* Connected segmented scope control */}
       <View
         style={{
-          paddingHorizontal: 12,
-          paddingVertical: 10,
+          paddingHorizontal: tokens.spacing[3],
+          paddingVertical: tokens.spacing[2],
           borderBottomWidth: 1,
-          borderBottomColor: tokens.hairline,
-          gap: 8,
+          borderBottomColor: tokens.border,
+          gap: tokens.spacing[2],
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            backgroundColor: tokens.surface2,
-            borderRadius: 8,
-            padding: 2,
+        <SegmentedControl
+          size="sm"
+          fill
+          value={scope}
+          options={scopeOptions}
+          onValueChange={(next) => {
+            setScope(next);
+            setStatusFilter("all");
           }}
-        >
-          {(["agent", "all"] as const).map((tab) => {
-            const active = scope === tab;
-            return (
-              <Pressable
-                key={tab}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  setScope(tab);
-                  setStatusFilter("all");
-                }}
-                style={{
-                  flex: 1,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  paddingVertical: 5,
-                  paddingHorizontal: 8,
-                  borderRadius: 6,
-                  backgroundColor: active ? tokens.surface0 : "transparent",
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: active ? tokens.foreground : tokens.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: active ? "600" : "500",
-                    fontVariant: ["tabular-nums"],
-                  }}
-                >
-                  {tab === "agent" ? t("scopeSession") : t("scopeAll", { count: allTasks.length })}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+        />
 
         {showStatusFilter ? (
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            {(
-              [
-                { id: "all", label: t("filterAll"), count: scopedTasks.length },
-                ...(runningInScope > 0
-                  ? [{ id: "running" as const, label: t("filterRunning"), count: runningInScope }]
-                  : []),
-                ...(issuesInScope > 0
-                  ? [{ id: "issues" as const, label: t("filterIssues"), count: issuesInScope }]
-                  : []),
-              ] as const
-            ).map((f) => {
-              const active = statusFilter === f.id;
-              return (
-                <Pressable
-                  key={f.id}
-                  onPress={() => setStatusFilter(f.id)}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 3,
-                    borderRadius: 6,
-                    backgroundColor: active ? tokens.surface2 : "transparent",
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: active ? tokens.foreground : tokens.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: active ? "600" : "500",
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {f.label} {f.count}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          <SegmentedControl<"all" | "running" | "issues">
+            size="sm"
+            value={statusFilter}
+            options={statusFilterOptions}
+            onValueChange={setStatusFilter}
+          />
         ) : null}
       </View>
 
-      {/* Task rows */}
       {visibleTasks.length === 0 ? (
-        <View style={{ flex: 1, padding: 20, justifyContent: "center", alignItems: "center" }}>
-          <Text
-            style={{
-              color: tokens.foregroundMuted,
-              fontSize: 12,
-              lineHeight: 18,
-              textAlign: "center",
-            }}
-          >
-            {scope === "agent" && sessionTasks.length === 0
-              ? t("emptySessionBody")
-              : t("emptyFilterBody")}
-          </Text>
+        <View style={{ flex: 1, justifyContent: "center", padding: tokens.spacing[4] }}>
+          <EmptyState
+            icon="Terminal"
+            title={
+              scope === "agent" && sessionTasks.length === 0
+                ? t("emptySessionBody")
+                : t("emptyFilterBody")
+            }
+          />
         </View>
       ) : (
         <ScrollView style={{ flex: 1 }}>
           {visibleTasks.map((task) => {
-            const selected = !layout.compact && selectedTask?.id === task.id;
+            const selected = isSplit && selectedTask?.id === task.id;
             const pres = getStatusPresentation(task.status, tokens);
             const preview = formatCommandPreview(task.command);
-            const durationText = formatDuration(liveDurationMs(task, now));
 
             return (
               <Pressable
@@ -928,8 +452,8 @@ export function BgTasksAgentPanel({
                   setCommandExpanded(false);
                   setLogQuery("");
                   setLogTail(true);
-                  if (layout.compact) {
-                    setMobileView("detail");
+                  if (!isSplit) {
+                    setStackedView("detail");
                   }
                 }}
                 style={({ pressed }) => ({
@@ -937,13 +461,12 @@ export function BgTasksAgentPanel({
                   backgroundColor: selected
                     ? tokens.surface2
                     : pressed
-                      ? tokens.neutralTint
+                      ? tokens.surface3
                       : "transparent",
                   borderBottomWidth: 1,
-                  borderBottomColor: tokens.hairline,
+                  borderBottomColor: tokens.border,
                 })}
               >
-                {/* Left active selection rail */}
                 <View
                   style={{
                     width: 2.5,
@@ -954,7 +477,7 @@ export function BgTasksAgentPanel({
                   style={{
                     flex: 1,
                     minWidth: 0,
-                    paddingHorizontal: 12,
+                    paddingHorizontal: tokens.spacing[3],
                     paddingVertical: 10,
                     gap: 4,
                   }}
@@ -971,22 +494,20 @@ export function BgTasksAgentPanel({
                       numberOfLines={1}
                       style={{
                         flex: 1,
-                        color: selected ? tokens.foreground : tokens.foreground,
-                        fontSize: 13,
+                        color: tokens.foreground,
+                        fontSize: tokens.fontSize.ui,
                         fontWeight: selected ? "600" : "500",
                       }}
                     >
                       {task.name}
                     </Text>
-                    <Text
+                    <ElapsedDuration
+                      task={task}
                       style={{
                         color: tokens.foregroundMuted,
-                        fontSize: 11,
-                        fontVariant: ["tabular-nums"],
+                        fontSize: tokens.fontSize.xs,
                       }}
-                    >
-                      {durationText}
-                    </Text>
+                    />
                   </View>
 
                   <View
@@ -995,25 +516,22 @@ export function BgTasksAgentPanel({
                       alignItems: "center",
                       justifyContent: "space-between",
                       paddingLeft: 21,
-                      gap: 8,
+                      gap: tokens.spacing[2],
                     }}
                   >
-                    <Text
+                    <CodeText
+                      size="xs"
+                      tone="subtle"
                       numberOfLines={1}
-                      style={{
-                        flex: 1,
-                        color: tokens.foregroundSubtle,
-                        fontSize: 11,
-                        fontFamily: tokens.monoFont,
-                      }}
+                      style={{ flex: 1 }}
                     >
                       {preview.firstLine}
-                    </Text>
+                    </CodeText>
                     {task.status === "failed" && task.exitCode !== null ? (
                       <Text
                         style={{
                           color: tokens.danger,
-                          fontSize: 11,
+                          fontSize: tokens.fontSize.xs,
                           fontWeight: "600",
                           fontVariant: ["tabular-nums"],
                         }}
@@ -1021,7 +539,12 @@ export function BgTasksAgentPanel({
                         {t("metaExitCode", { code: task.exitCode })}
                       </Text>
                     ) : (
-                      <Text style={{ color: tokens.foregroundSubtle, fontSize: 11 }}>
+                      <Text
+                        style={{
+                          color: tokens.foregroundSubtle,
+                          fontSize: tokens.fontSize.xs,
+                        }}
+                      >
                         {renderRelativeTime(task.startedAt)}
                       </Text>
                     )}
@@ -1036,31 +559,21 @@ export function BgTasksAgentPanel({
       {hasFinishedInScope ? (
         <View
           style={{
-            paddingHorizontal: 12,
-            paddingVertical: 8,
+            paddingHorizontal: tokens.spacing[3],
+            paddingVertical: tokens.spacing[2],
             borderTopWidth: 1,
-            borderTopColor: tokens.hairline,
+            borderTopColor: tokens.border,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="Trash"
             onPress={() => void handleClearFinished()}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              alignSelf: "flex-start",
-              paddingHorizontal: 6,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: pressed ? tokens.surface2 : "transparent",
-            })}
+            style={{ alignSelf: "flex-start" }}
           >
-            <Icon name="Trash" size={12} color={tokens.foregroundMuted} />
-            <Text style={{ color: tokens.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-              {t("popoverClearFinished")}
-            </Text>
-          </Pressable>
+            {t("clearFinished")}
+          </Button>
         </View>
       ) : null}
     </View>
@@ -1075,80 +588,47 @@ export function BgTasksAgentPanel({
           style={{
             flex: 1,
             backgroundColor: tokens.surface0,
-            alignItems: "center",
             justifyContent: "center",
-            padding: 24,
-            gap: 12,
+            padding: tokens.spacing[6],
           }}
         >
-          <View
-            style={{
-              width: 40,
-              height: 40,
-              borderRadius: 20,
-              backgroundColor: tokens.neutralTint,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon name="Terminal" size={18} color={tokens.foregroundMuted} />
-          </View>
-          <Text
-            style={{
-              color: tokens.foregroundMuted,
-              fontSize: 13,
-              textAlign: "center",
-              maxWidth: 300,
-            }}
-          >
-            {canSwitchToAll
-              ? t("emptySessionBody")
-              : canResetFilter
-                ? t("emptyFilterBody")
-                : t("selectTaskHint")}
-          </Text>
-          {canSwitchToAll ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                setScope("all");
-                setStatusFilter("all");
-              }}
-              style={({ pressed }) => ({
-                paddingHorizontal: 12,
-                paddingVertical: 7,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: tokens.border,
-                backgroundColor: pressed ? tokens.surface2 : tokens.surface1,
-              })}
-            >
-              <Text style={{ color: tokens.foreground, fontSize: 12, fontWeight: "600" }}>
-                {t("actionViewAllTasks", { count: allTasks.length })}
-              </Text>
-            </Pressable>
-          ) : canResetFilter ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setStatusFilter("all")}
-              style={({ pressed }) => ({
-                paddingHorizontal: 12,
-                paddingVertical: 7,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: tokens.border,
-                backgroundColor: pressed ? tokens.surface2 : tokens.surface1,
-              })}
-            >
-              <Text style={{ color: tokens.foreground, fontSize: 12, fontWeight: "600" }}>
-                {t("actionResetFilter")}
-              </Text>
-            </Pressable>
-          ) : null}
+          <EmptyState
+            icon="Terminal"
+            title={
+              canSwitchToAll
+                ? t("emptySessionBody")
+                : canResetFilter
+                  ? t("emptyFilterBody")
+                  : t("selectTaskHint")
+            }
+            action={
+              canSwitchToAll ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => {
+                    setScope("all");
+                    setStatusFilter("all");
+                  }}
+                >
+                  {t("actionViewAllTasks", { count: allTasks.length })}
+                </Button>
+              ) : canResetFilter ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => setStatusFilter("all")}
+                >
+                  {t("actionResetFilter")}
+                </Button>
+              ) : undefined
+            }
+          />
         </View>
       );
     }
 
+    const pres = getStatusPresentation(selectedTask.status, tokens);
     const preview = formatCommandPreview(selectedTask.command);
     const classifiedNote = classifyHumanNote(selectedTask.status, selectedTask.note);
     const humanNote = classifiedNote
@@ -1158,74 +638,59 @@ export function BgTasksAgentPanel({
       : null;
     const isRunning = selectedTask.status === "running";
     const isIssue = isIssueStatus(selectedTask.status);
-    const durationText = formatDuration(liveDurationMs(selectedTask, now));
     const cwdShort = shortPath(selectedTask.cwd);
     const isFiltering = filteredLogs.filtering;
 
     return (
       <View style={{ flex: 1, minWidth: 0, backgroundColor: tokens.surface0 }}>
-        {/* Compact back header */}
-        {layout.compact ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: 10,
-              paddingVertical: 8,
-              borderBottomWidth: 1,
-              borderBottomColor: tokens.hairline,
-              backgroundColor: tokens.surface1,
-            }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setMobileView("list")}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 6,
-                paddingVertical: 4,
-                borderRadius: 6,
-                backgroundColor: pressed ? tokens.surface2 : "transparent",
-              })}
+        {!isSplit ? (
+          <PaneToolbar>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="ChevronLeft"
+              onPress={() => setStackedView("list")}
             >
-              <Icon name="ChevronLeft" size={15} color={tokens.foreground} />
-              <Text style={{ color: tokens.foreground, fontSize: 13, fontWeight: "500" }}>
-                {t("backToList")}
-              </Text>
-            </Pressable>
-          </View>
+              {t("backToList")}
+            </Button>
+          </PaneToolbar>
         ) : null}
 
         {/* Task Header */}
         <View
           style={{
-            paddingHorizontal: 16,
-            paddingVertical: 14,
+            paddingHorizontal: tokens.spacing[4],
+            paddingVertical: tokens.spacing[3],
             borderBottomWidth: 1,
-            borderBottomColor: tokens.hairline,
+            borderBottomColor: tokens.border,
             gap: 10,
           }}
         >
-          {/* Row 1: Status + Title + Primary Contextual Action */}
+          {/* Row 1: Status Badge + Title + One Primary Action */}
           <View
             style={{
               flexDirection: "row",
               alignItems: "flex-start",
               justifyContent: "space-between",
-              gap: 12,
+              gap: tokens.spacing[3],
             }}
           >
             <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
               <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <StatusBadge
-                  status={selectedTask.status}
-                  tokens={tokens}
+                <Badge
                   label={t(statusLabelKey(selectedTask.status))}
+                  tone={pres.badgeTone}
+                  dot
+                  size="sm"
                 />
                 {selectedTask.reattached && isRunning ? (
-                  <Text style={{ color: tokens.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                  <Text
+                    style={{
+                      color: tokens.foregroundMuted,
+                      fontSize: tokens.fontSize.xs,
+                      fontWeight: "500",
+                    }}
+                  >
                     {t("metaSurvived")}
                   </Text>
                 ) : null}
@@ -1233,7 +698,7 @@ export function BgTasksAgentPanel({
               <Text
                 style={{
                   color: tokens.foreground,
-                  fontSize: 15,
+                  fontSize: tokens.fontSize.base,
                   fontWeight: "600",
                   lineHeight: 20,
                 }}
@@ -1242,75 +707,35 @@ export function BgTasksAgentPanel({
               </Text>
             </View>
 
-            {/* Action Pyramid: 1 primary contextual action + optional tertiary Dismiss */}
+            {/* One clear primary contextual action per task state */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
               {isRunning ? (
-                <Pressable
-                  accessibilityRole="button"
+                <Button
+                  variant="danger-subtle"
+                  size="sm"
+                  icon="Square"
                   disabled={busyAction !== null}
+                  loading={busyAction === "stop"}
                   onPress={() => void handleStop(selectedTask)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    height: 30,
-                    paddingHorizontal: 11,
-                    borderRadius: 7,
-                    borderWidth: 1,
-                    borderColor: tokens.dangerBorder,
-                    backgroundColor: pressed ? tokens.dangerTint : tokens.surface0,
-                    opacity: busyAction !== null ? 0.5 : 1,
-                  })}
                 >
-                  <Icon name="Square" size={11} color={tokens.danger} />
-                  <Text style={{ color: tokens.danger, fontSize: 12, fontWeight: "600" }}>
-                    {t("actionStop")}
-                  </Text>
-                </Pressable>
+                  {t("actionStop")}
+                </Button>
               ) : (
                 <>
-                  <Pressable
-                    accessibilityRole="button"
+                  <Button
+                    variant={isIssue ? "primary" : "secondary"}
+                    size="sm"
+                    icon="RotateCw"
                     disabled={busyAction !== null}
+                    loading={busyAction === "rerun"}
                     onPress={() => void handleRerun(selectedTask)}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      height: 30,
-                      paddingHorizontal: 11,
-                      borderRadius: 7,
-                      borderWidth: isIssue ? 0 : 1,
-                      borderColor: tokens.border,
-                      backgroundColor: isIssue
-                        ? tokens.accent
-                        : pressed
-                          ? tokens.surface2
-                          : tokens.surface1,
-                      opacity: busyAction !== null ? 0.5 : pressed && isIssue ? 0.88 : 1,
-                    })}
                   >
-                    <Icon
-                      name="RotateCw"
-                      size={12}
-                      color={isIssue ? tokens.accentForeground : tokens.foreground}
-                    />
-                    <Text
-                      style={{
-                        color: isIssue ? tokens.accentForeground : tokens.foreground,
-                        fontSize: 12,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {t("actionRerun")}
-                    </Text>
-                  </Pressable>
-
+                    {t("actionRerun")}
+                  </Button>
                   <IconButton
                     icon="X"
                     label={t("actionDismiss")}
-                    color={tokens.foregroundMuted}
-                    tokens={tokens}
+                    size="sm"
                     onPress={() => void dismissRpc({ taskId: selectedTask.id })}
                   />
                 </>
@@ -1318,18 +743,19 @@ export function BgTasksAgentPanel({
             </View>
           </View>
 
-          {/* Row 2: Typographic metadata strip */}
+          {/* Row 2: Calm secondary metadata strip */}
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Icon name="Clock" size={12} color={tokens.foregroundSubtle} />
-              <Text
+              <ElapsedDuration
+                task={selectedTask}
                 style={{
                   color: tokens.foregroundMuted,
-                  fontSize: 12,
-                  fontVariant: ["tabular-nums"],
+                  fontSize: tokens.fontSize.sm,
                 }}
-              >
-                {durationText} · {renderRelativeTime(selectedTask.startedAt)}
+              />
+              <Text style={{ color: tokens.foregroundMuted, fontSize: tokens.fontSize.sm }}>
+                · {renderRelativeTime(selectedTask.startedAt)}
               </Text>
             </View>
 
@@ -1337,7 +763,7 @@ export function BgTasksAgentPanel({
               <Text
                 style={{
                   color: selectedTask.exitCode === 0 ? tokens.success : tokens.danger,
-                  fontSize: 12,
+                  fontSize: tokens.fontSize.sm,
                   fontWeight: "600",
                   fontVariant: ["tabular-nums"],
                 }}
@@ -1345,35 +771,23 @@ export function BgTasksAgentPanel({
                 {t("metaExitCode", { code: selectedTask.exitCode })}
               </Text>
             ) : selectedTask.signal ? (
-              <Text style={{ color: tokens.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ color: tokens.foregroundMuted, fontSize: tokens.fontSize.sm }}>
                 {t("metaSignal", { signal: selectedTask.signal })}
               </Text>
             ) : null}
 
             {isRunning && selectedTask.pid ? (
-              <Text
-                style={{
-                  color: tokens.foregroundMuted,
-                  fontSize: 12,
-                  fontFamily: tokens.monoFont,
-                }}
-              >
+              <CodeText size="xs" tone="muted">
                 {t("metaPid", { pid: selectedTask.pid })}
-              </Text>
+              </CodeText>
             ) : null}
 
             {cwdShort ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <Icon name="Folder" size={12} color={tokens.foregroundSubtle} />
-                <Text
-                  style={{
-                    color: tokens.foregroundMuted,
-                    fontSize: 12,
-                    fontFamily: tokens.monoFont,
-                  }}
-                >
+                <CodeText size="xs" tone="muted">
                   {cwdShort}
-                </Text>
+                </CodeText>
               </View>
             ) : null}
 
@@ -1383,22 +797,14 @@ export function BgTasksAgentPanel({
                 size={12}
                 color={tokens.foregroundSubtle}
               />
-              <Text style={{ color: tokens.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ color: tokens.foregroundMuted, fontSize: tokens.fontSize.sm }}>
                 {selectedTask.notifyOnCompletion ? t("metaNotifyOn") : t("metaNotifyOff")}
               </Text>
             </View>
           </View>
 
-          {/* Row 3: Expandable Command Bar */}
-          <View
-            style={{
-              backgroundColor: tokens.surface1,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: tokens.hairline,
-              overflow: "hidden",
-            }}
-          >
+          {/* Row 3: Expandable Command Card */}
+          <Card inset style={{ padding: 0, overflow: "hidden" }}>
             <View
               style={{
                 flexDirection: "row",
@@ -1406,7 +812,7 @@ export function BgTasksAgentPanel({
                 gap: 6,
                 paddingLeft: 10,
                 paddingRight: 4,
-                paddingVertical: 5,
+                paddingVertical: 4,
               }}
             >
               <Pressable
@@ -1421,29 +827,21 @@ export function BgTasksAgentPanel({
                   gap: 6,
                 }}
               >
-                <Text
-                  style={{
-                    color: tokens.foregroundSubtle,
-                    fontFamily: tokens.monoFont,
-                    fontSize: 12,
-                  }}
-                >
+                <CodeText size="sm" tone="subtle">
                   $
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    color: tokens.foreground,
-                    fontFamily: tokens.monoFont,
-                    fontSize: 12,
-                  }}
-                >
+                </CodeText>
+                <CodeText size="sm" numberOfLines={1} style={{ flex: 1 }}>
                   {preview.firstLine}
-                </Text>
+                </CodeText>
                 {preview.extraLines > 0 ? (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                    <Text style={{ color: tokens.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                    <Text
+                      style={{
+                        color: tokens.foregroundMuted,
+                        fontSize: tokens.fontSize.xs,
+                        fontWeight: "500",
+                      }}
+                    >
                       {commandExpanded
                         ? t("commandCollapse")
                         : t("commandMoreLines", { count: preview.extraLines })}
@@ -1457,12 +855,12 @@ export function BgTasksAgentPanel({
                 ) : null}
               </Pressable>
 
-              <IconButton
-                icon={copiedKey === "cmd" ? "Check" : "Copy"}
-                label={t("actionCopyCommand")}
-                color={copiedKey === "cmd" ? tokens.success : tokens.foregroundMuted}
-                tokens={tokens}
-                onPress={() => void handleCopy(selectedTask.command, "cmd")}
+              <CopyButton
+                text={selectedTask.command}
+                accessibilityLabel={t("actionCopyCommand")}
+                copiedLabel={t("actionCopied")}
+                size="sm"
+                variant="ghost"
               />
             </View>
 
@@ -1471,129 +869,72 @@ export function BgTasksAgentPanel({
                 style={{
                   maxHeight: 168,
                   borderTopWidth: 1,
-                  borderTopColor: tokens.hairline,
-                  backgroundColor: tokens.codeWell,
+                  borderTopColor: tokens.border,
+                  backgroundColor: tokens.surfaceCode,
                 }}
                 contentContainerStyle={{ padding: 10 }}
               >
-                <Text
-                  selectable
-                  style={{
-                    color: tokens.foreground,
-                    fontFamily: tokens.monoFont,
-                    fontSize: 11.5,
-                    lineHeight: 18,
-                  }}
-                >
+                <CodeText selectable size="code" style={{ lineHeight: 18 }}>
                   {selectedTask.command}
-                </Text>
+                </CodeText>
               </ScrollView>
             ) : null}
-          </View>
+          </Card>
 
-          {/* Row 4: Contextual Alert (only when note or timeout/interruption applies) */}
+          {/* Row 4: Contextual human note */}
           {humanNote ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                borderLeftWidth: 3,
-                borderLeftColor: tokens.warning,
-                backgroundColor: tokens.warningTint,
-                borderRadius: 6,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-              }}
-            >
-              <Icon name="TriangleAlert" size={14} color={tokens.warning} />
-              <Text
-                style={{
-                  flex: 1,
-                  color: tokens.foreground,
-                  fontSize: 12,
-                  lineHeight: 17,
-                }}
-              >
-                {humanNote}
-              </Text>
-            </View>
+            <Alert tone="warning" size="sm" description={humanNote} />
           ) : null}
         </View>
 
         {/* Log Viewer Toolbar */}
-        <View
+        <PaneToolbar
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
             flexWrap: "wrap",
-            gap: 8,
-            paddingHorizontal: 14,
-            paddingVertical: 8,
-            backgroundColor: tokens.surface1,
-            borderBottomWidth: 1,
-            borderBottomColor: tokens.hairline,
+            justifyContent: "space-between",
+            gap: tokens.spacing[2],
           }}
         >
-          {/* In-log search input */}
           <View
             style={{
               flex: 1,
-              minWidth: 150,
-              maxWidth: 280,
-              height: 28,
+              minWidth: 160,
+              maxWidth: 300,
               flexDirection: "row",
               alignItems: "center",
-              gap: 6,
-              paddingHorizontal: 8,
-              borderRadius: 7,
-              backgroundColor: tokens.surface0,
-              borderWidth: 1,
-              borderColor: tokens.hairline,
+              gap: tokens.spacing[2],
             }}
           >
-            <Icon name="Search" size={13} color={tokens.foregroundSubtle} />
-            <TextInput
-              value={logQuery}
-              onChangeText={setLogQuery}
-              placeholder={t("logSearchPlaceholder")}
-              placeholderTextColor={tokens.foregroundSubtle}
-              style={{
-                flex: 1,
-                color: tokens.foreground,
-                fontSize: 12,
-                paddingVertical: 0,
-              }}
-            />
+            <View style={{ flex: 1, minWidth: 120 }}>
+              <SearchField
+                value={logQuery}
+                onChangeText={setLogQuery}
+                placeholder={t("logSearchPlaceholder")}
+                clearAccessibilityLabel={t("logSearchClear")}
+                size="sm"
+                fullWidth
+                clearOnEscape
+              />
+            </View>
             {isFiltering ? (
-              <>
-                <Text
-                  style={{
-                    color: tokens.foregroundMuted,
-                    fontSize: 11,
-                    fontVariant: ["tabular-nums"],
-                  }}
-                >
-                  {filteredLogs.matchedCount}/{filteredLogs.totalLines}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  hitSlop={4}
-                  onPress={() => setLogQuery("")}
-                >
-                  <Icon name="X" size={12} color={tokens.foregroundMuted} />
-                </Pressable>
-              </>
+              <Text
+                style={{
+                  color: tokens.foregroundMuted,
+                  fontSize: tokens.fontSize.xs,
+                  fontVariant: ["tabular-nums"],
+                  flexShrink: 0,
+                }}
+              >
+                {filteredLogs.matchedCount}/{filteredLogs.totalLines}
+              </Text>
             ) : null}
           </View>
 
-          {/* Log metadata & controls */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Text
               style={{
                 color: tokens.foregroundMuted,
-                fontSize: 11,
+                fontSize: tokens.fontSize.xs,
                 fontVariant: ["tabular-nums"],
                 marginRight: 4,
               }}
@@ -1602,85 +943,65 @@ export function BgTasksAgentPanel({
             </Text>
 
             {logMeta?.truncated ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setLogTail((prev) => !prev)}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 7,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: pressed ? tokens.surface2 : "transparent",
-                })}
-              >
-                <Text style={{ color: tokens.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
-                  {logTail ? t("actionHead") : t("actionTail")}
-                </Text>
-              </Pressable>
+              <SegmentedControl
+                size="sm"
+                value={logTail ? "tail" : "head"}
+                options={[
+                  { value: "head", label: t("actionHead") },
+                  { value: "tail", label: t("actionTail") },
+                ]}
+                onValueChange={(mode) => setLogTail(mode === "tail")}
+              />
             ) : null}
 
             {isRunning ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: followLive }}
+              <IconButton
+                icon="ArrowDownToLine"
+                label={t("actionFollow")}
+                size="sm"
+                active={followLive}
                 onPress={() => setFollowLive((prev) => !prev)}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  height: 28,
-                  paddingHorizontal: 8,
-                  borderRadius: 6,
-                  backgroundColor: followLive ? tokens.accentTint : "transparent",
-                }}
-              >
-                <Icon
-                  name="ArrowDownToLine"
-                  size={12}
-                  color={followLive ? tokens.accent : tokens.foregroundMuted}
-                />
-                <Text
-                  style={{
-                    color: followLive ? tokens.accent : tokens.foregroundMuted,
-                    fontSize: 11,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("actionFollow")}
-                </Text>
-              </Pressable>
+              />
             ) : null}
 
             <IconButton
               icon="RefreshCw"
               label={t("actionRefresh")}
-              color={tokens.foregroundMuted}
-              tokens={tokens}
+              size="sm"
               onPress={() => void fetchLogs(selectedTask.id, logTail)}
             />
 
-            <IconButton
-              icon={copiedKey === "logs" ? "Check" : "Copy"}
-              label={t("actionCopyLogs")}
-              color={copiedKey === "logs" ? tokens.success : tokens.foregroundMuted}
-              tokens={tokens}
-              disabled={!cleanLogText}
-              onPress={() => void handleCopy(cleanLogText, "logs")}
-            />
+            {cleanLogText ? (
+              <CopyButton
+                text={cleanLogText}
+                accessibilityLabel={t("actionCopyLogs")}
+                copiedLabel={t("actionCopied")}
+                size="sm"
+                variant="ghost"
+              />
+            ) : (
+              <IconButton
+                icon="Copy"
+                label={t("actionCopyLogs")}
+                size="sm"
+                disabled
+              />
+            )}
           </View>
-        </View>
+        </PaneToolbar>
 
         {/* Truncation notice strip */}
         {logMeta?.truncated ? (
           <View
             style={{
-              paddingHorizontal: 14,
+              paddingHorizontal: tokens.spacing[4],
               paddingVertical: 5,
               backgroundColor: tokens.surface1,
               borderBottomWidth: 1,
-              borderBottomColor: tokens.hairline,
+              borderBottomColor: tokens.border,
             }}
           >
-            <Text style={{ color: tokens.foregroundMuted, fontSize: 11 }}>
+            <Text style={{ color: tokens.foregroundMuted, fontSize: tokens.fontSize.xs }}>
               {t(logTail ? "logTruncatedTail" : "logTruncatedHead", {
                 shown: formatBytes(LOG_FETCH_BYTES),
                 total: formatBytes(logMeta.totalBytes),
@@ -1689,79 +1010,77 @@ export function BgTasksAgentPanel({
           </View>
         ) : null}
 
-        {/* Log Output Canvas */}
+        {/* Warm recessed monospace log canvas */}
         <ScrollView
           ref={attachLogScrollRef}
-          style={{ flex: 1, backgroundColor: tokens.codeWell }}
-          contentContainerStyle={{ padding: 14, flexGrow: 1 }}
+          style={{ flex: 1, backgroundColor: tokens.surfaceCode }}
+          contentContainerStyle={{ padding: tokens.spacing[4], flexGrow: 1 }}
           onContentSizeChange={() => {
             if (followLive && isRunning && logTail && !isFiltering) {
               logScrollRef.current?.scrollToEnd?.({ animated: false });
             }
           }}
         >
-          {logError ? (
-            <Text style={{ color: tokens.danger, fontSize: 12, fontFamily: tokens.monoFont }}>
-              {logError}
-            </Text>
-          ) : !cleanLogText ? (
-            <Text style={{ color: tokens.foregroundSubtle, fontSize: 12 }}>
-              {isRunning ? t("logWaiting") : t("logEmpty")}
-            </Text>
-          ) : isFiltering ? (
-            filteredLogs.lines.length === 0 ? (
-              <Text style={{ color: tokens.foregroundMuted, fontSize: 12 }}>
-                {t("logNoMatches", { query: logQuery.trim() })}
+          <View ref={attachLogContentRef}>
+            {logError ? (
+              <CodeText tone="danger" size="code">
+                {logError}
+              </CodeText>
+            ) : !cleanLogText ? (
+              <Text style={{ color: tokens.foregroundSubtle, fontSize: tokens.fontSize.sm }}>
+                {isRunning ? t("logWaiting") : t("logEmpty")}
               </Text>
+            ) : isFiltering ? (
+              filteredLogs.lines.length === 0 ? (
+                <Text style={{ color: tokens.foregroundMuted, fontSize: tokens.fontSize.sm }}>
+                  {t("logNoMatches", { query: logQuery.trim() })}
+                </Text>
+              ) : (
+                <View style={{ gap: 2 }}>
+                  {filteredLogs.lines.map((entry) => (
+                    <View
+                      key={entry.lineNo}
+                      style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}
+                    >
+                      <View ref={markNoHighlight} style={{ width: 40 }}>
+                        <CodeText
+                          size="xs"
+                          tone="subtle"
+                          style={{
+                            textAlign: "right",
+                            lineHeight: 19,
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {entry.lineNo}
+                        </CodeText>
+                      </View>
+                      <CodeText
+                        selectable
+                        size="code"
+                        style={{
+                          flex: 1,
+                          lineHeight: 19,
+                        }}
+                      >
+                        {entry.text}
+                      </CodeText>
+                    </View>
+                  ))}
+                </View>
+              )
             ) : (
-              <View style={{ gap: 2 }}>
-                {filteredLogs.lines.map((entry) => (
-                  <View
-                    key={entry.lineNo}
-                    style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}
-                  >
-                    <Text
-                      style={{
-                        width: 40,
-                        textAlign: "right",
-                        color: tokens.foregroundSubtle,
-                        fontFamily: tokens.monoFont,
-                        fontSize: 11,
-                        lineHeight: 19,
-                        fontVariant: ["tabular-nums"],
-                      }}
-                    >
-                      {entry.lineNo}
-                    </Text>
-                    <Text
-                      selectable
-                      style={{
-                        flex: 1,
-                        color: tokens.foreground,
-                        fontFamily: tokens.monoFont,
-                        fontSize: 12,
-                        lineHeight: 19,
-                      }}
-                    >
-                      {entry.text}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            )
-          ) : (
-            <Text
-              selectable
-              style={{
-                color: tokens.foreground,
-                fontFamily: tokens.monoFont,
-                fontSize: 12,
-                lineHeight: 19,
-              }}
-            >
-              {cleanLogText}
-            </Text>
-          )}
+              <CodeText
+                selectable
+                size="code"
+                style={{
+                  lineHeight: 19,
+                }}
+              >
+                {cleanLogText}
+              </CodeText>
+            )}
+          </View>
         </ScrollView>
       </View>
     );
@@ -1769,19 +1088,22 @@ export function BgTasksAgentPanel({
 
   return (
     <View
+      onLayout={handleContainerLayout}
       style={{
         flex: 1,
-        flexDirection: layout.compact ? "column" : "row",
+        flexDirection: isSplit ? "row" : "column",
         backgroundColor: tokens.surface0,
       }}
     >
-      {layout.compact ? (
-        mobileView === "detail" && selectedTask ? renderDetailPane() : renderTaskRail()
-      ) : (
+      {isSplit ? (
         <>
           {renderTaskRail()}
           {renderDetailPane()}
         </>
+      ) : stackedView === "detail" && selectedTask ? (
+        renderDetailPane()
+      ) : (
+        renderTaskRail()
       )}
     </View>
   );

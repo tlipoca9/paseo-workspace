@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type {
   AgentToolDefinition,
@@ -14,7 +15,10 @@ import {
   type OmAgentStatusSnapshot,
   type OmMemoryView,
   type OmModelOption,
+  type OmPinNoteInput,
+  type OmPinNoteOutput,
   type OmProviderOption,
+  type OmRelevance,
   type OmWorkerActivity,
 } from "../shared/om-contracts.ts";
 import { createAgyTranscriptTracker } from "./agy-transcript.ts";
@@ -36,7 +40,13 @@ import {
 } from "./projection.ts";
 import { createOmRecallTool } from "./recall-tool.ts";
 import { renderRecentUnobservedTail, serializeTimelineEntry } from "./serialize.ts";
-import { resolveCompactAfterTokens, resolveSummaryMaxTokens } from "./tokens.ts";
+import {
+  formatLocalTimestamp,
+  hashRecordId,
+  observationLineTokens,
+  resolveCompactAfterTokens,
+  resolveSummaryMaxTokens,
+} from "./tokens.ts";
 import type { AgentRuntimeEphemeral, SourceCacheRecord } from "./types.ts";
 import { createPaseoWorkerRunner, isOmWorkerLabels, type OmWorkerRunner } from "./worker-runner.ts";
 
@@ -95,6 +105,7 @@ export interface OmRuntime {
     action: OmActionKind,
     paseo?: PaseoApi,
   ): Promise<OmTriggerActionResult>;
+  pinNote(input: OmPinNoteInput): Promise<OmPinNoteOutput>;
   subscribe(agentId: string, listener: (snapshot: OmAgentStatusSnapshot) => void): () => void;
   waitForIdle(agentId: string): Promise<void>;
 }
@@ -1507,6 +1518,76 @@ export function createObservationalMemoryRuntime(deps: OmRuntimeDeps): OmRuntime
         message: `Started background session rollover on ${snapshot.provider}.`,
         actionCode: "rollover_started",
         actionParams: { provider: snapshot.provider },
+        status: buildStatusSync(agentId),
+      };
+    },
+
+    async pinNote(input: OmPinNoteInput): Promise<OmPinNoteOutput> {
+      const agentId = input.agentId.trim();
+      const content = input.content.trim();
+      if (!agentId) {
+        throw new Error("agentId is required to pin a memory note.");
+      }
+      if (!content) {
+        throw new Error("Note content cannot be empty.");
+      }
+      if (content.length > 4_000) {
+        throw new Error("Note content exceeds maximum length of 4000 characters.");
+      }
+      const relevance: OmRelevance = input.relevance ?? "high";
+      const workspaceId = input.workspaceId?.trim() || undefined;
+
+      const meta = store.ensureAgentMeta(agentId, workspaceId ? { workspaceId } : {});
+      const existing = store.listObservations(agentId);
+      const maxObsSeq = existing.reduce((max, obs) => Math.max(max, obs.seq), 0);
+      const nextSeq = Math.max(maxObsSeq, meta.observedUpToSeq) + 1;
+
+      const now = new Date();
+      const createdAt = now.toISOString();
+      const timestamp = formatLocalTimestamp(now);
+
+      let id = hashRecordId(content);
+      let attempt = 0;
+      while (store.getObservationById(agentId, id) !== null) {
+        attempt += 1;
+        id =
+          attempt <= 8
+            ? hashRecordId(`${content}\0${createdAt}\0${attempt}`)
+            : randomBytes(6).toString("hex");
+      }
+
+      const tokenCount = observationLineTokens({ id, timestamp, relevance, content });
+      const inserted = store.appendObservations([
+        {
+          id,
+          agentId,
+          seq: nextSeq,
+          content,
+          timestamp,
+          relevance,
+          sourceEntryIds: [],
+          tokenCount,
+          createdAt,
+        },
+      ]);
+      if (inserted.length === 0) {
+        throw new Error("Failed to persist pinned memory note.");
+      }
+
+      notifySubscribers(agentId);
+
+      return {
+        ok: true,
+        observation: {
+          id,
+          content,
+          timestamp,
+          relevance,
+          tokenCount,
+          coverage: "none",
+          sourceEntryIds: [],
+          dropped: false,
+        },
         status: buildStatusSync(agentId),
       };
     },

@@ -1,12 +1,22 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/react-native";
-import { FlatList, ExternalLink, copyText } from "@getpaseo/plugin/client/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  CodeText,
+  CopyButton,
+  EmptyState,
+  ExternalLink,
+  FlatList,
+  Icon,
+  SearchField,
+} from "@getpaseo/plugin/client/ui";
 import { listShares, deleteShare } from "../shared/contracts";
-import { Action, Card, ErrorText, Heading } from "./components";
-import { monoText, palette, radius, styles } from "./theme";
+import { ErrorText, Heading } from "./components";
+import { palette, styles } from "./theme";
 
 export function SharedLinks({
   theme,
@@ -16,8 +26,8 @@ export function SharedLinks({
   const list = useRpc(listShares);
   const remove = useRpc(deleteShare);
   const [confirmId, setConfirmId] = useState<string>();
-  const [copiedId, setCopiedId] = useState<string>();
-  const [copyError, setCopyError] = useState<unknown>();
+  const [query, setQuery] = useState("");
+  const [linkError, setLinkError] = useState<unknown>();
   const shares = useInfiniteQuery({
     queryKey: ["conversation-share", "shares"],
     initialPageParam: 0,
@@ -31,9 +41,23 @@ export function SharedLinks({
       await shares.refetch();
     },
   });
+  const allShares = useMemo(
+    () => shares.data?.pages.flatMap((page) => page.shares) ?? [],
+    [shares.data],
+  );
+  const filteredShares = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return allShares;
+    return allShares.filter(
+      (item) =>
+        item.title.toLowerCase().includes(trimmed) ||
+        item.url.toLowerCase().includes(trimmed),
+    );
+  }, [allShares, query]);
+
   return (
     <FlatList
-      data={shares.data?.pages.flatMap((page) => page.shares) || []}
+      data={filteredShares}
       keyExtractor={(item) => item.id}
       contentContainerStyle={styles.page}
       ListHeaderComponent={
@@ -45,31 +69,37 @@ export function SharedLinks({
             icon="Link"
           >
             <View style={styles.row}>
-              <Action
-                theme={theme}
-                quiet
+              <Button
+                variant="ghost"
+                size="sm"
                 icon="RefreshCw"
-                busy={shares.isFetching}
+                loading={shares.isFetching}
                 onPress={() => {
                   void shares.refetch();
                 }}
               >
                 {shares.isFetching ? "加载中…" : "刷新"}
-              </Action>
-              <Action
-                theme={theme}
-                quiet
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 icon="Settings2"
                 onPress={openSettings}
               >
                 服务设置
-              </Action>
+              </Button>
             </View>
           </Heading>
-          <ErrorText
-            error={shares.error || deletion.error || copyError}
-            theme={theme}
-          />
+          {allShares.length > 0 ? (
+            <SearchField
+              value={query}
+              onChangeText={setQuery}
+              placeholder="筛选标题或链接…"
+              fullWidth
+              clearOnEscape
+            />
+          ) : null}
+          <ErrorText error={shares.error || deletion.error || linkError} />
         </View>
       }
       ListEmptyComponent={
@@ -81,47 +111,42 @@ export function SharedLinks({
             </Text>
           </View>
         ) : !shares.error ? (
-          <Card
-            theme={theme}
-            style={{ paddingVertical: 32, alignItems: "center", gap: 8 }}
-          >
-            <Icon name="MessagesSquare" size={24} color={c.foregroundMuted} />
-            <Text
-              style={[styles.heading, { color: c.foreground, marginTop: 8 }]}
-            >
-              还没有分享链接
-            </Text>
-            <Text
-              style={[
-                styles.body,
-                {
-                  color: c.foregroundMuted,
-                  textAlign: "center",
-                  maxWidth: 280,
-                },
-              ]}
-            >
-              在会话中点击「分享」，或输入 /share 创建链接。
-            </Text>
-          </Card>
+          query.trim() ? (
+            <EmptyState
+              icon="Search"
+              title="未找到匹配的分享"
+              description="试试其他关键词，或清空筛选条件。"
+              action={
+                <Button variant="secondary" size="sm" onPress={() => setQuery("")}>
+                  清空筛选
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon="MessagesSquare"
+              title="还没有分享链接"
+              description="在会话中输入 /share，或通过 ⌘K 选择「分享当前会话」创建链接。"
+            />
+          )
         ) : null
       }
       ListFooterComponent={
         shares.hasNextPage ? (
-          <Action
-            theme={theme}
+          <Button
+            variant="secondary"
             icon="ChevronDown"
-            busy={shares.isFetchingNextPage}
+            loading={shares.isFetchingNextPage}
             onPress={() => {
               void shares.fetchNextPage();
             }}
           >
             加载更多
-          </Action>
+          </Button>
         ) : null
       }
       renderItem={({ item }) => (
-        <Card theme={theme} style={{ marginBottom: 12 }}>
+        <Card style={{ marginBottom: 12, gap: 12 }}>
           <View
             style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}
           >
@@ -133,20 +158,7 @@ export function SharedLinks({
             >
               {item.title}
             </Text>
-            <Text
-              style={[
-                styles.caption,
-                {
-                  color: c.foregroundMuted,
-                  backgroundColor: c.inset,
-                  borderRadius: radius.chip,
-                  paddingHorizontal: 8,
-                  paddingVertical: 2,
-                },
-              ]}
-            >
-              {item.entryCount} 条记录
-            </Text>
+            <Badge label={`${item.entryCount} 条记录`} tone="neutral" size="sm" />
           </View>
           <View style={styles.row}>
             <Icon name="Clock" size={12} color={c.foregroundMuted} />
@@ -154,35 +166,21 @@ export function SharedLinks({
               最后访问 {new Date(item.lastAccessedAt).toLocaleString()}
             </Text>
           </View>
-          <View
-            style={{
-              backgroundColor: c.inset,
-              borderRadius: radius.block,
-              padding: 12,
-            }}
-          >
-            <Text
-              {...monoText}
-              selectable
-              style={[styles.code, { color: c.foregroundMuted }]}
-            >
+          <Card inset style={{ padding: 12 }}>
+            <CodeText selectable tone="muted" size="sm">
               {item.url}
-            </Text>
-          </View>
+            </CodeText>
+          </Card>
           <View style={[styles.row, { justifyContent: "space-between" }]}>
             <View style={styles.row}>
-              <Action
-                theme={theme}
-                icon={copiedId === item.id ? "Check" : "Copy"}
-                onPress={() => {
-                  void copyText(item.url)
-                    .then(() => setCopiedId(item.id))
-                    .catch(setCopyError);
-                }}
-              >
-                {copiedId === item.id ? "已复制" : "复制链接"}
-              </Action>
-              <ExternalLink href={item.url} onError={setCopyError}>
+              <CopyButton
+                text={item.url}
+                label="复制链接"
+                copiedLabel="已复制"
+                variant="secondary"
+                size="sm"
+              />
+              <ExternalLink href={item.url} onError={setLinkError}>
                 <Text
                   style={[styles.label, { color: c.foreground, padding: 8 }]}
                 >
@@ -191,14 +189,14 @@ export function SharedLinks({
               </ExternalLink>
             </View>
             {confirmId !== item.id ? (
-              <Action
-                theme={theme}
-                quiet
+              <Button
+                variant="ghost"
+                size="sm"
                 icon="Trash2"
                 onPress={() => setConfirmId(item.id)}
               >
                 删除
-              </Action>
+              </Button>
             ) : null}
           </View>
           {confirmId === item.id ? (
@@ -214,22 +212,22 @@ export function SharedLinks({
                 删除后，此链接将无法访问。
               </Text>
               <View style={styles.row}>
-                <Action
-                  theme={theme}
-                  danger
+                <Button
+                  variant="destructive"
+                  size="sm"
                   icon="Trash2"
-                  busy={deletion.isPending}
+                  loading={deletion.isPending}
                   onPress={() => deletion.mutate(item.id)}
                 >
                   确认删除
-                </Action>
-                <Action
-                  theme={theme}
-                  quiet
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
                   onPress={() => setConfirmId(undefined)}
                 >
                   取消
-                </Action>
+                </Button>
               </View>
             </View>
           ) : null}

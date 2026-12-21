@@ -15,10 +15,17 @@ export interface WatchedChildSummary {
   readonly needsAttention: boolean;
 }
 
-export interface CallbackBadgeState {
+export type CallbackActivityIndicatorTone = "running" | "attention";
+
+export interface CallbackActivityIndicatorState {
   readonly count: number;
-  readonly tone: "info" | "warning";
+  readonly tone: CallbackActivityIndicatorTone;
   readonly childNames: readonly string[];
+}
+
+export interface CallbackDerivationOptions {
+  readonly backgroundCallerIds?: ReadonlySet<string>;
+  readonly watchedChildrenById?: ReadonlyMap<string, WatchedChildSummary>;
 }
 
 export function groupSubscriptionsByWorkspace(
@@ -44,7 +51,7 @@ export function groupSubscriptionsByWorkspace(
 
 /**
  * Exclude nested same-workspace delegations (e.g. M -> S1 -> G1 inside one workspace)
- * from the top-level badge count, because M's watch on S1 already covers S1's wait on G1.
+ * from the top-level count, because M's watch on S1 already covers S1's wait on G1.
  * Cross-workspace watches (M in W1 -> S1 in W2 -> G1 in W2) stay independent per workspace.
  */
 export function deduplicateNestedCallbacks(
@@ -64,13 +71,10 @@ export function deduplicateNestedCallbacks(
   return topLevel.length > 0 ? topLevel : workspaceSubs;
 }
 
-export function deriveCallbackBadgeState(
+export function deriveCallbackActivityIndicator(
   workspaceSubs: readonly FinishSubscriptionItem[],
-  options: {
-    readonly backgroundCallerIds?: ReadonlySet<string>;
-    readonly watchedChildrenById?: ReadonlyMap<string, WatchedChildSummary>;
-  } = {},
-): CallbackBadgeState | null {
+  options: CallbackDerivationOptions = {},
+): CallbackActivityIndicatorState | null {
   const { backgroundCallerIds, watchedChildrenById } = options;
   const visibleSubs = backgroundCallerIds?.size
     ? workspaceSubs.filter((sub) => !backgroundCallerIds.has(sub.callerAgentId))
@@ -82,7 +86,7 @@ export function deriveCallbackBadgeState(
   let needsAttention = false;
   if (watchedChildrenById?.size) {
     // Check all visible watches (including nested grandchildren) so a blocked grandchild
-    // still surfaces as a warning on the workspace badge.
+    // still surfaces as attention on the workspace indicator.
     for (const sub of visibleSubs) {
       if (sub.serverId) continue;
       if (watchedChildrenById.get(sub.childAgentId)?.needsAttention) {
@@ -108,7 +112,21 @@ export function deriveCallbackBadgeState(
 
   return {
     count: topLevelSubs.length,
-    tone: needsAttention ? "warning" : "info",
+    tone: needsAttention ? "attention" : "running",
     childNames,
   };
+}
+
+export function deriveWorkspaceActivityIndicators(
+  byWorkspace: ReadonlyMap<string, readonly FinishSubscriptionItem[]>,
+  options: CallbackDerivationOptions = {},
+): ReadonlyMap<string, CallbackActivityIndicatorState> {
+  const indicators = new Map<string, CallbackActivityIndicatorState>();
+  for (const [workspaceId, workspaceSubs] of byWorkspace) {
+    const state = deriveCallbackActivityIndicator(workspaceSubs, options);
+    if (state) {
+      indicators.set(workspaceId, state);
+    }
+  }
+  return indicators;
 }

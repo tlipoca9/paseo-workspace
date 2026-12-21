@@ -5,9 +5,11 @@ import {
   formatBytes,
   formatCommandPreview,
   formatDuration,
-  resolveComposerPillState,
-  resolveWorkspaceBadgeState,
+  isSplitLayoutWidth,
+  RECENT_ATTENTION_WINDOW_MS,
+  resolveWorkspaceActivityIndicator,
   shortPath,
+  SPLIT_LAYOUT_MIN_WIDTH,
   stripAnsi,
 } from "./bg-utils.ts";
 
@@ -63,45 +65,65 @@ test("filterLogLines preserves 1-based line numbers and strips ANSI before match
   assert.deepEqual(filtered.lines, [{ lineNo: 2, text: "FAIL beta" }]);
 });
 
-test("resolveWorkspaceBadgeState only surfaces running tasks and ignores historical failures", () => {
-  assert.equal(resolveWorkspaceBadgeState([]), null);
+test("resolveWorkspaceActivityIndicator emits running, recent attention, or null when clean", () => {
+  const nowMs = Date.parse("2026-12-21T01:00:00.000Z");
+  const recentEndedAt = new Date(nowMs - 5 * 60 * 1000).toISOString();
+  const staleEndedAt = new Date(nowMs - RECENT_ATTENTION_WINDOW_MS - 60_000).toISOString();
+
+  assert.equal(resolveWorkspaceActivityIndicator([], nowMs), null);
   assert.equal(
-    resolveWorkspaceBadgeState([
-      { status: "completed" },
-      { status: "failed" },
-      { status: "interrupted" },
-      { status: "timed_out" },
-      { status: "killed" },
-    ]),
+    resolveWorkspaceActivityIndicator(
+      [
+        { status: "completed", exitCode: 0, startedAt: recentEndedAt, endedAt: recentEndedAt },
+        { status: "killed", exitCode: null, startedAt: recentEndedAt, endedAt: recentEndedAt },
+      ],
+      nowMs,
+    ),
     null,
   );
   assert.deepEqual(
-    resolveWorkspaceBadgeState([
-      { status: "failed" },
-      { status: "running" },
-      { status: "interrupted" },
-      { status: "running" },
-    ]),
-    { runningCount: 2 },
+    resolveWorkspaceActivityIndicator(
+      [
+        { status: "failed", exitCode: 1, startedAt: recentEndedAt, endedAt: recentEndedAt },
+        { status: "running", exitCode: null, startedAt: recentEndedAt, endedAt: null },
+        { status: "running", exitCode: null, startedAt: recentEndedAt, endedAt: null },
+      ],
+      nowMs,
+    ),
+    { tone: "running", count: 2 },
+  );
+  assert.deepEqual(
+    resolveWorkspaceActivityIndicator(
+      [
+        { status: "completed", exitCode: 0, startedAt: recentEndedAt, endedAt: recentEndedAt },
+        { status: "failed", exitCode: 2, startedAt: recentEndedAt, endedAt: recentEndedAt },
+        { status: "timed_out", exitCode: null, startedAt: recentEndedAt, endedAt: recentEndedAt },
+      ],
+      nowMs,
+    ),
+    { tone: "attention", count: 2 },
+  );
+  assert.deepEqual(
+    resolveWorkspaceActivityIndicator(
+      [{ status: "completed", exitCode: 1, startedAt: recentEndedAt, endedAt: recentEndedAt }],
+      nowMs,
+    ),
+    { tone: "attention", count: 1 },
+  );
+  assert.equal(
+    resolveWorkspaceActivityIndicator(
+      [{ status: "failed", exitCode: 1, startedAt: staleEndedAt, endedAt: staleEndedAt }],
+      nowMs,
+    ),
+    null,
   );
 });
 
-test("resolveComposerPillState highlights running tasks and stays neutral for finished history", () => {
-  assert.equal(resolveComposerPillState([]), null);
-  assert.deepEqual(
-    resolveComposerPillState([
-      { status: "failed" },
-      { status: "interrupted" },
-      { status: "completed" },
-    ]),
-    { kind: "tasks", count: 3 },
-  );
-  assert.deepEqual(
-    resolveComposerPillState([
-      { status: "failed" },
-      { status: "running" },
-      { status: "completed" },
-    ]),
-    { kind: "running", count: 1 },
-  );
+test("isSplitLayoutWidth switches at the 620px container threshold", () => {
+  assert.equal(SPLIT_LAYOUT_MIN_WIDTH, 620);
+  assert.equal(isSplitLayoutWidth(0), false);
+  assert.equal(isSplitLayoutWidth(480), false);
+  assert.equal(isSplitLayoutWidth(619), false);
+  assert.equal(isSplitLayoutWidth(620), true);
+  assert.equal(isSplitLayoutWidth(960), true);
 });

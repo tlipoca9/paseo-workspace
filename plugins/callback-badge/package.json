@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Show a lightweight sidebar badge on workspaces waiting on delegated subagent finish callbacks",
+  "description": "Emit quiet workspace activity indicators while agents wait on delegated subagent finish callbacks",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

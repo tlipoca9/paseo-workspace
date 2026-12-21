@@ -5,6 +5,7 @@ import {
   omGetStatusRpc,
   omGetViewRpc,
   omListModelsRpc,
+  omPinNoteRpc,
   omSubscribeAgent,
   omTriggerActionRpc,
   type ObservationalMemorySettings,
@@ -78,6 +79,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(omTriggerActionRpc, ({ agentId, action }, { paseo }) =>
     runtime.triggerAction(agentId, action, paseo),
   );
+
+  server.handle(omPinNoteRpc, (input, { paseo }) => {
+    runtime.bindPaseo(paseo);
+    return runtime.pinNote(input);
+  });
 
   server.handle(omSubscribeAgent, ({ agentId }, ctx) => {
     runtime.bindPaseo(ctx.paseo);

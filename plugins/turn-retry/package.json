@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Automatic in-turn retry plugin for transient Cursor RetriableError interruptions",
+  "description": "Automatic in-turn continuation for Cursor RetriableError backoff, plus Antigravity 5h quota auto-wait, stale model reload, and transient 404 retry",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
