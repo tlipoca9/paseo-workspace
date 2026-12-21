@@ -111,34 +111,123 @@ export interface ParentAgentModelSpec {
   model: string | null;
 }
 
+export interface ProviderAllowlistSpec {
+  /** Whether the provider is enabled in Paseo. */
+  enabled: boolean;
+  /** Configured `shownModels` allowlist for this provider (empty denies all non-inherited models). */
+  shownModels: readonly string[];
+}
+
+export interface SubagentModelPolicyContext {
+  parent?: ParentAgentModelSpec | null;
+  targetProvider?: ProviderAllowlistSpec | null;
+}
+
+export type SubagentModelNotAllowedReason =
+  | "provider_disabled"
+  | "empty_allowlist"
+  | "not_in_allowlist";
+
 export function formatProviderModel(provider: string, model: string | null | undefined): string {
   const normalizedProvider = provider.trim();
   const normalizedModel = typeof model === "string" ? model.trim() : "";
   return normalizedModel ? `${normalizedProvider}/${normalizedModel}` : normalizedProvider;
 }
 
-export class SubagentModelMismatchError extends Error {
-  readonly parentProvider: string;
+export function normalizeShownModels(
+  shownModels: readonly string[] | null | undefined,
+): string[] {
+  if (!shownModels || shownModels.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of shownModels) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function isModelInShownModels(
+  shownModels: readonly string[] | null | undefined,
+  modelId: string | null | undefined,
+): boolean {
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
+  if (!trimmed) {
+    return false;
+  }
+  const normalized = normalizeShownModels(shownModels);
+  if (normalized.length === 0) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  return normalized.some((entry) => entry === trimmed || entry.toLowerCase() === lower);
+}
+
+export function matchesParentModel(
+  parent: ParentAgentModelSpec | null | undefined,
+  requestedProvider: string,
+  requestedModel: string | null | undefined,
+): boolean {
+  if (!parent) {
+    return false;
+  }
+  const parentProvider = parent.provider.trim();
+  const parentModel =
+    typeof parent.model === "string" && parent.model.trim().length > 0
+      ? parent.model.trim()
+      : null;
+  const targetProvider = requestedProvider.trim();
+  const targetModel =
+    typeof requestedModel === "string" && requestedModel.trim().length > 0
+      ? requestedModel.trim()
+      : null;
+
+  return targetProvider === parentProvider && (parentModel === null || targetModel === parentModel);
+}
+
+export class SubagentModelNotAllowedError extends Error {
+  readonly reason: SubagentModelNotAllowedReason;
+  readonly parentProvider: string | null;
   readonly parentModel: string | null;
   readonly requestedProvider: string;
   readonly requestedModel: string | null;
+  readonly allowedModels: readonly string[];
 
   constructor(params: {
-    parentProvider: string;
+    reason: SubagentModelNotAllowedReason;
+    parentProvider: string | null;
     parentModel: string | null;
     requestedProvider: string;
     requestedModel: string | null;
+    allowedModels: readonly string[];
   }) {
-    const expected = formatProviderModel(params.parentProvider, params.parentModel);
-    const received = formatProviderModel(params.requestedProvider, params.requestedModel);
-    super(
-      `Subagent model mismatch: subagents must inherit their parent agent's exact provider/model ("${expected}"), received "${received}". Retry create_agent with provider: "${expected}"; you may only adjust settings.thinkingOptionId.`,
-    );
-    this.name = "SubagentModelMismatchError";
+    const requestedProvider = params.requestedProvider.trim();
+    const received = formatProviderModel(requestedProvider, params.requestedModel);
+    const hint = params.parentProvider
+      ? ` Omit provider to inherit "${formatProviderModel(params.parentProvider, params.parentModel)}", or choose a configured shown model via list_models.`
+      : " Choose a configured shown model from an enabled provider via list_models.";
+    let detail: string;
+    if (params.reason === "provider_disabled") {
+      detail = `provider "${requestedProvider}" is disabled in Paseo.`;
+    } else if (params.reason === "empty_allowlist") {
+      detail = `"${received}" cannot be used because provider "${requestedProvider}" has no configured shownModels allowlist.`;
+    } else {
+      detail = `"${received}" is not in provider "${requestedProvider}"'s configured shownModels allowlist (${params.allowedModels.join(", ")}).`;
+    }
+    super(`Subagent model not allowed: ${detail}${hint}`);
+    this.name = "SubagentModelNotAllowedError";
+    this.reason = params.reason;
     this.parentProvider = params.parentProvider;
     this.parentModel = params.parentModel;
-    this.requestedProvider = params.requestedProvider;
+    this.requestedProvider = requestedProvider;
     this.requestedModel = params.requestedModel;
+    this.allowedModels = [...params.allowedModels];
   }
 }
 
@@ -248,7 +337,7 @@ export function resolveDefaultSubagentThinkingOption(
 export function evaluateAgentCreate(
   request: PluginHookPayload<"agent.create.before">["request"],
   config: SubagentGuardConfig,
-  parentModelSpec?: ParentAgentModelSpec | null,
+  modelContext?: SubagentModelPolicyContext | null,
   resolvedDefaultThinking?: string | null,
 ): PluginHookResult<"agent.create.before"> {
   if (!config.enabled) {
@@ -256,27 +345,55 @@ export function evaluateAgentCreate(
   }
 
   const parentAgentId = getParentAgentId(request.labels);
-  if (parentAgentId && parentModelSpec) {
-    const parentProvider = parentModelSpec.provider.trim();
-    const parentModel =
-      typeof parentModelSpec.model === "string" && parentModelSpec.model.trim().length > 0
-        ? parentModelSpec.model.trim()
-        : null;
+  if (parentAgentId && modelContext) {
+    const parent = modelContext.parent ?? null;
     const requestedProvider = request.config.provider.trim();
     const requestedModel =
       typeof request.config.model === "string" && request.config.model.trim().length > 0
         ? request.config.model.trim()
         : null;
 
-    const providerMatches = requestedProvider === parentProvider;
-    const modelMatches = parentModel === null || requestedModel === parentModel;
-    if (!providerMatches || !modelMatches) {
-      throw new SubagentModelMismatchError({
-        parentProvider,
-        parentModel,
-        requestedProvider,
-        requestedModel,
-      });
+    if (!matchesParentModel(parent, requestedProvider, requestedModel)) {
+      const targetProvider = modelContext.targetProvider ?? null;
+      const parentProvider = parent ? parent.provider.trim() : null;
+      const parentModel =
+        parent && typeof parent.model === "string" && parent.model.trim().length > 0
+          ? parent.model.trim()
+          : null;
+
+      if (targetProvider && !targetProvider.enabled) {
+        throw new SubagentModelNotAllowedError({
+          reason: "provider_disabled",
+          parentProvider,
+          parentModel,
+          requestedProvider,
+          requestedModel,
+          allowedModels: [],
+        });
+      }
+
+      const allowedModels = normalizeShownModels(targetProvider?.shownModels);
+      if (allowedModels.length === 0) {
+        throw new SubagentModelNotAllowedError({
+          reason: "empty_allowlist",
+          parentProvider,
+          parentModel,
+          requestedProvider,
+          requestedModel,
+          allowedModels,
+        });
+      }
+
+      if (!requestedModel || !isModelInShownModels(allowedModels, requestedModel)) {
+        throw new SubagentModelNotAllowedError({
+          reason: "not_in_allowlist",
+          parentProvider,
+          parentModel,
+          requestedProvider,
+          requestedModel,
+          allowedModels,
+        });
+      }
     }
   }
 

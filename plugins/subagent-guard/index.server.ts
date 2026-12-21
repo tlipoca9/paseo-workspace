@@ -1,16 +1,21 @@
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { ensureCodexNoSubagentWrapScript } from "./server/codex-wrap";
 import {
   SUBAGENT_GUARD_DEFAULTS,
   SubagentDepthLimitError,
-  SubagentModelMismatchError,
+  SubagentModelNotAllowedError,
   evaluateAgentCreate,
   evaluateSessionOpen,
   getParentAgentId,
+  isModelInShownModels,
+  matchesParentModel,
+  normalizeShownModels,
   resolveAgentNestingDepth,
   resolveDefaultSubagentThinkingOption,
   subagentGuardSettingsDefinition,
   type ParentAgentModelSpec,
+  type ProviderAllowlistSpec,
   type SubagentGuardConfig,
   type ThinkingOptionLike,
 } from "./server/policy";
@@ -85,6 +90,29 @@ export default function contribute(server: PluginServerContext) {
   void settingsHandle.read().then(applySettings).catch(() => {});
   const unsubscribeSettings = settingsHandle.subscribe((state) => applySettings(state));
 
+  const resolveTargetProviderAllowlist = async (
+    paseo: PaseoApi,
+    provider: string,
+    cwd?: string,
+  ): Promise<ProviderAllowlistSpec> => {
+    const normalizedProvider = provider.trim();
+    const snapshot = await paseo.providers.snapshot(cwd ? { cwd } : undefined).catch(() => null);
+    const snapshotEntry = snapshot?.entries?.find((entry) => entry.provider === normalizedProvider);
+    if (snapshotEntry) {
+      return {
+        enabled: snapshotEntry.enabled,
+        shownModels: normalizeShownModels(snapshotEntry.shownModels),
+      };
+    }
+
+    const configRes = await paseo.config.get().catch(() => null);
+    const configEntry = configRes?.config?.providers?.[normalizedProvider];
+    return {
+      enabled: configEntry?.enabled !== false,
+      shownModels: normalizeShownModels(configEntry?.shownModels),
+    };
+  };
+
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, { paseo }) => {
     if (!config.enabled) {
       return;
@@ -92,6 +120,7 @@ export default function contribute(server: PluginServerContext) {
 
     const parentAgentId = getParentAgentId(request.labels);
     let parentModelSpec: ParentAgentModelSpec | null = null;
+    let targetProviderAllowlist: ProviderAllowlistSpec | null = null;
     if (parentAgentId) {
       const ref = paseo.agents.ref(parentAgentId);
       const refreshed = await ref.refresh().catch(() => null);
@@ -104,16 +133,39 @@ export default function contribute(server: PluginServerContext) {
       }
     }
 
+    const explicitModel =
+      typeof request.config.model === "string" && request.config.model.trim().length > 0
+        ? request.config.model.trim()
+        : null;
+    const inheritedParent = matchesParentModel(
+      parentModelSpec,
+      request.config.provider,
+      explicitModel,
+    );
+    if (parentAgentId && !inheritedParent) {
+      targetProviderAllowlist = await resolveTargetProviderAllowlist(
+        paseo,
+        request.config.provider,
+        request.config.cwd,
+      );
+    }
+
     let resolvedDefaultThinking: string | null = null;
     const hasExplicitThinking =
       typeof request.config.thinkingOptionId === "string" &&
       request.config.thinkingOptionId.trim().length > 0;
     const preferredThinking = config.defaultSubagentThinking.trim();
-    if (parentAgentId && !hasExplicitThinking && preferredThinking) {
+    const modelPermitted =
+      inheritedParent ||
+      (targetProviderAllowlist !== null &&
+        targetProviderAllowlist.enabled &&
+        isModelInShownModels(targetProviderAllowlist.shownModels, explicitModel));
+    if (parentAgentId && modelPermitted && !hasExplicitThinking && preferredThinking) {
+      const sameProviderAsParent =
+        parentModelSpec !== null &&
+        request.config.provider.trim() === parentModelSpec.provider.trim();
       const targetModel =
-        typeof request.config.model === "string" && request.config.model.trim().length > 0
-          ? request.config.model.trim()
-          : (parentModelSpec?.model ?? null);
+        explicitModel ?? (sameProviderAsParent ? (parentModelSpec?.model ?? null) : null);
       let models = await loadProviderModels(paseo, request.config.provider);
       let matchedModel = findModel(models, targetModel);
       if (!matchedModel && targetModel) {
@@ -130,7 +182,9 @@ export default function contribute(server: PluginServerContext) {
       const evaluated = evaluateAgentCreate(
         request,
         config,
-        parentModelSpec,
+        parentAgentId
+          ? { parent: parentModelSpec, targetProvider: targetProviderAllowlist }
+          : null,
         resolvedDefaultThinking,
       );
       if (parentAgentId && !hasExplicitThinking && evaluated?.config.thinkingOptionId) {
@@ -146,15 +200,17 @@ export default function contribute(server: PluginServerContext) {
       }
       return evaluated;
     } catch (error) {
-      if (error instanceof SubagentModelMismatchError) {
+      if (error instanceof SubagentModelNotAllowedError) {
         console.warn(
           JSON.stringify({
-            event: "subagent_guard.model_mismatch_blocked",
+            event: "subagent_guard.model_not_allowed_blocked",
             parentAgentId,
+            reason: error.reason,
             parentProvider: error.parentProvider,
             parentModel: error.parentModel,
             requestedProvider: error.requestedProvider,
             requestedModel: error.requestedModel,
+            allowedModels: error.allowedModels,
           }),
         );
       }

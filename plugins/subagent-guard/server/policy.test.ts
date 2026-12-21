@@ -10,9 +10,11 @@ import {
   PARENT_AGENT_ID_LABEL,
   SUBAGENT_GUARD_DEFAULTS,
   SubagentDepthLimitError,
-  SubagentModelMismatchError,
+  SubagentModelNotAllowedError,
   evaluateAgentCreate,
   evaluateSessionOpen,
+  isModelInShownModels,
+  normalizeShownModels,
   resolveAgentNestingDepth,
   resolveDefaultSubagentThinkingOption,
   type SubagentGuardConfig,
@@ -284,56 +286,107 @@ describe("provider-specific wrapping and runtime env flags", () => {
   });
 });
 
-describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
+describe("evaluateAgentCreate subagent model allowlist enforcement", () => {
   const parentSpec = {
     provider: "pi",
     model: "cursor/gemini-4-neon@1m",
   };
+  const piAllowlist = {
+    enabled: true,
+    shownModels: ["google-ai-ultra/gemini-4-neon", "cursor/gemini-4-neon@1m"],
+  };
+  const antigravityAllowlist = {
+    enabled: true,
+    shownModels: ["gemini-4-neon", "claude-opus-5-5", "gemini-helium"],
+  };
 
-  it("allows subagent with identical provider/model and different thinkingOptionId", () => {
+  it("normalizes and matches shownModels case-insensitively", () => {
+    assert.deepEqual(normalizeShownModels([" a ", "", "b", "a"]), ["a", "b"]);
+    assert.equal(isModelInShownModels(["Claude-Opus-5-5"], "claude-opus-5-5"), true);
+    assert.equal(isModelInShownModels([], "claude-opus-5-5"), false);
+    assert.equal(isModelInShownModels(["claude-opus-5-5"], ""), false);
+  });
+
+  it("allows subagent with identical provider/model even when target provider has empty shownModels", () => {
+    const codexParent = { provider: "codex", model: "gpt-5.4" };
     const result = evaluateAgentCreate(
       makeCreateRequest({
         config: {
-          provider: "pi",
-          model: "cursor/gemini-4-neon@1m",
+          provider: "codex",
+          model: "gpt-5.4",
           thinkingOptionId: "low",
           cwd: "/tmp/work",
         },
         labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
       }),
       SUBAGENT_GUARD_DEFAULTS,
-      parentSpec,
+      { parent: codexParent, targetProvider: { enabled: true, shownModels: [] } },
     );
     assert.equal(result, undefined);
   });
 
-  it("rejects subagent with mismatched model under the same provider", () => {
+  it("allows subagent using another shown model under the same provider", () => {
+    const result = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "pi",
+          model: "google-ai-ultra/gemini-4-neon",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      { parent: parentSpec, targetProvider: piAllowlist },
+    );
+    assert.equal(result, undefined);
+  });
+
+  it("allows cross-provider subagent when target provider is enabled and model is in shownModels", () => {
+    const result = evaluateAgentCreate(
+      makeCreateRequest({
+        config: {
+          provider: "antigravity",
+          model: "claude-opus-5-5",
+          cwd: "/tmp/work",
+        },
+        labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+      }),
+      SUBAGENT_GUARD_DEFAULTS,
+      { parent: parentSpec, targetProvider: antigravityAllowlist },
+      "medium",
+    );
+    assert.ok(result);
+    assert.equal(result.config.thinkingOptionId, "medium");
+  });
+
+  it("rejects subagent with model not in target provider's shownModels allowlist", () => {
     assert.throws(
       () =>
         evaluateAgentCreate(
           makeCreateRequest({
             config: {
-              provider: "pi",
-              model: "google-ai-ultra/gemini-4-neon",
+              provider: "antigravity",
+              model: "unlisted-model",
               cwd: "/tmp/work",
             },
             labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
           }),
           SUBAGENT_GUARD_DEFAULTS,
-          parentSpec,
+          { parent: parentSpec, targetProvider: antigravityAllowlist },
         ),
       (err: unknown) =>
-        err instanceof SubagentModelMismatchError &&
+        err instanceof SubagentModelNotAllowedError &&
+        err.reason === "not_in_allowlist" &&
         err.parentProvider === "pi" &&
         err.parentModel === "cursor/gemini-4-neon@1m" &&
-        err.requestedProvider === "pi" &&
-        err.requestedModel === "google-ai-ultra/gemini-4-neon" &&
-        /provider: "pi\/cursor\/gemini-4-neon@1m"/.test(err.message) &&
-        /settings\.thinkingOptionId/.test(err.message),
+        err.requestedProvider === "antigravity" &&
+        err.requestedModel === "unlisted-model" &&
+        /not in provider "antigravity"'s configured shownModels allowlist/.test(err.message) &&
+        /inherit "pi\/cursor\/gemini-4-neon@1m"/.test(err.message),
     );
   });
 
-  it("rejects subagent with mismatched provider", () => {
+  it("rejects subagent on enabled provider with empty shownModels allowlist", () => {
     assert.throws(
       () =>
         evaluateAgentCreate(
@@ -346,12 +399,38 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
             labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
           }),
           SUBAGENT_GUARD_DEFAULTS,
-          parentSpec,
+          { parent: parentSpec, targetProvider: { enabled: true, shownModels: [] } },
         ),
       (err: unknown) =>
-        err instanceof SubagentModelMismatchError &&
+        err instanceof SubagentModelNotAllowedError &&
+        err.reason === "empty_allowlist" &&
         err.requestedProvider === "codex" &&
-        /received "codex\/gpt-5\.4"/.test(err.message),
+        /has no configured shownModels allowlist/.test(err.message),
+    );
+  });
+
+  it("rejects subagent on disabled provider even if shownModels is non-empty", () => {
+    assert.throws(
+      () =>
+        evaluateAgentCreate(
+          makeCreateRequest({
+            config: {
+              provider: "claude",
+              model: "claude-opus-4-6",
+              cwd: "/tmp/work",
+            },
+            labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
+          }),
+          SUBAGENT_GUARD_DEFAULTS,
+          {
+            parent: parentSpec,
+            targetProvider: { enabled: false, shownModels: ["claude-opus-4-6"] },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof SubagentModelNotAllowedError &&
+        err.reason === "provider_disabled" &&
+        /provider "claude" is disabled in Paseo/.test(err.message),
     );
   });
 
@@ -367,9 +446,10 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
             labels: { [PARENT_AGENT_ID_LABEL]: "parent-1" },
           }),
           SUBAGENT_GUARD_DEFAULTS,
-          parentSpec,
+          { parent: parentSpec, targetProvider: piAllowlist },
         ),
-      SubagentModelMismatchError,
+      (err: unknown) =>
+        err instanceof SubagentModelNotAllowedError && err.reason === "not_in_allowlist",
     );
   });
 
@@ -385,26 +465,30 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
           labels: {},
         }),
         SUBAGENT_GUARD_DEFAULTS,
-        parentSpec,
+        { parent: parentSpec, targetProvider: { enabled: true, shownModels: [] } },
       ),
       undefined,
     );
   });
 
-  it("enforces model match and still applies Claude disallowedTools when matching", () => {
+  it("enforces allowlist and still applies Claude disallowedTools when allowed", () => {
     const claudeParent = { provider: "claude", model: "claude-opus-4-6" };
+    const claudeAllowlist = {
+      enabled: true,
+      shownModels: ["claude-opus-4-6", "claude-sonnet-4-6"],
+    };
     const matched = evaluateAgentCreate(
       makeCreateRequest({
         config: {
           provider: "claude",
-          model: "claude-opus-4-6",
+          model: "claude-sonnet-4-6",
           thinkingOptionId: "high",
           cwd: "/tmp/work",
         },
         labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
       }),
       SUBAGENT_GUARD_DEFAULTS,
-      claudeParent,
+      { parent: claudeParent, targetProvider: claudeAllowlist },
     );
     assert.ok(matched);
     assert.deepEqual(
@@ -418,15 +502,16 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
           makeCreateRequest({
             config: {
               provider: "claude",
-              model: "claude-sonnet-4-6",
+              model: "claude-haiku-4-5",
               cwd: "/tmp/work",
             },
             labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
           }),
           SUBAGENT_GUARD_DEFAULTS,
-          claudeParent,
+          { parent: claudeParent, targetProvider: claudeAllowlist },
         ),
-      SubagentModelMismatchError,
+      (err: unknown) =>
+        err instanceof SubagentModelNotAllowedError && err.reason === "not_in_allowlist",
     );
   });
 
@@ -453,7 +538,7 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: "parent-agy" },
       }),
       SUBAGENT_GUARD_DEFAULTS,
-      agyParent,
+      { parent: agyParent },
       resolvedMedium,
     );
     assert.ok(defaulted);
@@ -470,7 +555,7 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: "parent-agy" },
       }),
       SUBAGENT_GUARD_DEFAULTS,
-      agyParent,
+      { parent: agyParent },
       resolvedMedium,
     );
     assert.equal(explicitHigh, undefined);
@@ -501,7 +586,7 @@ describe("evaluateAgentCreate subagent model inheritance enforcement", () => {
         labels: { [PARENT_AGENT_ID_LABEL]: "parent-claude" },
       }),
       SUBAGENT_GUARD_DEFAULTS,
-      claudeParent,
+      { parent: claudeParent },
       resolvedMedium,
     );
     assert.ok(claudeDefaulted);
