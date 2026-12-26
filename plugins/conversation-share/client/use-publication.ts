@@ -1,12 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
 import {
-  publish,
-  publicationStatus,
-  currentPublication,
-  cancelPublication,
-  retryPublication,
-  type Publication,
+  publish, publicationStatus, currentPublication, cancelPublication, retryPublication, type Publication,
 } from "../shared/contracts";
 import { isPublishing } from "../shared/publication";
 
@@ -17,111 +12,78 @@ export function usePublication(agentId: string) {
   const cancel = useRpc(cancelPublication);
   const retry = useRpc(retryPublication);
   const [job, setJob] = useState<Publication | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<unknown>();
-  const [reconnecting, setReconnecting] = useState(false);
-  const alive = useRef(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [reconnecting, reconnect] = useState(false);
   const request = useRef<{ key: string; id: string } | null>(null);
   const generation = useRef(0);
-  useEffect(() => {
-    alive.current = true;
-    const version = generation.current;
-    void current({ agentId })
-      .then((value) => {
-        if (alive.current && generation.current === version) setJob(value);
-      })
-      .catch((value) => {
-        if (alive.current && generation.current === version) setError(value);
-      });
-    return () => {
-      alive.current = false;
-    };
-  }, [agentId]);
-  useEffect(() => {
-    if (!job || !isPublishing(job)) return;
-    let stopped = false;
-    const id = job.id;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const value = await status({ id });
-        if (!stopped) {
-          setJob(value);
-          setReconnecting(false);
-        }
-      } catch {
-        if (!stopped) {
-          setReconnecting(true);
-          try {
-            const value = await current({ agentId });
-            if (!stopped) {
-              setJob(value);
-              setReconnecting(false);
-              if (!value)
-                setError(
-                  new Error(
-                    "上传任务已结束或插件已重载，请查看已分享链接，或重新生成",
-                  ),
-                );
-            }
-          } catch {}
-        }
-      } finally {
-        if (!stopped) timer = setTimeout(poll, 750);
-      }
-    };
-    timer = setTimeout(poll, 250);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [agentId, job?.id, isPublishing(job)]);
+  const active = isPublishing(job);
 
-  const run = async (action: () => Promise<Publication>) => {
+  useEffect(() => {
     const version = ++generation.current;
-    setStarting(true);
-    setError(undefined);
-    setReconnecting(false);
+    void current({ agentId }).then(value => {
+      if (version === generation.current) setJob(value);
+    }).catch(e => { if (version === generation.current) setError(String(e)); });
+    return () => { generation.current++; };
+  }, [agentId, current]);
+
+  useEffect(() => {
+    if (!job || !active || busy) return;
+    const id = job.id;
+    const version = generation.current;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const valid = () => !stopped && version === generation.current;
+    async function poll() {
+      try {
+        const value = await status({ id }).catch(() => current({ agentId }));
+        if (!valid()) return;
+        reconnect(false);
+        setJob(value);
+        if (!value) setError("上传任务已释放，请查看已分享链接或重新生成");
+      } catch {
+        if (valid()) reconnect(true);
+      }
+      if (valid()) timer = setTimeout(poll, 750);
+    }
+    timer = setTimeout(poll, 250);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [agentId, job?.id, active, busy, status, current]);
+
+  async function run(action: () => Promise<Publication>) {
+    const version = ++generation.current;
+    setBusy(true);
+    setError("");
+    reconnect(false);
     try {
       const value = await action();
-      if (alive.current && generation.current === version) {
-        setJob(value);
-        request.current = null;
-      }
-    } catch (value) {
-      if (alive.current && generation.current === version) setError(value);
+      if (version !== generation.current) return;
+      setJob(value);
+      request.current = null;
+    } catch (e) {
+      if (version === generation.current) setError(String(e));
     } finally {
-      if (alive.current && generation.current === version) setStarting(false);
+      if (version === generation.current) setBusy(false);
     }
-  };
+  }
+
   return {
-    job,
-    reconnecting,
-    error:
-      error || (job?.phase === "failed" ? new Error(job.error) : undefined),
-    isPending: starting || isPublishing(job),
-    data: job?.result,
+    job, busy, error, reconnecting, pending: busy || active,
     start(input: { draftId: string; title: string; entryIds: string[] }) {
       const key = JSON.stringify(input);
-      if (request.current?.key !== key)
-        request.current = {
-          key,
-          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-        };
-      void run(() => begin({ ...input, requestId: request.current!.id }));
+      if (request.current?.key !== key) request.current = { key, id: `${Date.now()}-${Math.random()}` };
+      const requestId = request.current.id;
+      void run(() => begin({ ...input, requestId }));
     },
-    cancel() {
-      if (job) void run(() => cancel({ id: job.id }));
-    },
-    retry() {
-      if (job) void run(() => retry({ id: job.id }));
+    control() {
+      if (job) void run(() => (active ? cancel : retry)({ id: job.id }));
     },
     reset() {
       generation.current++;
-      setJob(null);
-      setError(undefined);
-      setReconnecting(false);
       request.current = null;
+      setJob(null);
+      setError("");
+      reconnect(false);
     },
   };
 }

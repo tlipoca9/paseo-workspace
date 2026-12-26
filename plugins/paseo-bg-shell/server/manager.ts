@@ -1,138 +1,102 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  watch,
-  writeFileSync,
-  type FSWatcher,
-} from "node:fs";
-import { mkdir, open, stat } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import type { BgTaskSnapshot, BgTaskStatus } from "../shared/contracts.ts";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
+import { bgTaskSnapshotSchema, type BgTaskSnapshot, type TaskErrorCode } from "../shared/contracts.ts";
 import { BG_RUNNER_SCRIPT } from "./runner-script.ts";
 
-export type { BgTaskSnapshot, BgTaskStatus };
-
+export type { BgTaskSnapshot };
 export const MAX_LOG_READ_BYTES = 50 * 1024;
-const MAX_PERSISTED_TASKS = 256;
-const RECONCILE_INTERVAL_MS = 1000;
-const STARTUP_GRACE_MS = 3000;
-const MAX_NOTIFICATION_ATTEMPTS = 3;
-
 export type TerminalNotifier = (snapshot: BgTaskSnapshot) => void | Promise<void>;
-
-interface RunnerMetaPayload {
-  id: string;
-  runnerPid: number;
-  childPid: number | null;
-  startedAtMs: number;
-}
-
-interface RunnerExitPayload {
-  id: string;
-  runnerPid: number | null;
-  childPid: number | null;
-  status: BgTaskStatus;
-  exitCode: number | null;
-  signal: string | null;
-  endedAt: string;
-  durationMs: number;
-  timedOut: boolean;
-  killed: boolean;
-}
-
-interface BgTaskRecord extends BgTaskSnapshot {
-  startedAtMs: number;
-  runnerPid: number | null;
-  timeoutSeconds: number | null;
-  notificationDelivered: boolean;
-  notificationAttempts: number;
-  reattached: boolean;
-  onTerminal?: TerminalNotifier;
-}
-
-function defaultShell(): string {
-  if (process.platform === "darwin") return "/bin/zsh";
-  return "/bin/sh";
-}
-
-function signalProcessGroupOrPid(pid: number | null | undefined, sig: NodeJS.Signals): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-  try {
-    process.kill(-pid, sig);
-  } catch {
-    try {
-      process.kill(pid, sig);
-    } catch {
-      // Process already exited.
-    }
-  }
-}
-
-function signalSinglePid(pid: number | null | undefined, sig: NodeJS.Signals): void {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
-  try {
-    process.kill(pid, sig);
-  } catch {
-    // Process already exited.
-  }
-}
-
-function isPidAlive(pid: number | null | undefined): boolean {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-function buildAgentShellEnv(identity?: {
-  agentId?: string;
-  cwd?: string;
+type Start = Pick<BgTaskSnapshot, "agentId" | "cwd" | "name" | "command"> & {
   workspaceId?: string | null;
-}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  // Never leak Electron-as-Node flags from the plugin host into user commands.
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ELECTRON_NO_ATTACH_CONSOLE;
-  if (identity?.agentId) env.PASEO_AGENT_ID = identity.agentId;
-  if (identity?.cwd) env.PASEO_AGENT_CWD = identity.cwd;
-  if (identity?.workspaceId) env.PASEO_WORKSPACE_ID = identity.workspaceId;
-  return env;
-}
+  timeoutSeconds?: number | null;
+  notifyOnCompletion?: boolean;
+  onTerminal?: TerminalNotifier;
+};
+type Task = {
+  data: BgTaskSnapshot;
+  started: number;
+  attempts: number;
+  sending?: boolean;
+  onTerminal?: TerminalNotifier;
+  escalation?: NodeJS.Timeout;
+};
+// Older task files omit fields that were added with detached supervisors.
+const storedTask = bgTaskSnapshotSchema.extend({
+  workspaceId: z.string().nullable().default(null), cwd: z.string().default(""),
+  status: bgTaskSnapshotSchema.shape.status.default("interrupted"),
+  pid: bgTaskSnapshotSchema.shape.pid.default(null),
+  exitCode: z.number().nullable().default(null), signal: z.string().nullable().default(null),
+  startedAt: z.string().default(() => new Date().toISOString()),
+  endedAt: z.string().nullable().default(null), durationMs: z.number().default(0),
+  notifyOnCompletion: z.boolean().default(true),
+  note: bgTaskSnapshotSchema.shape.note.catch(null),
+});
+const pid = z.number().int().positive();
+const metadata = z.object({ id: z.string(), runnerPid: pid, childPid: pid.nullable() });
+const exit = metadata.extend({
+  status: z.enum(["completed", "failed", "timed_out", "killed"]),
+  endedAt: z.string(), durationMs: z.number().nonnegative(),
+  exitCode: z.number().nullable(), signal: z.string().nullable(),
+});
 
-function safeUnlink(filePath: string): void {
-  try {
-    unlinkSync(filePath);
-  } catch {
-    // File already removed or nonexistent.
+export class TaskError extends Error {
+  readonly code: TaskErrorCode;
+  constructor(code: TaskErrorCode, message: string) {
+    super(message);
+    this.code = code;
   }
 }
 
-function readJsonFile<T>(filePath: string): T | null {
+function read<T>(file: string, schema: z.ZodType<T>): T | undefined {
   try {
-    const raw = readFileSync(filePath, "utf8");
-    return JSON.parse(raw) as T;
+    return schema.parse(JSON.parse(readFileSync(file, "utf8")));
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(2).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(data), "utf8");
-  renameSync(tmpPath, filePath);
+function writeAtomic(file: string, contents: string) {
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temp, contents, { mode: 0o600, flag: "wx" });
+    renameSync(temp, file);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* The temporary file may not exist. */ }
+    throw error;
+  }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function alive(pid?: number | null): pid is number {
+  if (!pid) return false;
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function signal(pid: number, sig: NodeJS.Signals, group = false) {
+  try {
+    process.kill(group ? -pid : pid, sig);
+  } catch {
+    if (group) signal(pid, sig);
+  }
+}
+
+function forceStop({ pid, runnerPid }: BgTaskSnapshot) {
+  if (alive(pid)) signal(pid, "SIGKILL", true);
+  if (alive(runnerPid)) signal(runnerPid, "SIGKILL");
+}
+
+function snapshot({ data, started }: Task) {
+  const durationMs = data.endedAt ? data.durationMs : Math.max(0, Date.now() - started);
+  return { ...data, durationMs };
 }
 
 export function formatTerminalNotification(task: BgTaskSnapshot): string {
@@ -149,14 +113,7 @@ export function formatTerminalNotification(task: BgTaskSnapshot): string {
   ].join("\n");
 }
 
-const STEERABLE_PROVIDERS = new Set([
-  "pi",
-  "codex",
-  "antigravity",
-  "claude",
-  "opencode",
-  "omp",
-]);
+const STEERABLE_PROVIDERS = new Set(["pi", "codex", "antigravity", "claude", "opencode", "omp"]);
 
 export interface NotificationAgentSnapshot {
   readonly status?: string | null;
@@ -176,12 +133,7 @@ export interface NotificationDeliveryClient {
   };
 }
 
-/**
- * Selects `"steer"` by default so finished background tasks join the active turn immediately
- * instead of waiting behind it in the queue. Falls back to `"queue"` only when direct steering
- * would either auto-deny an unanswered permission/question prompt or cancel an in-flight turn on
- * a provider without mid-turn steering (e.g. Cursor ACP).
- */
+// Avoid denying pending prompts or interrupting a provider without mid-turn steering.
 export function resolveNotificationTurnBehavior(
   agent: NotificationAgentSnapshot | null | undefined,
 ): "steer" | "queue" {
@@ -199,766 +151,340 @@ export async function deliverTerminalNotification(
   task: BgTaskSnapshot,
 ): Promise<"steer" | "queue"> {
   const ref = paseo.agents.ref(task.agentId);
-  let snapshotAgent: NotificationAgentSnapshot | null | undefined;
-  try {
-    const refreshed = await ref.refresh();
-    snapshotAgent = refreshed?.agent;
-  } catch {
-    // Best-effort snapshot probe; default to steer when refresh is unavailable.
-  }
-  const activeTurnBehavior = resolveNotificationTurnBehavior(snapshotAgent);
+  const snapshot = await ref.refresh().catch(() => null);
+  const activeTurnBehavior = resolveNotificationTurnBehavior(snapshot?.agent);
   await ref.send(formatTerminalNotification(task), { activeTurnBehavior });
   return activeTurnBehavior;
 }
 
 export class BackgroundTaskManager {
-  private readonly logDir: string;
-  private readonly statePath: string;
-  private readonly runnerPath: string;
-  private readonly tasks = new Map<string, BgTaskRecord>();
+  private readonly dir: string;
+  private readonly tasks = new Map<string, Task>();
   private readonly listeners = new Set<(tasks: BgTaskSnapshot[]) => void>();
-  private readonly deliveringNotifications = new Set<string>();
-  private readonly killTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private defaultNotifier: TerminalNotifier | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private dirWatcher: FSWatcher | null = null;
-  private watchDebounce: ReturnType<typeof setTimeout> | null = null;
+  private notifier?: TerminalNotifier;
+  private stopWatching?: () => void;
   private disposed = false;
 
-  constructor(logDir = path.join(os.homedir(), ".paseo", "plugin-data", "paseo-bg-shell")) {
-    this.logDir = logDir;
-    this.statePath = path.join(logDir, "state.json");
-    this.runnerPath = path.join(logDir, "runner.mjs");
-    this.loadPersistedState();
-    this.reconcileAll();
-    this.syncWatchers();
-  }
-
-  private metaPath(id: string): string {
-    return path.join(this.logDir, `${id}.meta.json`);
-  }
-
-  private exitPath(id: string): string {
-    return path.join(this.logDir, `${id}.exit.json`);
-  }
-
-  private stopPath(id: string): string {
-    return path.join(this.logDir, `${id}.stop`);
-  }
-
-  private specPath(id: string): string {
-    return path.join(this.logDir, `${id}.spec.json`);
-  }
-
-  private ensureRunnerScript(): void {
-    mkdirSync(this.logDir, { recursive: true });
-    try {
-      const existing = readFileSync(this.runnerPath, "utf8");
-      if (existing === BG_RUNNER_SCRIPT) return;
-    } catch {
-      // File missing; write below.
+  constructor(dir = join(homedir(), ".paseo", "plugin-data", "paseo-bg-shell")) {
+    this.dir = dir;
+    const state = read(join(dir, "state.json"), z.object({ tasks: z.array(z.unknown()) }));
+    for (const item of state?.tasks ?? []) {
+      // Old snapshots stored English notes. Recover the reason from the status.
+      const parsed = storedTask.safeParse(item);
+      if (!parsed.success) continue;
+      const data = parsed.data;
+      data.reattached = data.status === "running";
+      data.notificationDelivered ??= !data.reattached;
+      if (data.status === "interrupted") data.note = "unexpectedExit";
+      if (data.status === "timed_out") data.note = "timeout";
+      this.tasks.set(data.id, { data, started: Date.parse(data.startedAt) || Date.now(), attempts: 0 });
     }
-    const tmpPath = `${this.runnerPath}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmpPath, BG_RUNNER_SCRIPT, "utf8");
-    renameSync(tmpPath, this.runnerPath);
+    this.reconcileAll();
   }
 
-  setTerminalNotifier(notifier: TerminalNotifier): void {
-    this.defaultNotifier = notifier;
+  private paths(id: string) {
+    const base = join(this.dir, id);
+    return {
+      metaPath: base + ".meta.json", exitPath: base + ".exit.json",
+      stopPath: base + ".stop", specPath: base + ".spec.json",
+    };
+  }
+
+  private cleanup(id: string) {
+    for (const file of Object.values(this.paths(id))) {
+      try { unlinkSync(file); } catch { /* Already consumed or absent. */ }
+    }
+  }
+
+  private persist(required = false, removed?: Set<string>) {
+    const tasks = this.listAll().filter(t => !removed?.has(t.id));
+    let remaining = Math.max(0, 256 - tasks.filter(t => t.status === "running").length);
+    const keep = tasks.filter(t => t.status === "running" || remaining-- > 0);
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      writeAtomic(join(this.dir, "state.json"), JSON.stringify({ tasks: keep }));
+    } catch (cause) {
+      if (required) throw new TaskError("operationFailed", `Cannot save background tasks in ${this.dir}: ${cause}`);
+      return; // Retain exit sentinels until the terminal state is durable.
+    }
+    if (this.tasks.size > keep.length) {
+      const ids = new Set(keep.map(t => t.id));
+      for (const id of this.tasks.keys()) {
+        if (!ids.has(id)) {
+          this.tasks.delete(id);
+          this.cleanup(id);
+        }
+      }
+    }
+    return true;
+  }
+
+  private emit(finished: string[] = []) {
+    if (this.disposed) return;
+    if (this.persist()) for (const id of finished) this.cleanup(id);
+    this.publish();
+  }
+
+  private publish() {
+    this.watchRunning();
+    const tasks = this.listAll();
+    for (const listener of this.listeners) {
+      try { listener(tasks); } catch { /* Isolate subscribers. */ }
+    }
+  }
+
+  private watchRunning() {
+    if (![...this.tasks.values()].some(t => t.data.status === "running")) {
+      this.stopWatching?.();
+      return;
+    }
+    if (this.stopWatching || this.disposed) return;
+    const poll = setInterval(() => this.reconcileAll(), 1000).unref();
+    let watcher: ReturnType<typeof watch> | undefined;
+    let debounce: NodeJS.Timeout | undefined;
+    try {
+      watcher = watch(this.dir, { persistent: false }, (_, file) => {
+        if (debounce || !file?.match(/\.(exit|meta)\.json$/)) return;
+        debounce = setTimeout(() => {
+          debounce = undefined;
+          this.reconcileAll();
+        }, 20).unref();
+      });
+      watcher.on("error", () => watcher?.close());
+    } catch { /* Polling remains active. */ }
+    this.stopWatching = () => {
+      clearInterval(poll);
+      clearTimeout(debounce);
+      watcher?.close();
+      this.stopWatching = undefined;
+    };
+  }
+
+  private reconcile(task: Task) {
+    const { data, started } = task;
+    const { metaPath, exitPath, stopPath } = this.paths(data.id);
+    const meta = read(metaPath, metadata);
+    const oldPid = data.pid;
+    const oldRunner = data.runnerPid;
+    if (meta?.id === data.id) {
+      data.runnerPid = meta.runnerPid;
+      data.pid = meta.childPid ?? data.pid;
+    }
+    let result = read(exitPath, exit);
+    if (!result) {
+      if (alive(data.runnerPid) || alive(data.pid)) return oldPid !== data.pid || oldRunner !== data.runnerPid;
+      // The runner can publish the exit between the first read and the liveness check.
+      result = read(exitPath, exit);
+    }
+    if (result?.id === data.id) {
+      const { status, exitCode, signal, endedAt, durationMs, childPid } = result;
+      Object.assign(data, { status, exitCode, signal, endedAt, durationMs, pid: childPid ?? data.pid });
+      data.note = status === "timed_out" ? "timeout" : null;
+    } else {
+      const stopped = existsSync(stopPath);
+      if (!stopped && (!data.reattached || !data.runnerPid) && Date.now() - started < 3000) return false;
+      data.status = stopped ? "killed" : "interrupted";
+      data.signal = stopped ? "SIGTERM" : null;
+      data.note = stopped ? null : "unexpectedExit";
+      data.endedAt = new Date().toISOString();
+      data.durationMs = Math.max(0, Date.now() - started);
+    }
+    clearTimeout(task.escalation);
+    return true;
+  }
+
+  reconcileAll() {
+    if (this.disposed) return;
+    const changed = [...this.tasks.values()].filter(t => t.data.status === "running" && this.reconcile(t));
+    if (!changed.length) return this.watchRunning();
+    const finished = changed.filter(t => t.data.status !== "running");
+    this.emit(finished.map(t => t.data.id));
+    for (const task of finished) void this.notify(task);
+  }
+
+  setTerminalNotifier(notifier: TerminalNotifier) {
+    this.notifier = notifier;
     this.flushPendingNotifications();
   }
 
-  private toSnapshot(rec: BgTaskRecord): BgTaskSnapshot {
-    return {
-      id: rec.id,
-      agentId: rec.agentId,
-      workspaceId: rec.workspaceId,
-      name: rec.name,
-      command: rec.command,
-      cwd: rec.cwd,
-      status: rec.status,
-      pid: rec.pid,
-      runnerPid: rec.runnerPid,
-      timeoutSeconds: rec.timeoutSeconds,
-      exitCode: rec.exitCode,
-      signal: rec.signal,
-      startedAt: rec.startedAt,
-      endedAt: rec.endedAt,
-      durationMs: rec.endedAt ? rec.durationMs : Math.max(0, Date.now() - rec.startedAtMs),
-      logPath: rec.logPath,
-      notifyOnCompletion: rec.notifyOnCompletion,
-      notificationDelivered: rec.notificationDelivered,
-      reattached: rec.reattached,
-      note: rec.note,
-    };
-  }
-
-  private loadPersistedState(): void {
+  private async notify(task: Task) {
+    const { data } = task;
+    const send = task.onTerminal ?? this.notifier;
+    if (!send || this.disposed || task.sending || task.attempts >= 3 || data.status === "running" ||
+        !data.notifyOnCompletion || data.notificationDelivered) return;
+    task.sending = true;
+    task.attempts++;
     try {
-      const raw = readFileSync(this.statePath, "utf8");
-      const parsed = JSON.parse(raw) as { tasks?: Partial<BgTaskSnapshot>[] };
-      if (!Array.isArray(parsed.tasks)) return;
-
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.now();
-
-      for (const item of parsed.tasks.slice(0, MAX_PERSISTED_TASKS)) {
-        if (!item?.id || !item.agentId || !item.name || !item.command || !item.logPath) continue;
-        const startedAt = item.startedAt ?? nowIso;
-        const startedAtMs = Date.parse(startedAt) || nowMs;
-        const status: BgTaskStatus = item.status ?? "interrupted";
-        const wasRunning = status === "running";
-
-        // Infer notificationDelivered=true for pre-upgrade terminal records so upgrading never
-        // replays notifications for historical tasks.
-        const notificationDelivered =
-          typeof item.notificationDelivered === "boolean" ? item.notificationDelivered : !wasRunning;
-
-        this.tasks.set(item.id, {
-          id: item.id,
-          agentId: item.agentId,
-          workspaceId: item.workspaceId ?? null,
-          name: item.name,
-          command: item.command,
-          cwd: item.cwd ?? "",
-          status,
-          pid: typeof item.pid === "number" ? item.pid : null,
-          runnerPid: typeof item.runnerPid === "number" ? item.runnerPid : null,
-          timeoutSeconds: typeof item.timeoutSeconds === "number" ? item.timeoutSeconds : null,
-          exitCode: item.exitCode ?? null,
-          signal: item.signal ?? null,
-          startedAt,
-          endedAt: item.endedAt ?? null,
-          durationMs: typeof item.durationMs === "number" ? item.durationMs : 0,
-          logPath: item.logPath,
-          notifyOnCompletion: item.notifyOnCompletion ?? true,
-          notificationDelivered,
-          notificationAttempts: 0,
-          reattached: wasRunning,
-          note: item.note ?? null,
-          startedAtMs,
-        });
-      }
-    } catch {
-      // No prior state file or unreadable; start clean.
-    }
+      await send(snapshot(task));
+      data.notificationDelivered = true;
+      if (!this.disposed) this.persist();
+    } catch { /* Retry when the daemon binds again. */ }
+    finally { task.sending = false; }
   }
 
-  private persistState(): void {
-    try {
-      mkdirSync(this.logDir, { recursive: true });
-      const all = [...this.tasks.values()];
-      const running = all
-        .filter((t) => t.status === "running")
-        .sort((a, b) => b.startedAtMs - a.startedAtMs);
-      const finished = all
-        .filter((t) => t.status !== "running")
-        .sort((a, b) => b.startedAtMs - a.startedAtMs);
-      const ordered = [...running, ...finished].slice(0, Math.max(MAX_PERSISTED_TASKS, running.length));
-
-      if (this.tasks.size > ordered.length) {
-        const keep = new Set(ordered.map((t) => t.id));
-        for (const id of this.tasks.keys()) {
-          if (!keep.has(id)) {
-            this.cleanupControlFiles(id);
-            this.tasks.delete(id);
-          }
-        }
-      }
-      const payload = JSON.stringify({ tasks: ordered.map((t) => this.toSnapshot(t)) }, null, 2);
-      const tmpPath = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmpPath, payload, "utf8");
-      renameSync(tmpPath, this.statePath);
-    } catch {
-      // Best-effort persistence; never break task lifecycle.
-    }
+  flushPendingNotifications() {
+    for (const task of this.tasks.values()) void this.notify(task);
   }
 
-  private cleanupControlFiles(taskId: string): void {
-    safeUnlink(this.metaPath(taskId));
-    safeUnlink(this.exitPath(taskId));
-    safeUnlink(this.stopPath(taskId));
-    safeUnlink(this.specPath(taskId));
-  }
-
-  private emitChange(): void {
-    this.persistState();
-    this.syncWatchers();
-    if (this.listeners.size === 0) return;
-    const snapshots = this.listAll();
-    for (const listener of this.listeners) {
-      try {
-        listener(snapshots);
-      } catch {
-        // Ignore subscriber errors.
-      }
-    }
-  }
-
-  private hasRunningTasks(): boolean {
-    for (const rec of this.tasks.values()) {
-      if (rec.status === "running") return true;
-    }
-    return false;
-  }
-
-  private syncWatchers(): void {
-    if (this.disposed) return;
-    const needsWatch = this.hasRunningTasks();
-    if (needsWatch) {
-      if (!this.pollTimer) {
-        this.pollTimer = setInterval(() => {
-          this.reconcileAll();
-        }, RECONCILE_INTERVAL_MS);
-        this.pollTimer.unref();
-      }
-      if (!this.dirWatcher) {
-        try {
-          mkdirSync(this.logDir, { recursive: true });
-          this.dirWatcher = watch(this.logDir, (_eventType, filename) => {
-            if (!filename) return;
-            if (!filename.endsWith(".exit.json") && !filename.endsWith(".meta.json")) return;
-            if (this.watchDebounce) return;
-            this.watchDebounce = setTimeout(() => {
-              this.watchDebounce = null;
-              this.reconcileAll();
-            }, 20);
-            this.watchDebounce.unref();
-          });
-          this.dirWatcher.unref?.();
-          this.dirWatcher.on("error", () => {
-            this.stopDirWatcher();
-          });
-        } catch {
-          // Polling timer still reconciles reliably.
-        }
-      }
-    } else {
-      this.stopWatchers();
-    }
-  }
-
-  private stopDirWatcher(): void {
-    if (this.watchDebounce) {
-      clearTimeout(this.watchDebounce);
-      this.watchDebounce = null;
-    }
-    if (this.dirWatcher) {
-      try {
-        this.dirWatcher.close();
-      } catch {
-        // Ignore close error.
-      }
-      this.dirWatcher = null;
-    }
-  }
-
-  private stopWatchers(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    this.stopDirWatcher();
-  }
-
-  private clearKillTimer(taskId: string): void {
-    const timer = this.killTimers.get(taskId);
-    if (timer) {
-      clearTimeout(timer);
-      this.killTimers.delete(taskId);
-    }
-  }
-
-  private applyExitPayload(rec: BgTaskRecord, exitInfo: RunnerExitPayload): void {
-    this.clearKillTimer(rec.id);
-    rec.status = exitInfo.status;
-    rec.exitCode = exitInfo.exitCode;
-    rec.signal = exitInfo.signal;
-    rec.endedAt = exitInfo.endedAt || new Date().toISOString();
-    rec.durationMs =
-      typeof exitInfo.durationMs === "number" && Number.isFinite(exitInfo.durationMs)
-        ? Math.max(0, exitInfo.durationMs)
-        : Math.max(0, Date.now() - rec.startedAtMs);
-    if (typeof exitInfo.childPid === "number") {
-      rec.pid = exitInfo.childPid;
-    }
-    rec.note = null;
-    this.cleanupControlFiles(rec.id);
-  }
-
-  private reconcileTask(rec: BgTaskRecord): { changed: boolean; newlyTerminal: boolean } {
-    if (rec.status !== "running") {
-      return { changed: false, newlyTerminal: false };
-    }
-
-    let changed = false;
-
-    // 1. Pick up runner metadata (childPid) if published.
-    const meta = readJsonFile<RunnerMetaPayload>(this.metaPath(rec.id));
-    if (meta) {
-      if (typeof meta.runnerPid === "number" && rec.runnerPid !== meta.runnerPid) {
-        rec.runnerPid = meta.runnerPid;
-        changed = true;
-      }
-      if (typeof meta.childPid === "number" && rec.pid !== meta.childPid) {
-        rec.pid = meta.childPid;
-        changed = true;
-      }
-    }
-
-    // 2. Authoritative completion sentinel written atomically by runner.mjs.
-    const exitInfo = readJsonFile<RunnerExitPayload>(this.exitPath(rec.id));
-    if (exitInfo) {
-      this.applyExitPayload(rec, exitInfo);
-      return { changed: true, newlyTerminal: true };
-    }
-
-    // 3. Check process liveness (runner supervisor or supervised child).
-    const runnerAlive = isPidAlive(rec.runnerPid);
-    const childAlive = isPidAlive(rec.pid);
-    if (runnerAlive || childAlive) {
-      return { changed, newlyTerminal: false };
-    }
-
-    // 4. Re-check exit sentinel to eliminate race where runner wrote exit.json right before exit.
-    const raceExit = readJsonFile<RunnerExitPayload>(this.exitPath(rec.id));
-    if (raceExit) {
-      this.applyExitPayload(rec, raceExit);
-      return { changed: true, newlyTerminal: true };
-    }
-
-    // 5. If stop was explicitly requested while supervisor exited before writing exit.json, record killed.
-    if (existsSync(this.stopPath(rec.id))) {
-      this.clearKillTimer(rec.id);
-      const nowMs = Date.now();
-      rec.status = "killed";
-      rec.signal = "SIGTERM";
-      rec.endedAt = new Date(nowMs).toISOString();
-      rec.durationMs = Math.max(0, nowMs - rec.startedAtMs);
-      rec.note = null;
-      this.cleanupControlFiles(rec.id);
-      return { changed: true, newlyTerminal: true };
-    }
-
-    // 6. Brief grace period for freshly launched tasks before declaring them dead.
-    if (!rec.reattached && Date.now() - rec.startedAtMs < STARTUP_GRACE_MS) {
-      return { changed, newlyTerminal: false };
-    }
-
-    // 7. Process genuinely disappeared without writing exit.json (e.g. host reboot or SIGKILL).
-    this.clearKillTimer(rec.id);
-    const nowMs = Date.now();
-    rec.status = "interrupted";
-    rec.endedAt = new Date(nowMs).toISOString();
-    rec.durationMs = Math.max(0, nowMs - rec.startedAtMs);
-    rec.note = "Exited unexpectedly without reporting status (host reboot or SIGKILL)";
-    this.cleanupControlFiles(rec.id);
-    return { changed: true, newlyTerminal: true };
-  }
-
-  reconcileAll(): void {
-    if (this.disposed) return;
-    let anyChanged = false;
-    const newlyTerminal: BgTaskRecord[] = [];
-
-    for (const rec of this.tasks.values()) {
-      const outcome = this.reconcileTask(rec);
-      if (outcome.changed) anyChanged = true;
-      if (outcome.newlyTerminal) newlyTerminal.push(rec);
-    }
-
-    if (anyChanged) {
-      this.emitChange();
-    } else {
-      this.syncWatchers();
-    }
-
-    if (newlyTerminal.length > 0) {
-      for (const rec of newlyTerminal) {
-        this.maybeDeliverNotification(rec);
-      }
-    }
-  }
-
-  private maybeDeliverNotification(rec: BgTaskRecord): void {
-    if (this.disposed) return;
-    if (rec.status === "running") return;
-    if (!rec.notifyOnCompletion || rec.notificationDelivered) return;
-    if (rec.notificationAttempts >= MAX_NOTIFICATION_ATTEMPTS) return;
-    if (this.deliveringNotifications.has(rec.id)) return;
-
-    const notifier = rec.onTerminal ?? this.defaultNotifier;
-    if (!notifier) return;
-
-    this.deliveringNotifications.add(rec.id);
-    rec.notificationAttempts += 1;
-    const snapshot = this.toSnapshot(rec);
-
-    void Promise.resolve(notifier(snapshot))
-      .then(() => {
-        rec.notificationDelivered = true;
-        if (!this.disposed) {
-          this.persistState();
-        }
-      })
-      .catch(() => {
-        // Leave notificationDelivered=false so a future flush can retry up to MAX_NOTIFICATION_ATTEMPTS.
-      })
-      .finally(() => {
-        this.deliveringNotifications.delete(rec.id);
-      });
-  }
-
-  flushPendingNotifications(): void {
-    if (this.disposed) return;
-    for (const rec of this.tasks.values()) {
-      if (rec.status !== "running" && rec.notifyOnCompletion && !rec.notificationDelivered) {
-        this.maybeDeliverNotification(rec);
-      }
-    }
-  }
-
-  subscribe(listener: (tasks: BgTaskSnapshot[]) => void): () => void {
+  subscribe(listener: (tasks: BgTaskSnapshot[]) => void) {
     this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    return () => { this.listeners.delete(listener); };
   }
 
-  listAll(): BgTaskSnapshot[] {
-    return [...this.tasks.values()]
-      .sort((a, b) => b.startedAtMs - a.startedAtMs)
-      .map((t) => this.toSnapshot(t));
+  listAll() {
+    return [...this.tasks.values()].sort((a, b) => b.started - a.started).map(snapshot);
   }
 
-  private resolveTask(agentId: string, taskId: string): BgTaskRecord {
-    const exact = this.tasks.get(taskId);
-    if (exact && exact.agentId === agentId) return exact;
+  private resolve(agentId: string | undefined, id: string) {
+    const allowed = (task: Task) => agentId === undefined || task.data.agentId === agentId;
+    const exact = this.tasks.get(id);
+    if (exact && allowed(exact)) return exact;
+    const matches = [...this.tasks.values()].filter(t => allowed(t) && t.data.id.startsWith(id));
+    if (!matches.length) throw new TaskError("unknownTask", `Unknown background task "${id}".`);
+    if (matches.length > 1) throw new TaskError("ambiguousTask", `Ambiguous taskId prefix "${id}".`);
+    return matches[0]!;
+  }
 
-    const matches = [...this.tasks.values()].filter(
-      (t) => t.agentId === agentId && t.id.startsWith(taskId),
-    );
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length > 1) {
-      throw new Error(`Ambiguous taskId prefix "${taskId}" (${matches.length} matches).`);
+  async start(input: Start) {
+    mkdirSync(this.dir, { recursive: true });
+    const runnerPath = join(this.dir, "runner.mjs");
+    if (!existsSync(runnerPath) || readFileSync(runnerPath, "utf8") !== BG_RUNNER_SCRIPT) {
+      writeAtomic(runnerPath, BG_RUNNER_SCRIPT);
     }
-    throw new Error(`Unknown background task "${taskId}".`);
-  }
-
-  private resolveTaskAny(taskId: string): BgTaskRecord {
-    const exact = this.tasks.get(taskId);
-    if (exact) return exact;
-    const matches = [...this.tasks.values()].filter((t) => t.id.startsWith(taskId));
-    if (matches.length === 1) return matches[0]!;
-    if (matches.length > 1) {
-      throw new Error(`Ambiguous taskId prefix "${taskId}" (${matches.length} matches).`);
-    }
-    throw new Error(`Unknown background task "${taskId}".`);
-  }
-
-  async start(input: {
-    agentId: string;
-    workspaceId?: string | null;
-    cwd: string;
-    name: string;
-    command: string;
-    timeoutSeconds?: number;
-    notifyOnCompletion?: boolean;
-    onTerminal?: TerminalNotifier;
-  }): Promise<BgTaskSnapshot> {
-    await mkdir(this.logDir, { recursive: true });
-    this.ensureRunnerScript();
-
+    const { agentId, cwd, workspaceId = null, name, command, notifyOnCompletion = true } = input;
     const id = randomBytes(4).toString("hex");
-    const logPath = path.join(this.logDir, `${id}.log`);
-    const metaPath = this.metaPath(id);
-    const exitPath = this.exitPath(id);
-    const stopPath = this.stopPath(id);
-    const specPath = this.specPath(id);
-    const startedAtMs = Date.now();
-
-    // Ensure the log file exists before returning so bg_logs/UI always finds it.
-    writeFileSync(logPath, "", { flag: "a" });
-
-    const commandEnv = buildAgentShellEnv({
-      agentId: input.agentId,
-      cwd: input.cwd,
-      workspaceId: input.workspaceId,
-    });
-
-    const timeoutSeconds =
-      typeof input.timeoutSeconds === "number" && input.timeoutSeconds > 0
-        ? input.timeoutSeconds
-        : null;
-
-    writeJsonAtomic(specPath, {
-      id,
-      shell: defaultShell(),
-      command: input.command,
-      cwd: input.cwd,
-      env: commandEnv,
-      logPath,
-      metaPath,
-      exitPath,
-      stopPath,
-      timeoutSeconds,
-      startedAtMs,
-    });
-
-    const runner = spawn(process.execPath, [this.runnerPath, specPath], {
-      cwd: input.cwd,
-      detached: true,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: "1",
-        ELECTRON_NO_ATTACH_CONSOLE: "1",
-      },
-    });
-
-    let runnerSpawnError: Error | null = null;
-    runner.on("error", (err) => {
-      runnerSpawnError = err;
-    });
-    runner.unref();
-
-    const record: BgTaskRecord = {
-      id,
-      agentId: input.agentId,
-      workspaceId: input.workspaceId ?? null,
-      name: input.name,
-      command: input.command,
-      cwd: input.cwd,
-      status: "running",
-      pid: runner.pid ?? null,
-      runnerPid: runner.pid ?? null,
-      timeoutSeconds,
-      exitCode: null,
-      signal: null,
-      startedAt: new Date(startedAtMs).toISOString(),
-      endedAt: null,
-      durationMs: 0,
-      logPath,
-      notifyOnCompletion: input.notifyOnCompletion !== false,
-      notificationDelivered: false,
-      notificationAttempts: 0,
-      reattached: false,
-      note: null,
-      startedAtMs,
-      onTerminal: input.onTerminal,
+    const logPath = join(this.dir, id + ".log");
+    const { specPath, ...paths } = this.paths(id);
+    const started = Date.now();
+    const timeoutSeconds = input.timeoutSeconds && input.timeoutSeconds > 0 ? input.timeoutSeconds : null;
+    const env: NodeJS.ProcessEnv = { ...process.env, PASEO_AGENT_ID: agentId, PASEO_AGENT_CWD: cwd };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.ELECTRON_NO_ATTACH_CONSOLE;
+    if (workspaceId) env.PASEO_WORKSPACE_ID = workspaceId;
+    const data: BgTaskSnapshot = {
+      id, agentId, workspaceId, name, command, cwd, status: "running",
+      pid: null, runnerPid: null, timeoutSeconds,
+      exitCode: null, signal: null, startedAt: new Date(started).toISOString(),
+      endedAt: null, durationMs: 0, logPath, notifyOnCompletion,
+      notificationDelivered: false, reattached: false, note: null,
     };
-
-    this.tasks.set(id, record);
-
-    // Wait briefly (<= 180ms) for runner.mjs to publish meta.json (childPid + installed signal traps)
-    // or finish if the command completed almost instantaneously.
-    for (let attempt = 0; attempt < 12; attempt++) {
-      if (runnerSpawnError) break;
-      if (existsSync(metaPath) || existsSync(exitPath)) break;
+    const task = { data, started, attempts: 0, onTerminal: input.onTerminal };
+    writeFileSync(logPath, "", { flag: "wx", mode: 0o600 });
+    try {
+      writeAtomic(specPath, JSON.stringify({
+        id, shell: process.platform === "darwin" ? "/bin/zsh" : "/bin/sh",
+        command, cwd, env, logPath, ...paths, timeoutSeconds, startedAtMs: started,
+      }));
+      this.tasks.set(id, task);
+      // Reserve a durable record before allowing a detached command to run.
+      this.persist(true);
+    } catch (error) {
+      this.tasks.delete(id);
+      this.cleanup(id);
+      // Only this unlaunched task's exclusively created, empty log can be discarded.
+      try { unlinkSync(logPath); } catch { /* The filesystem may be unavailable. */ }
+      throw error;
+    }
+    const failed = (error: unknown) => {
+      try { writeFileSync(logPath, `\n[paseo-bg-shell] spawn error: ${String(error)}\n`, { flag: "a" }); }
+      catch { /* A missing log must not block notification. */ }
+      data.status = "failed";
+      data.note = "spawnFailed";
+      data.exitCode = 1;
+      data.endedAt = new Date().toISOString();
+      data.durationMs = Date.now() - started;
+      this.emit([id]);
+      void this.notify(task);
+    };
+    try {
+      const runner = spawn(process.execPath, [runnerPath, specPath], {
+        cwd, detached: true, stdio: "ignore",
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", ELECTRON_NO_ATTACH_CONSOLE: "1" },
+      });
+      runner.once("error", failed);
+      data.pid = data.runnerPid = runner.pid ?? null;
+      runner.unref();
+    } catch (error) {
+      failed(error);
+      return snapshot(task);
+    }
+    this.emit();
+    // Give the supervisor up to 180ms to publish its child PID and install signal handlers.
+    for (let i = 0; i < 12 && !this.disposed && data.status === "running"; i++) {
+      if (existsSync(paths.metaPath) || existsSync(paths.exitPath)) break;
       await sleep(15);
     }
-
-    if (runnerSpawnError) {
-      const err = runnerSpawnError as Error;
-      try {
-        writeFileSync(logPath, `\n[paseo-bg-shell] spawn error: ${err.message}\n`, { flag: "a" });
-      } catch {
-        // Ignore log write failure.
-      }
-      record.status = "failed";
-      record.exitCode = 1;
-      record.endedAt = new Date().toISOString();
-      record.durationMs = Math.max(0, Date.now() - startedAtMs);
-      this.cleanupControlFiles(id);
-      this.emitChange();
-      this.maybeDeliverNotification(record);
-      return this.toSnapshot(record);
-    }
-
-    const meta = readJsonFile<RunnerMetaPayload>(metaPath);
-    if (meta && typeof meta.childPid === "number") {
-      record.pid = meta.childPid;
-    }
-
-    this.emitChange();
-    // Reconcile right away in case a very short command already wrote exit.json.
     this.reconcileAll();
-    return this.toSnapshot(record);
+    return snapshot(task);
   }
 
-  async rerunById(taskId: string, onTerminal?: TerminalNotifier): Promise<BgTaskSnapshot> {
-    const prev = this.resolveTaskAny(taskId);
-    return this.start({
-      agentId: prev.agentId,
-      workspaceId: prev.workspaceId,
-      cwd: prev.cwd,
-      name: prev.name,
-      command: prev.command,
-      timeoutSeconds: prev.timeoutSeconds ?? undefined,
-      notifyOnCompletion: prev.notifyOnCompletion,
-      onTerminal: onTerminal ?? prev.onTerminal,
-    });
+  rerunById(taskId: string) {
+    const { data, onTerminal } = this.resolve(undefined, taskId);
+    return this.start({ ...data, onTerminal });
   }
 
-  getStatus(agentId: string, taskId?: string): BgTaskSnapshot[] {
+  getStatus(agentId: string, taskId?: string) {
     this.reconcileAll();
-    if (taskId) {
-      return [this.toSnapshot(this.resolveTask(agentId, taskId))];
-    }
-    return [...this.tasks.values()]
-      .filter((t) => t.agentId === agentId)
-      .sort((a, b) => b.startedAtMs - a.startedAtMs)
-      .map((t) => this.toSnapshot(t));
+    return taskId ? [snapshot(this.resolve(agentId, taskId))] : this.listAll().filter(t => t.agentId === agentId);
   }
 
-  private async readLogsFromRecord(
-    rec: BgTaskRecord,
-    options: { maxBytes?: number; tail?: boolean } = {},
-  ): Promise<{
-    task: BgTaskSnapshot;
-    content: string;
-    truncated: boolean;
-    totalBytes: number;
-  }> {
+  async readLogs(agentId: string | undefined, taskId: string, options: { maxBytes?: number; tail?: boolean } = {}) {
     this.reconcileAll();
-    const maxBytes = Math.max(1, Math.min(options.maxBytes ?? 16 * 1024, MAX_LOG_READ_BYTES));
-    const tail = options.tail !== false;
-
-    const info = await stat(rec.logPath).catch(() => null);
-    const totalBytes = info?.size ?? 0;
-    if (totalBytes === 0) {
-      return { task: this.toSnapshot(rec), content: "", truncated: false, totalBytes: 0 };
-    }
-
-    const readLen = Math.min(totalBytes, maxBytes);
-    const offset = tail ? totalBytes - readLen : 0;
-    const fh = await open(rec.logPath, "r");
+    const task = this.resolve(agentId, taskId);
+    const limit = Math.max(1, Math.min(options.maxBytes ?? 16384, MAX_LOG_READ_BYTES));
+    const file = await open(task.data.logPath, "r");
     try {
-      const buf = Buffer.alloc(readLen);
-      await fh.read(buf, 0, readLen, offset);
-      return {
-        task: this.toSnapshot(rec),
-        content: buf.toString("utf8"),
-        truncated: totalBytes > readLen,
-        totalBytes,
-      };
+      const { size } = await file.stat();
+      const length = Math.min(size, limit);
+      const buffer = Buffer.alloc(length);
+      const { bytesRead } = await file.read(buffer, 0, length, options.tail === false ? 0 : size - length);
+      return { task: snapshot(task), content: buffer.toString("utf8", 0, bytesRead), truncated: size > limit, totalBytes: size };
     } finally {
-      await fh.close();
+      await file.close();
     }
   }
 
-  async readLogs(
-    agentId: string,
-    taskId: string,
-    options: { maxBytes?: number; tail?: boolean } = {},
-  ) {
-    return this.readLogsFromRecord(this.resolveTask(agentId, taskId), options);
-  }
-
-  async readLogsById(
-    taskId: string,
-    options: { maxBytes?: number; tail?: boolean } = {},
-  ) {
-    return this.readLogsFromRecord(this.resolveTaskAny(taskId), options);
-  }
-
-  private killRecord(rec: BgTaskRecord): BgTaskSnapshot {
+  kill(agentId: string | undefined, taskId: string) {
     this.reconcileAll();
-    if (rec.status !== "running") {
-      throw new Error(`Background task "${rec.id}" is already ${rec.status}.`);
+    const task = this.resolve(agentId, taskId);
+    const { data } = task;
+    if (data.status !== "running") {
+      throw new TaskError("alreadyFinished", `Background task "${data.id}" is already ${data.status}.`);
     }
-
-    // Persist stop sentinel before signaling so runner or fallback reconcile classifies as "killed".
-    try {
-      writeFileSync(this.stopPath(rec.id), new Date().toISOString(), "utf8");
-    } catch {
-      // Best-effort sentinel.
-    }
-
-    if (rec.runnerPid && isPidAlive(rec.runnerPid)) {
-      signalSinglePid(rec.runnerPid, "SIGTERM");
-    } else if (rec.pid && isPidAlive(rec.pid)) {
-      signalProcessGroupOrPid(rec.pid, "SIGTERM");
-    }
-
-    this.clearKillTimer(rec.id);
-    const escalate = setTimeout(() => {
-      this.killTimers.delete(rec.id);
-      if (rec.status !== "running") return;
-      if (rec.pid && isPidAlive(rec.pid)) {
-        signalProcessGroupOrPid(rec.pid, "SIGKILL");
-      }
-      if (rec.runnerPid && isPidAlive(rec.runnerPid)) {
-        signalSinglePid(rec.runnerPid, "SIGKILL");
-      }
+    try { writeFileSync(this.paths(data.id).stopPath, new Date().toISOString()); }
+    catch { /* Still signal the process when disk is full. */ }
+    if (alive(data.runnerPid)) signal(data.runnerPid, "SIGTERM");
+    else if (alive(data.pid)) signal(data.pid, "SIGTERM", true);
+    clearTimeout(task.escalation);
+    task.escalation = setTimeout(() => {
       this.reconcileAll();
-    }, 2000);
-    escalate.unref();
-    this.killTimers.set(rec.id, escalate);
-
-    return this.toSnapshot(rec);
+      if (data.status === "running") forceStop(data);
+    }, 2500).unref();
+    return snapshot(task);
   }
 
-  kill(agentId: string, taskId: string): BgTaskSnapshot {
-    return this.killRecord(this.resolveTask(agentId, taskId));
-  }
-
-  killById(taskId: string): BgTaskSnapshot {
-    return this.killRecord(this.resolveTaskAny(taskId));
-  }
-
-  dismiss(filter: { taskId?: string; agentId?: string }): number {
-    let removed = 0;
-    if (filter.taskId) {
-      const rec = this.tasks.get(filter.taskId);
-      if (rec && rec.status !== "running") {
-        this.cleanupControlFiles(rec.id);
-        this.tasks.delete(filter.taskId);
-        removed = 1;
-      }
-    } else {
-      for (const [id, rec] of this.tasks.entries()) {
-        if (rec.status === "running") continue;
-        if (filter.agentId && rec.agentId !== filter.agentId) continue;
-        this.cleanupControlFiles(id);
-        this.tasks.delete(id);
-        removed++;
-      }
+  dismiss({ taskId, agentId }: { taskId?: string; agentId?: string }) {
+    const removed = new Set<string>();
+    for (const [id, { data }] of this.tasks) {
+      if (data.status === "running" || (taskId && id !== taskId) || (agentId && data.agentId !== agentId)) continue;
+      removed.add(id);
     }
-    if (removed > 0) {
-      this.emitChange();
+    if (removed.size) {
+      this.persist(true, removed);
+      this.publish();
     }
-    return removed;
+    return removed.size;
   }
 
-  /**
-   * Detaches cleanly by default so running background tasks survive Paseo daemon restarts
-   * and plugin reloads. Pass `{ terminateRunning: true }` only when tearing down test fixtures.
-   */
-  dispose(options: { terminateRunning?: boolean } = {}): void {
+  dispose({ terminateRunning = false } = {}) {
     this.disposed = true;
-    this.stopWatchers();
-    for (const timer of this.killTimers.values()) {
-      clearTimeout(timer);
+    this.stopWatching?.();
+    for (const task of this.tasks.values()) {
+      clearTimeout(task.escalation);
+      if (terminateRunning && task.data.status === "running") forceStop(task.data);
     }
-    this.killTimers.clear();
-
-    if (options.terminateRunning) {
-      for (const rec of this.tasks.values()) {
-        if (rec.status !== "running") continue;
-        if (rec.pid && isPidAlive(rec.pid)) {
-          signalProcessGroupOrPid(rec.pid, "SIGKILL");
-        }
-        if (rec.runnerPid && isPidAlive(rec.runnerPid)) {
-          signalSinglePid(rec.runnerPid, "SIGKILL");
-        }
-      }
-    } else {
-      this.persistState();
-    }
-
+    if (!terminateRunning) this.persist();
     this.tasks.clear();
     this.listeners.clear();
-    this.deliveringNotifications.clear();
   }
 }

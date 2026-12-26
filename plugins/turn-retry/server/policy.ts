@@ -28,64 +28,34 @@ export type TurnRetryDecision =
 export const MAX_BACKOFF_MS = 60_000;
 export const MAX_ANTIGRAVITY_WAIT_MINUTES = 360;
 
+function prompt(key: string, fallback: string) {
+  return z.string().refine(value => value.trim().length > 0, `${key} must be non-empty`).default(fallback);
+}
+
 export const turnRetrySettingsSchema = z.object({
   enabled: z.boolean().default(true),
   maxRetries: z.number().int().min(0).max(10).default(3),
   baseDelayMs: z.number().int().min(0).max(30_000).default(1_000),
   includeBackgroundAgents: z.boolean().default(true),
-  continuationPrompt: z
-    .string()
-    .refine((value) => value.trim().length > 0, "continuationPrompt must be non-empty")
-    .default(DEFAULT_CONTINUATION_PROMPT),
+  continuationPrompt: prompt("continuationPrompt", DEFAULT_CONTINUATION_PROMPT),
   antigravityQuotaResumeEnabled: z.boolean().default(true),
   antigravityMaxResumes: z.number().int().min(0).max(10).default(6),
   antigravityBufferSeconds: z.number().int().min(0).max(600).default(30),
   antigravityMaxWaitMinutes: z.number().int().min(1).max(MAX_ANTIGRAVITY_WAIT_MINUTES).default(360),
-  antigravityResumePrompt: z
-    .string()
-    .refine((value) => value.trim().length > 0, "antigravityResumePrompt must be non-empty")
-    .default(DEFAULT_ANTIGRAVITY_RESUME_PROMPT),
+  antigravityResumePrompt: prompt("antigravityResumePrompt", DEFAULT_ANTIGRAVITY_RESUME_PROMPT),
   antigravityModelReloadEnabled: z.boolean().default(true),
   antigravityMaxModelReloads: z.number().int().min(0).max(5).default(2),
   antigravityModelReloadBaseDelayMs: z.number().int().min(0).max(30_000).default(2_000),
-  antigravityModelReloadPrompt: z
-    .string()
-    .refine((value) => value.trim().length > 0, "antigravityModelReloadPrompt must be non-empty")
-    .default(DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT),
+  antigravityModelReloadPrompt: prompt("antigravityModelReloadPrompt", DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT),
   antigravityTransientRetryEnabled: z.boolean().default(true),
   antigravityMaxTransientRetries: z.number().int().min(0).max(10).default(3),
   antigravityTransientRetryBaseDelayMs: z.number().int().min(0).max(30_000).default(2_000),
-  antigravityTransientRetryPrompt: z
-    .string()
-    .refine(
-      (value) => value.trim().length > 0,
-      "antigravityTransientRetryPrompt must be non-empty",
-    )
-    .default(DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT),
+  antigravityTransientRetryPrompt: prompt("antigravityTransientRetryPrompt", DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT),
 });
 
 export type TurnRetryConfig = z.infer<typeof turnRetrySettingsSchema>;
 
-export const TURN_RETRY_DEFAULTS: TurnRetryConfig = {
-  enabled: true,
-  maxRetries: 3,
-  baseDelayMs: 1_000,
-  includeBackgroundAgents: true,
-  continuationPrompt: DEFAULT_CONTINUATION_PROMPT,
-  antigravityQuotaResumeEnabled: true,
-  antigravityMaxResumes: 6,
-  antigravityBufferSeconds: 30,
-  antigravityMaxWaitMinutes: 360,
-  antigravityResumePrompt: DEFAULT_ANTIGRAVITY_RESUME_PROMPT,
-  antigravityModelReloadEnabled: true,
-  antigravityMaxModelReloads: 2,
-  antigravityModelReloadBaseDelayMs: 2_000,
-  antigravityModelReloadPrompt: DEFAULT_ANTIGRAVITY_MODEL_RELOAD_PROMPT,
-  antigravityTransientRetryEnabled: true,
-  antigravityMaxTransientRetries: 3,
-  antigravityTransientRetryBaseDelayMs: 2_000,
-  antigravityTransientRetryPrompt: DEFAULT_ANTIGRAVITY_TRANSIENT_RETRY_PROMPT,
-};
+export const TURN_RETRY_DEFAULTS = turnRetrySettingsSchema.parse({});
 
 export const turnRetrySettingsDefinition = defineSettings({
   id: "turn-retry",
@@ -94,21 +64,10 @@ export const turnRetrySettingsDefinition = defineSettings({
   schema: turnRetrySettingsSchema,
 });
 
-// ---------------------------------------------------------------------------
-// Cursor transient RetriableError policy
-// ---------------------------------------------------------------------------
-
 const RETRIABLE_ERROR_LINE_PATTERN = /^Error:\s+RetriableError:\s*(.+)$/;
 const RETRIABLE_ERROR_MESSAGE_PATTERN = /\bRetriableError:\s*\S/;
 
-/**
- * Transient transport errors that `cursor-agent` classifies as `RetriableError`,
- * but whose `RetriableError:` prefix is stripped when they escape `processPrompt`'s
- * `finally` block (e.g. `background-completion-drain.ts` `runFollowup`) and get
- * wrapped by `@agentclientprotocol/sdk` into JSON-RPC `-32603` (`Internal error: <message>`).
- *
- * Only evaluated for `event.outcome.kind === "failed"` (never `lastAssistantText`).
- */
+// Cursor may strip the RetriableError prefix on failed ACP turns.
 const CURSOR_FAILED_TRANSPORT_ERROR_PATTERNS = [
   /\bhttp\/2 stream closed without a response\b/i,
   /\bhttp\/2 stream closed with error code (?!INADEQUATE_SECURITY\b|HTTP_1_1_REQUIRED\b)\S/i,
@@ -117,26 +76,9 @@ const CURSOR_FAILED_TRANSPORT_ERROR_PATTERNS = [
   /\b(?:ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|UND_ERR_SOCKET|ERR_STREAM(?:_\w+)?|socket hang up|Premature close|PING timed out|connection aborted)\b/i,
 ];
 
-/**
- * Extracts a Cursor ACP swallowed `Error: RetriableError: ...` from the trailing
- * non-empty line of the attempt's last assistant message. Matching only the final
- * non-empty line avoids false positives when prose or fenced code blocks quote the
- * error text mid-message.
- */
-export function extractTrailingRetriableError(lastAssistantText: string | null): string | null {
-  if (!lastAssistantText) return null;
-  const lines = lastAssistantText.replace(/\r\n?/g, "\n").split("\n");
-  let lastNonEmptyLine: string | null = null;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const trimmed = lines[index]?.trimEnd() ?? "";
-    if (trimmed.length > 0) {
-      lastNonEmptyLine = trimmed;
-      break;
-    }
-  }
-  if (!lastNonEmptyLine) return null;
-  const match = RETRIABLE_ERROR_LINE_PATTERN.exec(lastNonEmptyLine);
-  return match ? lastNonEmptyLine : null;
+export function extractTrailingRetriableError(text: string | null): string | null {
+  const line = text?.trimEnd().split(/\r\n?|\n/).at(-1);
+  return line && RETRIABLE_ERROR_LINE_PATTERN.test(line) ? line : null;
 }
 
 export function extractRetriableError(event: PluginTurnFinishEvent): string | null {
@@ -144,7 +86,6 @@ export function extractRetriableError(event: PluginTurnFinishEvent): string | nu
     return extractTrailingRetriableError(event.lastAssistantText);
   }
   const message = event.outcome.error.message.trim();
-  if (!message) return null;
   if (
     RETRIABLE_ERROR_MESSAGE_PATTERN.test(message) ||
     CURSOR_FAILED_TRANSPORT_ERROR_PATTERNS.some((pattern) => pattern.test(message))
@@ -165,9 +106,7 @@ function evaluateCursorTurnFinish(
   config: TurnRetryConfig,
 ): PluginTurnFinishDecision {
   const matchedError = extractRetriableError(event);
-  if (!matchedError) {
-    return { action: "finish" };
-  }
+  if (!matchedError) return { action: "finish" };
 
   if (event.attempt < config.maxRetries) {
     const nextAttempt = event.attempt + 1;
@@ -187,10 +126,6 @@ function evaluateCursorTurnFinish(
     code: "cursor_retriable_error_exhausted",
   };
 }
-
-// ---------------------------------------------------------------------------
-// Antigravity 5h quota auto-wait & resume policy (pure ACP, zero `agy -p`)
-// ---------------------------------------------------------------------------
 
 const STRICT_QUOTA_PATTERNS = [
   /individual quota reached/i,
@@ -223,77 +158,18 @@ export function parseResetDurationMs(text: string): number | null {
   const tokenRegex =
     /(\d+)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![a-z])/gi;
   let totalMs = 0;
-  let matchedAny = false;
 
   for (const match of expr.matchAll(tokenRegex)) {
     const value = Number(match[1]);
     const unit = match[2]!.toLowerCase();
     if (!Number.isFinite(value) || value < 0) continue;
-    matchedAny = true;
     if (unit.startsWith("d")) totalMs += value * 86_400_000;
     else if (unit.startsWith("h")) totalMs += value * 3_600_000;
     else if (unit.startsWith("m")) totalMs += value * 60_000;
     else if (unit.startsWith("s")) totalMs += value * 1_000;
   }
 
-  return matchedAny && totalMs > 0 ? totalMs : null;
-}
-
-function extractStandaloneAssistantQuotaNotice(lastAssistantText: string | null): string | null {
-  if (!lastAssistantText) return null;
-  const trimmed = lastAssistantText.trim();
-  if (!trimmed) return null;
-
-  if (
-    trimmed.length <= 400 &&
-    STANDALONE_NOTICE_PREFIX.test(trimmed) &&
-    STRICT_QUOTA_PATTERNS.some((pattern) => pattern.test(trimmed))
-  ) {
-    return trimmed;
-  }
-
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const lastLine = lines[lines.length - 1];
-  if (lastLine && lastLine.length <= 400 && TRAILING_WARNING_LINE.test(lastLine)) {
-    return lastLine;
-  }
-
-  return null;
-}
-
-export interface AntigravityQuotaNotice {
-  summary: string;
-  resetsInMs: number | null;
-}
-
-export function extractAntigravityQuotaNotice(
-  event: PluginTurnFinishEvent,
-): AntigravityQuotaNotice | null {
-  if (event.outcome.kind === "failed") {
-    const errorBlob = [event.outcome.error.code ?? "", event.outcome.error.message]
-      .join(" ")
-      .trim();
-    if (
-      STRICT_QUOTA_PATTERNS.some((pattern) => pattern.test(errorBlob)) ||
-      LOOSE_FAILED_QUOTA_PATTERNS.some((pattern) => pattern.test(errorBlob))
-    ) {
-      return {
-        summary: errorBlob.slice(0, 240),
-        resetsInMs: parseResetDurationMs(errorBlob),
-      };
-    }
-    return null;
-  }
-
-  const notice = extractStandaloneAssistantQuotaNotice(event.lastAssistantText);
-  if (!notice) return null;
-  return {
-    summary: notice.slice(0, 240),
-    resetsInMs: parseResetDurationMs(notice),
-  };
+  return totalMs > 0 ? totalMs : null;
 }
 
 function pad2(value: number): string {
@@ -308,17 +184,9 @@ export function formatResumeClock(resumeAtMs: number, nowMs: number): string {
   const nowDate = new Date(nowMs);
   const target = new Date(resumeAtMs);
   const clock = `${pad2(target.getHours())}:${pad2(target.getMinutes())}:${pad2(target.getSeconds())}`;
-  const sameDay =
-    nowDate.getFullYear() === target.getFullYear() &&
-    nowDate.getMonth() === target.getMonth() &&
-    nowDate.getDate() === target.getDate();
-  if (sameDay) return clock;
+  if (target.toDateString() === nowDate.toDateString()) return clock;
   return `${pad2(target.getMonth() + 1)}-${pad2(target.getDate())} ${clock}`;
 }
-
-// ---------------------------------------------------------------------------
-// Antigravity stale-process model catalog recovery (`MODEL_PLACEHOLDER_...`)
-// ---------------------------------------------------------------------------
 
 const ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN =
   /\b(?:failed to construct executor|generating and executing)\b[\s\S]{0,160}\bunknown model key\s+MODEL_PLACEHOLDER_[A-Z0-9_]+\s*:\s*model not found\b/i;
@@ -328,156 +196,81 @@ const ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX =
 
 const ANTIGRAVITY_TRAILING_WARNING_LINE_PREFIX = /^⚠\s*/;
 
-function extractStandaloneAssistantModelNotFoundNotice(
-  lastAssistantText: string | null,
-): string | null {
-  if (!lastAssistantText) return null;
-  const trimmed = lastAssistantText.trim();
-  if (!trimmed) return null;
-
-  if (
-    trimmed.length <= 400 &&
-    ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX.test(trimmed) &&
-    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(trimmed)
-  ) {
-    return trimmed.slice(0, 240);
-  }
-
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const lastLine = lines[lines.length - 1];
-  if (
-    lastLine &&
-    lastLine.length <= 400 &&
-    ANTIGRAVITY_TRAILING_WARNING_LINE_PREFIX.test(lastLine) &&
-    ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(lastLine)
-  ) {
-    return lastLine.slice(0, 240);
-  }
-
-  return null;
-}
-
-export function extractAntigravityModelNotFoundNotice(
-  event: PluginTurnFinishEvent,
-): string | null {
-  if (event.outcome.kind === "failed") {
-    const errorBlob = [event.outcome.error.code ?? "", event.outcome.error.message]
-      .join(" ")
-      .trim();
-    return ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN.test(errorBlob) ? errorBlob.slice(0, 240) : null;
-  }
-  return extractStandaloneAssistantModelNotFoundNotice(event.lastAssistantText);
-}
-
-function evaluateAntigravityModelReload(
-  event: PluginTurnFinishEvent,
-  config: TurnRetryConfig,
-): TurnRetryDecision | null {
-  if (!config.antigravityModelReloadEnabled || config.antigravityMaxModelReloads <= 0) {
-    return null;
-  }
-  const modelNotice = extractAntigravityModelNotFoundNotice(event);
-  if (!modelNotice) {
-    return null;
-  }
-  if (event.attempt < config.antigravityMaxModelReloads) {
-    const nextAttempt = event.attempt + 1;
-    const delayMs = computeExponentialBackoffMs(
-      event.attempt,
-      config.antigravityModelReloadBaseDelayMs,
-    );
-    return {
-      action: "continue",
-      prompt: config.antigravityModelReloadPrompt,
-      delayMs,
-      reloadSession: true,
-      statusLabel: `Antigravity 模型状态异常，正在重启会话进程并自动继续（第 ${nextAttempt}/${config.antigravityMaxModelReloads} 次）`,
-    };
-  }
-  return {
-    action: "fail",
-    error: `Antigravity model catalog recovery exhausted after ${config.antigravityMaxModelReloads} session reloads: ${modelNotice}`,
-    code: "antigravity_model_reload_exhausted",
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Antigravity transient upstream 404 recovery (`NOT_FOUND (code 404)`)
-// ---------------------------------------------------------------------------
-
 const ANTIGRAVITY_TRANSIENT_NOT_FOUND_ERROR_PATTERN =
   /\b(?:NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found|transport error\s*\(\s*NotFound,\s*HTTP\s+404\s*\)\s*:\s*Requested entity was not found)\b/i;
 
 const ANTIGRAVITY_TRANSIENT_NOT_FOUND_LINE_PATTERN =
   /^⚠\s*(?:(?:agent executor error\s*:\s*)?(?:generating and executing\s*:\s*)?transport error\s*\(\s*NotFound,\s*HTTP\s+404\s*\)\s*:\s*Requested entity was not found\.?(?:\s*:\s*NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found\.?)?|NOT_FOUND\s*\(\s*code\s+404\s*\)\s*:\s*Requested entity was not found\.?)$/i;
 
-function extractTrailingAssistantTransientNotFoundNotice(
-  lastAssistantText: string | null,
-): string | null {
-  if (!lastAssistantText) return null;
-  const lines = lastAssistantText
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const lastLine = lines[lines.length - 1];
-  if (
-    lastLine &&
-    lastLine.length <= 400 &&
-    ANTIGRAVITY_TRANSIENT_NOT_FOUND_LINE_PATTERN.test(lastLine)
-  ) {
-    return lastLine.slice(0, 240);
+// Failed ACP turns carry diagnostics. Completed turns require a short standalone
+// notice or a final warning line to avoid retrying quoted errors in prose.
+const noticeRules = {
+  model: {
+    failed: [ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN],
+    standalone: ANTIGRAVITY_STANDALONE_MODEL_WARNING_PREFIX,
+    trailing: ANTIGRAVITY_TRAILING_WARNING_LINE_PREFIX,
+    required: ANTIGRAVITY_MODEL_NOT_FOUND_PATTERN,
+  },
+  transient: {
+    failed: [ANTIGRAVITY_TRANSIENT_NOT_FOUND_ERROR_PATTERN],
+    standalone: null,
+    trailing: ANTIGRAVITY_TRANSIENT_NOT_FOUND_LINE_PATTERN,
+    required: null,
+  },
+  quota: {
+    failed: [...STRICT_QUOTA_PATTERNS, ...LOOSE_FAILED_QUOTA_PATTERNS],
+    standalone: STANDALONE_NOTICE_PREFIX,
+    trailing: TRAILING_WARNING_LINE,
+    required: null,
+  },
+};
+
+type Kind = keyof typeof noticeRules;
+
+function readNotices({ outcome, lastAssistantText }: PluginTurnFinishEvent) {
+  const notices: Record<Kind, string | null> = { model: null, transient: null, quota: null };
+  const failed = outcome.kind === "failed";
+  const text = failed
+    ? [outcome.error.code ?? "", outcome.error.message].join(" ").trim()
+    : lastAssistantText?.trim() ?? "";
+  if (!text) return notices;
+  const lastLine = text.slice(text.lastIndexOf("\n") + 1).trim();
+  for (const kind of Object.keys(noticeRules) as Kind[]) {
+    const { failed: patterns, standalone, trailing, required } = noticeRules[kind];
+    if (failed) {
+      if (patterns.some(pattern => pattern.test(text))) notices[kind] = text;
+      continue;
+    }
+    // Only the upstream 404 transport treats a bare CR as a line break.
+    const line = kind === "transient" ? lastLine.slice(lastLine.lastIndexOf("\r") + 1).trim() : lastLine;
+    if (text.length <= 400 && standalone?.test(text) && (!required || required.test(text))) {
+      notices[kind] = text;
+    } else if (line.length <= 400 && trailing.test(line) && (!required || required.test(line))) {
+      notices[kind] = line;
+    }
   }
-  return null;
+  return notices;
 }
 
-export function extractAntigravityTransientNotFoundNotice(
-  event: PluginTurnFinishEvent,
-): string | null {
-  if (event.outcome.kind === "failed") {
-    const errorBlob = [event.outcome.error.code ?? "", event.outcome.error.message]
-      .join(" ")
-      .trim();
-    return ANTIGRAVITY_TRANSIENT_NOT_FOUND_ERROR_PATTERN.test(errorBlob)
-      ? errorBlob.slice(0, 240)
-      : null;
-  }
-  return extractTrailingAssistantTransientNotFoundNotice(event.lastAssistantText);
+export interface AntigravityQuotaNotice {
+  summary: string;
+  resetsInMs: number | null;
 }
 
-function evaluateAntigravityTransientNotFound(
-  event: PluginTurnFinishEvent,
-  config: TurnRetryConfig,
-): TurnRetryDecision | null {
-  if (!config.antigravityTransientRetryEnabled || config.antigravityMaxTransientRetries <= 0) {
-    return null;
-  }
-  const notice = extractAntigravityTransientNotFoundNotice(event);
-  if (!notice) {
-    return null;
-  }
-  if (event.attempt < config.antigravityMaxTransientRetries) {
-    const nextAttempt = event.attempt + 1;
-    const delayMs = computeExponentialBackoffMs(
-      event.attempt,
-      config.antigravityTransientRetryBaseDelayMs,
-    );
-    return {
-      action: "continue",
-      prompt: config.antigravityTransientRetryPrompt,
-      delayMs,
-      statusLabel: `Antigravity 上游偶发 404，正在自动重试（第 ${nextAttempt}/${config.antigravityMaxTransientRetries} 次）`,
-    };
-  }
-  const retryWord = config.antigravityMaxTransientRetries === 1 ? "retry" : "retries";
-  return {
-    action: "fail",
-    error: `Antigravity transient 404 recovery exhausted after ${config.antigravityMaxTransientRetries} ${retryWord}: ${notice}`,
-    code: "antigravity_transient_not_found_exhausted",
-  };
+function quotaNotice(text: string | null): AntigravityQuotaNotice | null {
+  return text ? { summary: text.slice(0, 240), resetsInMs: parseResetDurationMs(text) } : null;
+}
+
+export function extractAntigravityQuotaNotice(event: PluginTurnFinishEvent) {
+  return quotaNotice(readNotices(event).quota);
+}
+
+export function extractAntigravityModelNotFoundNotice(event: PluginTurnFinishEvent) {
+  return readNotices(event).model?.slice(0, 240) ?? null;
+}
+
+export function extractAntigravityTransientNotFoundNotice(event: PluginTurnFinishEvent) {
+  return readNotices(event).transient?.slice(0, 240) ?? null;
 }
 
 export interface TurnRetryEvaluation {
@@ -495,21 +288,43 @@ function evaluateAntigravityTurnFinishDetailed(
   config: TurnRetryConfig,
   nowMs: number,
 ): TurnRetryEvaluation {
-  const modelReloadDecision = evaluateAntigravityModelReload(event, config);
-  if (modelReloadDecision) {
+  const { model, transient, quota } = readNotices(event);
+  const { attempt } = event;
+  const reloads = config.antigravityMaxModelReloads;
+  const retries = config.antigravityMaxTransientRetries;
+  if (model && config.antigravityModelReloadEnabled && reloads > 0) {
     return {
-      decision: modelReloadDecision,
       reason: "antigravity_model_reload",
-      maxAttempts: config.antigravityMaxModelReloads,
+      maxAttempts: reloads,
+      decision: attempt < reloads ? {
+        action: "continue",
+        prompt: config.antigravityModelReloadPrompt,
+        delayMs: computeExponentialBackoffMs(attempt, config.antigravityModelReloadBaseDelayMs),
+        reloadSession: true,
+        statusLabel: `Antigravity 模型状态异常，正在重启会话进程并自动继续（第 ${attempt + 1}/${reloads} 次）`,
+      } : {
+        action: "fail",
+        error: `Antigravity model catalog recovery exhausted after ${reloads} session reloads: ${model.slice(0, 240)}`,
+        code: "antigravity_model_reload_exhausted",
+      },
     };
   }
 
-  const transientNotFoundDecision = evaluateAntigravityTransientNotFound(event, config);
-  if (transientNotFoundDecision) {
+  if (transient && config.antigravityTransientRetryEnabled && retries > 0) {
+    const retryWord = retries === 1 ? "retry" : "retries";
     return {
-      decision: transientNotFoundDecision,
       reason: "antigravity_transient_not_found",
-      maxAttempts: config.antigravityMaxTransientRetries,
+      maxAttempts: retries,
+      decision: attempt < retries ? {
+        action: "continue",
+        prompt: config.antigravityTransientRetryPrompt,
+        delayMs: computeExponentialBackoffMs(attempt, config.antigravityTransientRetryBaseDelayMs),
+        statusLabel: `Antigravity 上游偶发 404，正在自动重试（第 ${attempt + 1}/${retries} 次）`,
+      } : {
+        action: "fail",
+        error: `Antigravity transient 404 recovery exhausted after ${retries} ${retryWord}: ${transient.slice(0, 240)}`,
+        code: "antigravity_transient_not_found_exhausted",
+      },
     };
   }
 
@@ -517,12 +332,8 @@ function evaluateAntigravityTurnFinishDetailed(
     return { decision: { action: "finish" } };
   }
 
-  const notice = extractAntigravityQuotaNotice(event);
-  if (!notice) {
-    return { decision: { action: "finish" } };
-  }
-
-  if (WEEKLY_QUOTA_HINT.test(notice.summary)) {
+  const notice = quotaNotice(quota);
+  if (!notice || WEEKLY_QUOTA_HINT.test(notice.summary)) {
     return { decision: { action: "finish" } };
   }
 
@@ -564,10 +375,7 @@ export function evaluateTurnFinishDetailed(
   config: TurnRetryConfig,
   options?: { nowMs?: number },
 ): TurnRetryEvaluation {
-  if (!config.enabled) {
-    return { decision: { action: "finish" } };
-  }
-  if (event.agent.background && !config.includeBackgroundAgents) {
+  if (!config.enabled || (event.agent.background && !config.includeBackgroundAgents)) {
     return { decision: { action: "finish" } };
   }
 

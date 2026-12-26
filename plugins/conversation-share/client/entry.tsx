@@ -1,348 +1,66 @@
 import { useState, type Ref } from "react";
 import { Pressable, Text, View } from "react-native";
-import {
-  Badge,
-  CodeText,
-  CopyButton,
-  Icon,
-  ScrollView,
-} from "@getpaseo/plugin/client/ui";
+import { Badge, Card, CodeText, CopyButton, Disclosure, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import type { PluginTheme } from "@getpaseo/plugin";
 import type { Entry } from "../shared/contracts";
-import { palette, styles, type Theme } from "./theme";
 import { SnapshotMarkdown } from "./snapshot-markdown";
 
-const labels = {
-  user: "用户",
-  assistant: "助手",
-  tool: "工具",
-  reasoning: "思考",
-  note: "记录",
-};
-const icons = {
-  user: "User",
-  assistant: "Sparkles",
-  tool: "Terminal",
-  reasoning: "Brain",
-  note: "FileText",
-};
-const statuses: Record<string, string> = {
-  completed: "已完成",
-  failed: "失败",
-  running: "执行中",
-  pending: "等待中",
-};
+const labels = { user: "用户", assistant: "助手", tool: "工具", reasoning: "思考", note: "记录" };
+const statuses: Record<string, string> = { completed: "已完成", failed: "失败", running: "执行中", pending: "等待中" };
+const row = { flexDirection: "row", alignItems: "center", gap: 8 } as const;
 
-function CodeBlock({
-  label,
-  text,
-  theme,
-}: {
-  label: string;
-  text: string;
-  theme: Theme;
+export function PreviewEntry({ item, index, selected, onToggle, theme: { colors }, containerRef, onLayout }: {
+  item: Entry; index: number; selected: boolean; onToggle(): void; theme: PluginTheme;
+  containerRef: Ref<View>; onLayout(): void;
 }) {
-  const c = palette(theme);
-  return (
-    <View
-      style={{
-        backgroundColor: c.code,
-        borderRadius: theme.radius.control,
-        borderWidth: 1,
-        borderColor: c.borderSubtle,
-        overflow: "hidden",
-      }}
-    >
-      <View
-        style={{
-          flexDirection: "row",
-          justifyContent: "space-between",
-          alignItems: "center",
-          paddingLeft: 12,
-          paddingRight: 4,
-          paddingVertical: 4,
-          borderBottomWidth: 1,
-          borderBottomColor: c.borderSubtle,
-          backgroundColor: c.card,
-        }}
-      >
-        <Text style={[styles.label, { color: c.foregroundMuted }]}>
-          {label}
-        </Text>
-        <CopyButton
-          text={text}
-          label="复制"
-          copiedLabel="已复制"
-          size="sm"
-          variant="ghost"
-        />
-      </View>
-      <ScrollView style={{ maxHeight: 320 }} nestedScrollEnabled>
-        <ScrollView horizontal contentContainerStyle={{ padding: 12 }}>
-          <CodeText selectable size="code">
-            {text}
-          </CodeText>
-        </ScrollView>
-      </ScrollView>
+  const [open, setOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const compact = item.kind === "tool" || item.kind === "reasoning";
+  const command = item.input?.split("\n").find(line => line.trim() && !line.startsWith("cwd: "))?.trim();
+  const date = new Date(item.timestamp ?? "");
+  const header = (
+    <View style={row}>
+      <Badge label={item.name || labels[item.kind]} tone={item.kind === "user" ? "accent" : "neutral"} />
+      {item.status && <Badge label={statuses[item.status] ?? item.status}
+        tone={item.status === "failed" ? "danger" : "neutral"} />}
+      <CodeText numberOfLines={1} size="xs" tone="muted" style={{ flex: 1 }}>
+        {command && !/^[{[]/.test(command) ? command.slice(0, 200) : ""}
+      </CodeText>
+      <CodeText size="xs" tone="muted">
+        {Number.isFinite(date.getTime()) && date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} #{index + 1}
+      </CodeText>
     </View>
   );
-}
-
-export function PreviewEntry({
-  item,
-  index,
-  selected,
-  onToggle,
-  theme,
-  containerRef,
-  onLayout,
-}: {
-  item: Entry;
-  index: number;
-  selected: boolean;
-  onToggle(): void;
-  theme: Theme;
-  containerRef: Ref<View>;
-  onLayout(): void;
-}) {
-  const c = palette(theme);
-  const [expanded, setExpanded] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [headerFocused, setHeaderFocused] = useState(false);
-  const compact = item.kind === "tool" || item.kind === "reasoning";
-  const command = item.input
-    ?.split("\n")
-    .find((line) => line.trim() && !line.startsWith("cwd: "))
-    ?.trim();
-  const summary =
-    command && !/^[{[]/.test(command) ? command.slice(0, 200) : "";
-  const date = item.timestamp ? new Date(item.timestamp) : undefined;
-  const clock =
-    date && !Number.isNaN(date.getTime())
-      ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      : "";
-  const meta = (
-    <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-      {clock ? `${clock} · ` : ""}#{index + 1}
-    </Text>
-  );
   return (
-    <View
-      ref={containerRef}
-      onLayout={onLayout}
-      style={{
-        flexDirection: "row",
-        alignItems: "flex-start",
-        gap: 8,
-        marginBottom: compact ? 8 : 24,
-      }}
-    >
-      <Pressable
-        accessibilityRole="checkbox"
-        accessibilityLabel={`分享第 ${index + 1} 条${labels[item.kind]}记录`}
-        aria-checked={selected}
-        accessibilityState={{ checked: selected }}
-        onPress={onToggle}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        hitSlop={6}
-        style={({ pressed }) => ({
-          width: 28,
-          height: 36,
-          alignItems: "center",
-          justifyContent: "center",
-          borderRadius: theme.radius.control,
-          backgroundColor: focused || pressed ? c.hover : "transparent",
-        })}
-      >
-        <View
-          style={{
-            width: 18,
-            height: 18,
-            borderRadius: theme.radius.sm,
-            borderWidth: 1,
-            borderColor: selected ? c.accent : c.foregroundMuted,
-            backgroundColor: selected ? c.accent : "transparent",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          {selected ? (
-            <Icon name="Check" size={12} color={c.accentForeground} />
-          ) : null}
-        </View>
+    <View ref={containerRef} onLayout={onLayout} style={{ ...row, alignItems: "flex-start", marginBottom: 12 }}>
+      <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: selected }}
+        accessibilityLabel={`分享第 ${index + 1} 条${labels[item.kind]}记录`} onPress={onToggle}
+        onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+        style={({ pressed }) => ({ padding: 6, backgroundColor: focused || pressed ? colors.surfaceActive : colors.surface0 })}>
+        <Icon name={selected ? "SquareCheck" : "Square"} size={20} color={selected ? colors.accent : colors.foregroundMuted} />
       </Pressable>
-      <View
-        style={{
-          flex: 1,
-          minWidth: 0,
-          gap: 8,
-          alignItems: item.kind === "user" ? "flex-end" : "stretch",
-        }}
-      >
-        {compact ? (
-          <View
-            style={{
-              borderWidth: 1,
-              borderColor: headerFocused ? c.accent : c.borderSubtle,
-              borderRadius: theme.radius.panel,
-              overflow: "hidden",
-              backgroundColor: c.surface0,
-            }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${expanded ? "收起" : "展开"}${item.kind === "tool" ? `${item.name || "工具"}的执行结果` : "思考过程"}`}
-              accessibilityState={{ expanded }}
-              onPress={() => setExpanded(!expanded)}
-              onFocus={() => setHeaderFocused(true)}
-              onBlur={() => setHeaderFocused(false)}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                minHeight: 44,
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                backgroundColor: pressed ? c.hover : c.card,
-              })}
-            >
-              <Icon
-                name={icons[item.kind]}
-                size={14}
-                color={c.foregroundMuted}
-              />
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.label,
-                    {
-                      color:
-                        item.kind === "tool" && summary
-                          ? c.foregroundMuted
-                          : c.foreground,
-                    },
-                  ]}
-                >
-                  {item.name || labels[item.kind]}
-                </Text>
-                {item.kind === "tool" && summary ? (
-                  <CodeText numberOfLines={1} size="xs">
-                    {summary}
-                  </CodeText>
-                ) : null}
-              </View>
-              {item.status ? (
-                <Badge
-                  label={statuses[item.status] || item.status}
-                  tone={
-                    item.status === "failed"
-                      ? "danger"
-                      : item.status === "completed"
-                        ? "success"
-                        : "neutral"
-                  }
-                  size="xs"
-                />
-              ) : null}
-              <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-                #{index + 1}
-              </Text>
-              <Icon
-                name={expanded ? "ChevronDown" : "ChevronRight"}
-                size={14}
-                color={c.foregroundMuted}
-              />
-            </Pressable>
-            {expanded ? (
-              <View
-                style={{
-                  padding: 12,
-                  gap: 12,
-                  borderTopWidth: 1,
-                  borderTopColor: c.borderSubtle,
-                }}
-              >
-                {item.kind === "tool" ? (
-                  <>
-                    {item.input ? (
-                      <CodeBlock label="输入" text={item.input} theme={theme} />
-                    ) : null}
-                    {item.output ? (
-                      <CodeBlock
-                        label="执行结果"
-                        text={item.output}
-                        theme={theme}
-                      />
-                    ) : (
-                      <Text
-                        style={[styles.caption, { color: c.foregroundMuted }]}
-                      >
-                        未返回文本结果
-                      </Text>
-                    )}
-                    {item.text ? (
-                      <Text
-                        selectable
-                        style={[styles.body, { color: c.foreground }]}
-                      >
-                        {item.text}
-                      </Text>
-                    ) : null}
-                  </>
-                ) : (
-                  <SnapshotMarkdown item={item} />
-                )}
-              </View>
-            ) : null}
-          </View>
-        ) : (
-          <View
-            style={{
-              gap: 8,
-              maxWidth: item.kind === "user" ? "88%" : "100%",
-              width: item.kind === "user" ? undefined : "100%",
-              paddingHorizontal: item.kind === "user" ? 12 : 0,
-              paddingVertical: item.kind === "user" ? 8 : 4,
-              borderRadius: theme.radius.panel,
-              borderTopRightRadius:
-                item.kind === "user" ? theme.radius.sm : theme.radius.panel,
-              borderWidth: item.kind === "user" ? 1 : 0,
-              borderColor: c.userBorder,
-              backgroundColor:
-                item.kind === "user" ? c.userSurface : "transparent",
-            }}
-          >
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                minHeight: 24,
-              }}
-            >
-              <Icon
-                name={icons[item.kind]}
-                size={14}
-                color={c.foregroundMuted}
-              />
-              <Text style={[styles.label, { color: c.foreground, flex: 1 }]}>
-                {labels[item.kind]}
-              </Text>
-              {meta}
-            </View>
-            {item.kind === "user" && !item.images?.length ? (
-              <Text
-                selectable
-                style={{ fontSize: 14, lineHeight: 24, color: c.foreground }}
-              >
-                {item.text}
-              </Text>
-            ) : (
-              <SnapshotMarkdown item={item} />
-            )}
-          </View>
-        )}
+      <View style={{ flex: 1, minWidth: 0 }}>
+        {compact ? <Disclosure label={header} open={open} onOpenChange={setOpen}>
+          {item.kind === "reasoning" ? <SnapshotMarkdown item={item} /> : <View style={{ gap: 8 }}>
+            {([["输入", item.input], ["执行结果", item.output]] as const).map(([label, text]) =>
+              text ? <Card inset key={label}>
+                <View style={{ ...row, justifyContent: "space-between" }}>
+                  <Badge label={label} />
+                  <CopyButton text={text} label="复制" copiedLabel="已复制" />
+                </View>
+                <ScrollView style={{ maxHeight: 320 }} nestedScrollEnabled>
+                  <ScrollView horizontal><CodeText selectable size="code">{text}</CodeText></ScrollView>
+                </ScrollView>
+              </Card> : null)}
+            {!item.output && <CodeText tone="muted">未返回文本结果</CodeText>}
+            {item.text && <CodeText selectable>{item.text}</CodeText>}
+          </View>}
+        </Disclosure> : <Card inset={item.kind === "user"} style={{ gap: 8 }}>
+          {header}
+          {item.kind === "user" && !item.images?.length
+            ? <Text selectable style={{ lineHeight: 24, color: colors.foreground }}>{item.text}</Text>
+            : <SnapshotMarkdown item={item} />}
+        </Card>}
       </View>
     </View>
   );

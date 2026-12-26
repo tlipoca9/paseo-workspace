@@ -1,7 +1,7 @@
 import { computeLineDiff, parseUnifiedDiffToStructured, type StructuredDiffLine } from "./diff.ts";
 import { isGeminiActor } from "./mascot-assets.ts";
 import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
-import { parseShellOutputEnvelope } from "../shared/shell-output.ts";
+import { parseShellOutputEnvelope } from "./shell-output.ts";
 
 export interface LiveToolCallPayload {
   name: string;
@@ -34,44 +34,6 @@ export interface StepTrailPayload {
   entries: StepTrailEntry[];
 }
 
-export type ToolCategory =
-  | "read"
-  | "edit"
-  | "write"
-  | "shell"
-  | "git"
-  | "search"
-  | "fetch"
-  | "mcp"
-  | "task"
-  | "worktree"
-  | "plan"
-  | "status"
-  | "other";
-
-export interface ToolParamRow {
-  key: string;
-  value: string;
-}
-
-export interface SubagentActionItem {
-  toolName: string;
-  summary?: string;
-}
-
-export interface WebResultItem {
-  title: string;
-  url: string;
-}
-
-export interface WorktreeCommandItem {
-  command: string;
-  status: string;
-  exitCode: number | null;
-  log?: string;
-  durationMs?: number;
-}
-
 export interface NormalizedToolCall {
   category: ToolCategory;
   verb: string;
@@ -99,23 +61,15 @@ export interface NormalizedToolCall {
   diffRemoved?: number;
   output?: string;
   error?: string;
-  // Search
   searchFiles?: string[];
-  webResults?: WebResultItem[];
+  webResults?: { title: string; url: string }[];
   searchCountLabel?: string;
-  // Fetch
   url?: string;
   httpStatusLabel?: string;
-  // Subagent
-  subagentDescription?: string;
-  subagentActions?: SubagentActionItem[];
-  // Worktree
-  worktreeBranch?: string;
-  worktreeCommands?: WorktreeCommandItem[];
-  // Structured input / MCP
-  paramRows?: ToolParamRow[];
+  subagentActions?: { toolName: string; summary?: string }[];
+  worktreeCommands?: { command: string; status: string; exitCode?: number; log?: string; durationMs?: number }[];
+  paramRows?: { key: string; value: string }[];
   rawInputJson?: string;
-  // Subagent notification card (ungrouped)
   agentNotification?: {
     title: string;
     eventLabel: string;
@@ -123,8 +77,8 @@ export interface NormalizedToolCall {
     failed: boolean;
   };
   hasExpandableBody: boolean;
+  canDiagnose: boolean;
 }
-
 export interface StepTrailEntrySummary {
   id: string;
   sourceId: string;
@@ -133,1474 +87,462 @@ export interface StepTrailEntrySummary {
   status: string;
 }
 
-export interface StepTrailStatusBadge {
-  kind: "running" | "thinking" | "canceled";
-  count: number;
+type Fields = Record<string, unknown>;
+type Summary = Omit<NormalizedToolCall, "status" | "hasExpandableBody" | "canDiagnose">;
+type ToolCategory = "shell" | "git" | "read" | "edit" | "write" | "search" | "fetch"
+  | "task" | "worktree" | "plan" | "status" | "mcp" | "other";
+
+const record = (v: unknown): Fields | undefined =>
+  v && typeof v === "object" && !Array.isArray(v) ? v as Fields : undefined;
+const records = (v: unknown): Fields[] => Array.isArray(v) ? v.filter((x): x is Fields => !!record(x)) : [];
+const str = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v);
+const number = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const clip = (s: string, n: number) => s.length > n ? s.slice(0, n - 1) + "…" : s;
+const count = (n: number | undefined, unit: string) =>
+  n ? `${n} ${unit}${n === 1 ? "" : unit === "match" ? "es" : "s"}` : "";
+
+function outputText(value: unknown) {
+  const obj = record(value);
+  return str(value, obj?.stdout, obj?.text, obj?.output,
+    records(obj?.content).map(block => str(block.text)).filter(Boolean).join("\n"));
 }
 
-export interface StepTrailPresentation {
-  count: number;
-  unit: "step" | "steps" | "tool call" | "tool calls";
-  headline: string;
-  statuses: StepTrailStatusBadge[];
-  isActive: boolean;
-  mascotMode: "gemini-active" | "gemini-idle" | "default";
+function statusOf(value: string): NormalizedToolCall["status"] {
+  const status = value.trim().toLowerCase();
+  if (/^(running|executing|pending|queued|started|in[-_]progress)$/.test(status)) return "running";
+  if (/^(failed|error)$/.test(status)) return "failed";
+  return /^cancell?ed$/.test(status) ? "canceled" : "completed";
 }
 
-export interface TrailFileChange {
-  filePath: string;
-  basename: string;
-  subpath?: string;
-  kind: "create" | "edit" | "delete" | "write";
-  editCount: number;
-  language?: string;
-  isNewFile?: boolean;
-  fileBadge?: string;
-  code?: string;
-  diff?: string;
-  diffLines?: StructuredDiffLine[];
-  diffAdded?: number;
-  diffRemoved?: number;
+export function isGroupableToolCall({ name, status, agentMessage }: {
+  name: string; status: string; agentMessage?: unknown;
+}) {
+  return !agentMessage && !/^agent_message$/i.test(name.trim()) &&
+    !(statusOf(status) === "running" && /^(codex_retry|antigravity_quota_wait)$/i.test(name.trim()));
 }
 
-const LANGUAGE_BY_EXT: Record<string, string> = {
-  ts: "typescript",
-  mts: "typescript",
-  cts: "typescript",
-  tsx: "typescript",
-  js: "javascript",
-  mjs: "javascript",
-  cjs: "javascript",
-  jsx: "javascript",
-  py: "python",
-  rs: "rust",
-  go: "go",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  json: "json",
-  jsonc: "json",
-  yml: "yaml",
-  yaml: "yaml",
-  md: "markdown",
-  css: "css",
-  html: "html",
-  sql: "sql",
-  toml: "toml",
-};
-
-export function isActiveStatus(status: string): boolean {
-  const normalized = status.trim().toLowerCase();
-  return (
-    normalized === "running" ||
-    normalized === "executing" ||
-    normalized === "pending" ||
-    normalized === "queued" ||
-    normalized === "started" ||
-    normalized === "in_progress" ||
-    normalized === "in-progress"
-  );
+export function splitPathForDisplay(path: string) {
+  const parts = path.split(/[/\\]/).filter(Boolean);
+  const basename = parts.pop() || path;
+  const parent = parts.slice(-2).join("/");
+  return { basename, ...(parent && { subpath: parts.length > 2 ? "…/" + parent : parent }) };
 }
 
-/**
- * Keeps subagent notification cards (`agent_message`) and active retry/quota
- * wait banners outside collapsed activity groups so they stay visible.
- */
-export function isGroupableToolCall(input: {
-  name: string;
-  status: string;
-  agentMessage?: unknown;
-}): boolean {
-  const normalizedName = input.name.trim().toLowerCase();
-  if (normalizedName === "agent_message" || Boolean(input.agentMessage)) {
-    return false;
+const languages = new Map(Object.entries({
+  ts: "typescript", tsx: "typescript", cts: "typescript", mts: "typescript", js: "javascript",
+  mjs: "javascript", cjs: "javascript", jsx: "javascript", py: "python", rs: "rust", go: "go",
+  sh: "bash", bash: "bash", zsh: "bash", json: "json", jsonc: "json", yml: "yaml", yaml: "yaml",
+  md: "markdown", css: "css", html: "html", sql: "sql", toml: "toml",
+}));
+
+function fileInfo(filePath: string) {
+  const { basename, subpath } = splitPathForDisplay(filePath);
+  const ext = basename.toLowerCase().split(/[?#:]/)[0]!.split(".").pop()!;
+  const language = /^dockerfile(\.|$)/i.test(basename) ? "bash" : languages.get(ext);
+  return { filePath, target: basename || "file", subpath, language };
+}
+
+export function formatShellDisplayCommand(command: string) {
+  const cd = /^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;)\s*([\s\S]+)$/.exec(command);
+  if (!cd) return { display: command };
+  return { display: cd[4]!.trim(), cdHint: splitPathForDisplay(cd[1] ?? cd[2] ?? cd[3]!).basename };
+}
+
+export function detectPositiveShellOutcome(command: string, output = "", exitCode?: number | null) {
+  if (exitCode || /(?:^|\n)\s*[ℹ#]\s*fail\s+[1-9]|\b[1-9]\d* failed\b|^FAIL\b/m.test(output)) return;
+  const passed = output.match(/(?:^|\n)\s*[ℹ#]\s*pass\s+(\d+)/)?.[1]
+    ?? output.match(/\bTests\s+(\d+)\s+passed\b/)?.[1]
+    ?? output.match(/test result:\s*ok\.\s*(\d+) passed; 0 failed/i)?.[1]
+    ?? (/\bpytest\b/.test(command) ? output.match(/(\d+) passed\b/)?.[1] : undefined);
+  if (Number(passed) > 0) return `${passed} passed`;
+  if (/\bgo\s+test\b/.test(command) && /^(ok\s+\S+|PASS\b)/m.test(output)) return "passed";
+  if (/\bpaseo plugin reload\b/.test(command) && /Plugin ready|running\s+yes/i.test(output)) return "reloaded";
+  if (exitCode === 0 && /\btsc\b.*--noemit|\btypecheck\b|\bnpm run check\b/i.test(command)
+      && !/error TS\d+:/i.test(output)) return "typecheck ok";
+}
+
+function mcpIdentity(name: string, type: string, input: Fields, title: string) {
+  const { providerIdentifier, toolName, args, ...rest } = input;
+  if (typeof providerIdentifier === "string" && typeof toolName === "string") {
+    return { server: providerIdentifier, tool: toolName, params: record(args) ?? rest };
   }
-  if (
-    isActiveStatus(input.status) &&
-    (normalizedName === "codex_retry" || normalizedName === "antigravity_quota_wait")
-  ) {
-    return false;
-  }
-  return true;
+  const prefixed = /^mcp__(.+?)__(.+)$|^mcp_([^_]+)_(.+)$/i.exec(name);
+  if (prefixed) return { server: prefixed[1] ?? prefixed[3]!,
+    tool: (prefixed[2] ?? prefixed[4]!).replaceAll("__", " / "), params: input };
+  const dot = /^(?:unknown|other|)$/.test(type) && !/\.(tsx?|jsx?|[mc]js|json|md|py|go|rs|sh|ya?ml|toml|sql|css|html|txt)$/i.test(name)
+    && /^([a-z][\w-]*)\.([\w.-]+)$/i.exec(name);
+  const pending = /^other$/i.test(name) && !/^(watching|task|fetch|search|reflect):/i.test(title)
+    && /^([\w.-]+):\s+([\w.:/-]+)$/.exec(title);
+  const match = dot || pending;
+  if (match) return { server: match[1]!, tool: match[2]!, params: input };
 }
 
-function asString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+function context(data: LiveToolCallPayload) {
+  const detail = record(data.detail) ?? {};
+  const input = record(detail.input) ?? record(detail.arguments) ?? record(detail.args) ?? {};
+  const type = str(detail.type)?.toLowerCase() ?? "";
+  const title = str(data.metadata?.title)?.trim() ?? "";
+  const name = data.name.trim();
+  const key = name.toLowerCase();
+  const alias = str(input._toolName)?.toLowerCase();
+  const filePath = str(detail.filePath, detail.path, input.filePath, input.file_path, input.path, input.TargetFile) ?? "";
+  const mcp = mcpIdentity(name, type, input, title);
+  return { data, detail, input, type, title, name, key, alias, filePath, mcp, status: statusOf(data.status) };
+}
+type Context = ReturnType<typeof context>;
+
+function shellCommand({ detail, input }: Context) {
+  return str(detail.command, input.command, input.CommandLine, input.cmd) ?? "";
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+function isGit(c: Context, display: string) {
+  return c.key === "git" || /^\s*git(?:\.exe)?(?:\s|$)/i.test(display);
 }
 
-function extractTextFromOutput(output: unknown): string | undefined {
-  if (typeof output === "string") return output.length > 0 ? output : undefined;
-  const rec = asRecord(output);
-  if (!rec) return undefined;
-  const direct = asString(rec.stdout) ?? asString(rec.text) ?? asString(rec.output);
-  if (direct) return direct;
-  if (Array.isArray(rec.content)) {
-    const parts: string[] = [];
-    for (const block of rec.content) {
-      const text = asString(asRecord(block)?.text);
-      if (text) parts.push(text);
-    }
-    if (parts.length > 0) return parts.join("\n");
-  }
-  return undefined;
-}
-
-export function splitPathForDisplay(filePath: string): { basename: string; subpath?: string } {
-  const clean = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
-  const segments = clean.split("/").filter(Boolean);
-  if (segments.length === 0) return { basename: filePath };
-  const basename = segments[segments.length - 1]!;
-  if (segments.length === 1) return { basename };
-  const parent = segments.slice(-3, -1).join("/");
+function shell(c: Context): Summary {
+  const command = shellCommand(c);
+  const { display, cdHint } = formatShellDisplayCommand(command);
+  const git = isGit(c, display);
+  const [first, ...rest] = display.split("\n").map(s => s.trim()).filter(Boolean);
+  const parsed = parseShellOutputEnvelope(outputText(c.detail.output));
+  const exitCode = number(c.detail.exitCode) ?? parsed.exitCode;
   return {
-    basename,
-    subpath: segments.length > 3 ? `…/${parent}` : parent,
+    ...parsed, command, exitCode, category: git ? "git" : "shell", verb: git ? "Git" : "Shell",
+    target: "$ " + (first ?? (git ? "git" : "command")), subpath: cdHint,
+    commandExtraLines: rest.length, cwd: str(c.detail.cwd, c.input.cwd), language: "bash",
+    positiveOutcome: c.status === "completed" ? detectPositiveShellOutcome(command, parsed.output, exitCode) : undefined,
   };
 }
 
-export function languageFromPath(filePath?: string): string | undefined {
-  if (!filePath) return undefined;
-  const base = (filePath.toLowerCase().split(/[/\\]/).pop() ?? "").split(/[\s:?#]/)[0] ?? "";
-  if (base === "dockerfile" || base.startsWith("dockerfile.")) return "bash";
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0) return undefined;
-  return LANGUAGE_BY_EXT[base.slice(dot + 1)];
-}
-
-export function buildUnifiedDiffFromStrings(oldStr?: string, newStr?: string): string | undefined {
-  if (oldStr === undefined && newStr === undefined) return undefined;
-  const computed = computeLineDiff(oldStr ?? "", newStr ?? "");
-  return computed.unifiedText || undefined;
-}
-
-export function countDiffChanges(diff: string): { added: number; removed: number } {
-  let added = 0;
-  let removed = 0;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
-  }
-  return { added, removed };
-}
-
-function countNonEmptyLines(text: string): number {
-  if (!text) return 0;
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return lines.length;
-}
-
-const LEADING_CD_RE = /^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&|;)\s*([\s\S]+)$/;
-
-/**
- * Strips a leading `cd <dir> &&` prefix from shell commands so the actual command
- * stays readable in single-line headers, surfacing the target folder name separately.
- */
-export function formatShellDisplayCommand(command: string): {
-  display: string;
-  cdHint?: string;
-} {
-  const match = LEADING_CD_RE.exec(command);
-  if (!match) return { display: command };
-  const dir = match[1] ?? match[2] ?? match[3] ?? "";
-  const rest = (match[4] ?? "").trim();
-  if (!rest) return { display: command };
-  const dirInfo = dir ? splitPathForDisplay(dir) : undefined;
+function read({ detail, input, filePath }: Context): Summary {
+  const offset = number(detail.offset ?? input.offset);
+  const limit = number(detail.limit ?? input.limit);
+  const range = limit == null ? "+" : "–" + ((offset ?? 1) + Math.max(limit - 1, 0));
   return {
-    display: rest,
-    cdHint: dirInfo?.basename,
+    ...fileInfo(filePath), category: "read", verb: "Read", startLine: offset ?? 1,
+    lineRangeLabel: offset == null ? undefined : "L" + offset + range,
+    code: str(detail.content, outputText(detail.output)),
   };
 }
 
-/**
- * Extracts a calm positive-feedback label from successful test, typecheck, build,
- * or plugin-reload shell commands. Returns undefined for routine or failed commands.
- */
-export function detectPositiveShellOutcome(
-  command: string,
-  output?: string,
-  exitCode?: number | null,
-): string | undefined {
-  if (typeof exitCode === "number" && exitCode !== 0) return undefined;
-  const text = output ?? "";
-  const cmd = command.toLowerCase();
+function fileEdit({ detail, input, filePath }: Context, write: boolean) {
+  const old = detail.oldString ?? input.oldString ?? input.old_string;
+  const next = write ? detail.content ?? input.content ?? input.CodeContent
+    : detail.newString ?? input.newString ?? input.new_string;
+  const before = typeof old === "string" ? old : undefined;
+  const after = typeof next === "string" ? next : undefined;
+  const patch = str(detail.unifiedDiff, detail.diff, input.diff);
+  // Raw string replacement arguments describe snippets, even when one side is empty.
+  const snapshot = !patch && (write || detail.oldString != null || detail.newString != null);
+  const created = write ? input.Overwrite !== true && input.overwrite !== true : snapshot && !before && !!after;
+  const deleted = !write && snapshot && !!before && after === "";
+  return { filePath, before, after, patch, created, deleted, write, snapshot };
+}
+type FileEdit = ReturnType<typeof fileEdit>;
 
-  // Node native test runner: `ℹ pass 19` + `ℹ fail 0`
-  const nodePass = text.match(/(?:^|\n)\s*[ℹ#]\s*pass\s+(\d+)/);
-  const nodeFail = text.match(/(?:^|\n)\s*[ℹ#]\s*fail\s+(\d+)/);
-  if (nodePass && (!nodeFail || Number(nodeFail[1]) === 0) && Number(nodePass[1]) > 0) {
-    return `${nodePass[1]} passed`;
+function describeEdit(edit: FileEdit): Summary {
+  const { filePath, before, after, patch, created, deleted, write } = edit;
+  const file = fileInfo(filePath);
+  if (created || write) {
+    const lines = after ? after.replace(/\n$/, "").split("\n").length : 0;
+    return { ...file, category: "write", verb: created ? "Create" : "Write", code: after,
+      isNewFile: created, fileBadge: [created && "new", count(lines, "line")].filter(Boolean).join(" · ") };
   }
-
-  // Vitest / Jest: `Tests  11 passed (11)`
-  const vitestPass = text.match(/\bTests\s+(\d+)\s+passed\b/);
-  if (vitestPass && !/\bfailed\b/i.test(text.slice(Math.max(0, text.length - 400)))) {
-    return `${vitestPass[1]} passed`;
-  }
-
-  // Cargo test: `test result: ok. 12 passed; 0 failed`
-  const cargoPass = text.match(/test result:\s*ok\.\s*(\d+)\s+passed;\s*0\s+failed/i);
-  if (cargoPass && Number(cargoPass[1]) > 0) {
-    return `${cargoPass[1]} passed`;
-  }
-
-  // Pytest: `14 passed in 0.42s`
-  const pytestPass = text.match(/\b(\d+)\s+passed\b/);
-  if (
-    pytestPass &&
-    /\bpytest\b/.test(cmd) &&
-    !/\b\d+\s+failed\b/i.test(text) &&
-    Number(pytestPass[1]) > 0
-  ) {
-    return `${pytestPass[1]} passed`;
-  }
-
-  // Go test
-  if (/\bgo\s+test\b/.test(cmd) && /(?:^|\n)(?:ok\s+\S+|PASS\b)/.test(text) && !/(?:^|\n)FAIL\b/.test(text)) {
-    return "passed";
-  }
-
-  // Paseo plugin reload
-  if (/\bpaseo\s+plugin\s+reload\b/.test(cmd) && /\bPlugin ready\b|running\s+yes/i.test(text)) {
-    return "reloaded";
-  }
-
-  // Typecheck (tsc --noEmit / npm run typecheck)
-  if (
-    (/\btsc\b.*--noemit|\btypecheck\b/.test(cmd) || /\bnpm\s+run\s+check\b/.test(cmd)) &&
-    exitCode === 0 &&
-    !/error TS\d+:/i.test(text)
-  ) {
-    return "typecheck ok";
-  }
-
-  return undefined;
+  const diff = patch ? parseUnifiedDiffToStructured(patch)
+    : before !== undefined && after !== undefined ? computeLineDiff(before, after) : undefined;
+  return { ...file, category: "edit", verb: deleted ? "Delete" : "Edit",
+    diff: diff?.unifiedText || undefined, diffLines: diff?.lines, diffAdded: diff?.added, diffRemoved: diff?.removed };
 }
 
-function summarizeUrl(rawUrl: string): string {
+function search({ detail, input, name }: Context): Summary {
+  const tool = (str(detail.toolName) ?? name).toLowerCase();
+  const verb = tool === "grep" ? "Grep" : tool === "glob" ? "Glob" : /web/.test(tool) ? "Web" : "Search";
+  const searchFiles = Array.isArray(detail.filePaths)
+    ? detail.filePaths.filter((p): p is string => typeof p === "string") : [];
+  const webResults = records(detail.webResults).flatMap(({ title, url }) =>
+    typeof title === "string" && typeof url === "string" ? [{ title, url }] : []);
+  const files = count(number(detail.numFiles) ?? searchFiles.length, "file");
+  const matches = count(number(detail.numMatches), "match");
+  return { category: "search", verb, target: str(detail.query, input.query, input.pattern, name) ?? verb,
+    searchFiles, webResults, output: str(detail.content, outputText(detail.output)),
+    searchCountLabel: [files, matches].filter(Boolean).join(" · ") || count(webResults.length, "result") };
+}
+
+function fetchSummary({ detail, input }: Context): Summary {
+  const url = str(detail.url, input.url);
+  let target = url ?? "URL";
   try {
-    const parsed = new URL(rawUrl);
-    const path = parsed.pathname === "/" ? "" : parsed.pathname;
-    const combined = `${parsed.hostname}${path}`;
-    return combined.length > 64 ? `${combined.slice(0, 63)}…` : combined;
-  } catch {
-    return rawUrl.length > 64 ? `${rawUrl.slice(0, 63)}…` : rawUrl;
+    const parsed = new URL(target);
+    target = parsed.hostname + (parsed.pathname === "/" ? "" : parsed.pathname);
+  } catch { /* Keep incomplete URLs visible while streaming. */ }
+  return { category: "fetch", verb: "Fetch", target: clip(target, 64), url,
+    httpStatusLabel: [number(detail.code), str(detail.codeText)].filter(Boolean).join(" "),
+    output: str(detail.result, outputText(detail.output)) };
+}
+
+
+function notification({ data, detail, status }: Context): Summary {
+  const sender = record(data.agentMessage?.sender);
+  const event = str(data.agentMessage?.event) ?? "finished";
+  const eventLabel = event === "finished" ? "Finished" : event === "errored" ? "Errored"
+    : event === "permission-required" ? "Needs permission" : event;
+  const text = str(detail.text, data.agentMessage?.text) ?? "";
+  const body = (/<agent-response>([\s\S]*?)<\/agent-response>/i.exec(text)?.[1] ?? text).trim();
+  const title = str(sender?.title, sender?.id, body.split("\n")[0]) ?? "Subagent notification";
+  return { category: "task", verb: "Agent", target: title,
+    agentNotification: { title, eventLabel, body, failed: event === "errored" || status === "failed" } };
+}
+
+function task({ detail, input, title }: Context): Summary {
+  const role = str(detail.subAgentType, input.subagentType, input.subAgentType, input.TypeName);
+  const prompt = str(input.prompt, input.Prompt);
+  const target = str(detail.description, input.description, /^task:\s*(.*)/i.exec(title)?.[1],
+    input.Role, prompt, role) ?? "Subagent";
+  return { category: "task", verb: role && role !== target ? `Agent · ${role}` : "Agent", target,
+    durationMs: number(record(detail.output)?.durationMs),
+    output: str(detail.log, outputText(detail.output), prompt !== target && prompt),
+    subagentActions: records(detail.actions).flatMap(({ toolName, summary }) =>
+      typeof toolName === "string" ? [{ toolName, summary: str(summary) }] : []) };
+}
+
+function worktree({ detail }: Context): Summary {
+  return { category: "worktree", verb: "Setup", target: str(detail.branchName) ?? "worktree",
+    output: str(detail.log), worktreeCommands: records(detail.commands).flatMap(row =>
+      typeof row.command === "string" ? [{ command: row.command, status: str(row.status) ?? "completed",
+        exitCode: number(row.exitCode), log: str(row.log), durationMs: number(row.durationMs) }] : []) };
+}
+
+function plan({ detail, input, title }: Context): Summary {
+  const output = str(detail.text, input.plan);
+  const target = str(input.name, /^create plan:\s*(.*)/i.exec(title)?.[1],
+    output?.trim().split("\n")[0]?.replace(/^#+\s*/, "")) ?? "Execution plan";
+  return { category: "plan", verb: "Plan", target, output };
+}
+
+function plainText({ detail, name }: Context): Summary {
+  const text = str(detail.text)?.trim();
+  const target = str(text?.split("\n")[0], name) ?? "Status update";
+  return { category: "status", verb: str(detail.label) ?? "Status", target,
+    output: text !== target ? text : undefined };
+}
+
+const hintKeys = [
+  "file_path", "filePath", "path", "query", "search", "pattern", "url", "title", "name", "id",
+  "agentId", "agent_id", "provider", "model", "merge_request_iid", "merge_request_id", "iid",
+  "project_id", "projectId", "ref", "ref_name", "sha", "command", "initialPrompt", "prompt",
+];
+
+function hint(input: Fields) {
+  for (const key of [...hintKeys, ...Object.keys(input)]) {
+    if (key.startsWith("_") || /^(limit|per_?page|page|offset|since_?hours|timeoutMs|timeout)$/i.test(key)) continue;
+    const value = input[key];
+    if (typeof value === "number") return (/iid$/i.test(key) ? "#" : "") + value;
+    if (typeof value !== "string" || !value.trim()) continue;
+    const clean = value.trim().replace(/\s+/g, " ");
+    const parts = clean.split(/[/\\]/).filter(Boolean);
+    if (/^(file_?)?path$/i.test(key) && clean.length > 44 && parts.length > 2) return "…/" + parts.slice(-2).join("/");
+    return clip(clean, 48);
   }
 }
 
-function extractParamRows(input: Record<string, unknown>): {
-  rows: ToolParamRow[];
-  rawJson?: string;
-} {
-  const entries = Object.entries(input).filter(([, v]) => v !== undefined && v !== null && v !== "");
-  if (entries.length === 0) return { rows: [] };
-  const rows: ToolParamRow[] = [];
-  let hasComplex = false;
-  for (const [key, val] of entries) {
-    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
-      const str = String(val);
-      if (str.includes("\n") || str.length > 140) {
-        hasComplex = true;
-      } else {
-        rows.push({ key, value: str });
-      }
-    } else if (Array.isArray(val) && val.every((x) => typeof x === "string" || typeof x === "number")) {
-      const joined = val.join(", ");
-      if (joined.length <= 120) rows.push({ key, value: joined });
-      else hasComplex = true;
-    } else {
-      hasComplex = true;
-    }
-  }
-  if (hasComplex || rows.length > 8) {
-    try {
-      return { rows: rows.slice(0, 6), rawJson: JSON.stringify(input, null, 2) };
-    } catch {
-      return { rows };
-    }
-  }
-  return { rows };
+function parameters({ input, mcp, detail }: Context) {
+  const { _toolName, ...args } = input;
+  const params = mcp?.params ?? args;
+  const entries = Object.entries(params).filter(([, v]) => v != null && v !== "");
+  const rows = entries.flatMap(([key, v]) => {
+    const value = Array.isArray(v) && v.every(x => ["number", "string"].includes(typeof x))
+      ? v.join(", ") : typeof v !== "object" ? String(v) : "";
+    return value && value.length <= 140 && !value.includes("\n") ? [{ key, value }] : [];
+  });
+  const complex = entries.length > rows.length || rows.length > 8;
+  const result = detail.output ?? detail.result;
+  return { paramRows: complex ? rows.slice(0, 6) : rows,
+    rawInputJson: complex ? JSON.stringify(params, null, 2) : undefined,
+    output: outputText(result) ?? (result != null && result !== "" ? JSON.stringify(result, null, 2) : undefined) };
 }
 
-function normalizeStatus(status: string): NormalizedToolCall["status"] {
-  if (isActiveStatus(status)) return "running";
-  const lower = status.trim().toLowerCase();
-  if (lower === "failed" || lower === "error") return "failed";
-  if (lower === "canceled" || lower === "cancelled") return "canceled";
-  return "completed";
+function other(c: Context): Summary {
+  const { name, key, title, input, alias, mcp } = c;
+  const base = parameters(c);
+  if (mcp) return { ...base, category: "mcp", verb: "MCP · " + mcp.server, target: mcp.tool, subpath: hint(mcp.params) };
+  if (key === "update_steps" || alias === "updatetodos" || key === "updatetodos") {
+    const items = records(input.todos ?? input.steps);
+    const done = items.filter(x => /^(done|completed)$/i.test(str(x.status) ?? "")).length;
+    const active = items.find(x => /^(in_progress|running)$/i.test(str(x.status) ?? "")) ?? items[0];
+    const lead = str(active?.title, active?.content);
+    const tag = done ? `${done}/${items.length}` : count(items.length, "item");
+    return { ...base, category: "other", verb: key === "update_steps" ? "Steps" : "Todos",
+      target: lead ? `${lead} (${tag})` : tag || title.replace(/^update todos:\s*/i, "") || name };
+  }
+  const label = (!key || key === "other") ? str(title, input._toolName) : undefined;
+  const match = label?.match(/^([a-z][\w -]{1,18}):\s+(.+)$/i);
+  return { ...base, category: "other", verb: match?.[1] ?? "Tool",
+    target: str(match?.[2], label, name) ?? "tool", subpath: label ? undefined : hint(input) };
 }
 
-function formatMcpName(rawName: string): { server: string; tool: string } {
-  if (rawName.startsWith("mcp__")) {
-    const parts = rawName.slice(5).split("__").filter(Boolean);
-    return {
-      server: parts[0] ?? "mcp",
-      tool: parts.slice(1).join(" / ") || parts[0] || rawName,
-    };
-  }
-  if (rawName.startsWith("mcp_")) {
-    const rest = rawName.slice(4);
-    const sep = rest.indexOf("_");
-    if (sep > 0) {
-      return { server: rest.slice(0, sep), tool: rest.slice(sep + 1) };
-    }
-  }
-  return { server: "mcp", tool: rawName };
+// Use the same rules for collapsed trail summaries and expanded cards.
+type Rule = { kind: ToolCategory; describe: (c: Context) => Summary };
+const rules: Record<string, Rule> = {
+  shell: { kind: "shell", describe: shell },
+  read: { kind: "read", describe: read },
+  edit: { kind: "edit", describe: c => describeEdit(fileEdit(c, false)) },
+  write: { kind: "write", describe: c => describeEdit(fileEdit(c, true)) },
+  search: { kind: "search", describe: search },
+  fetch: { kind: "fetch", describe: fetchSummary },
+  sub_agent: { kind: "task", describe: task },
+  worktree_setup: { kind: "worktree", describe: worktree },
+  plan: { kind: "plan", describe: plan },
+  plain_text: { kind: "status", describe: plainText },
+};
+const aliases = new Map(Object.entries({
+  bash: "shell", run_command: "shell", exec: "shell", exec_command: "shell", git: "shell",
+  read_file: "read", edit_file: "edit", write_file: "write", grep: "search", glob: "search",
+  search_web: "search", web_search: "search", web_fetch: "fetch", task: "sub_agent",
+  subagent: "sub_agent", invoke_subagent: "sub_agent", createplan: "plan",
+}));
+
+function resolveRule({ data, type, key, alias, title, mcp }: Context): Rule {
+  if (key === "agent_message" || data.agentMessage) return { kind: "task", describe: notification };
+  if (Object.hasOwn(rules, type)) return rules[type]!;
+  if (mcp) return { kind: "mcp", describe: other };
+  const titled = key === "other" && (/^task:/i.test(title) ? "task" : /^create plan\b/i.test(title) && "plan");
+  const name = titled || (key === "other" && alias) || key;
+  const family = aliases.get(name) ?? name;
+  return Object.hasOwn(rules, family) ? rules[family]! : { kind: "other", describe: other };
 }
 
-const DOT_MCP_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*\.[a-zA-Z0-9_.-]+$/;
-const FILE_EXTENSION_PATTERN =
-  /\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|go|rs|sh|yml|yaml|toml|sql|css|html|txt)$/i;
-const COLON_MCP_TITLE_PATTERN = /^([a-zA-Z0-9._-]+):\s+([a-zA-Z0-9._:/-]+)$/;
-const NON_MCP_TITLE_PREFIXES = new Set(["watching", "task", "fetch", "search", "reflect"]);
-
-interface ResolvedMcpTool {
-  server: string;
-  tool: string;
-  params?: Record<string, unknown>;
-}
-
-function resolveMcpToolIdentity(input: {
-  rawName: string;
-  lowerName: string;
-  detailType: string;
-  inputRec?: Record<string, unknown>;
-  metaTitle?: string;
-}): ResolvedMcpTool | null {
-  const { rawName, lowerName, detailType, inputRec, metaTitle } = input;
-  if (lowerName.startsWith("mcp__") || lowerName.startsWith("mcp_")) {
-    const { server, tool } = formatMcpName(rawName);
-    return { server, tool, params: inputRec };
-  }
-
-  // Cursor ACP wraps MCP tool calls as kind="other" with { providerIdentifier, toolName, args }.
-  const providerId = asString(inputRec?.providerIdentifier);
-  const mcpToolName = asString(inputRec?.toolName);
-  if (providerId && mcpToolName) {
-    const wrappedArgs = asRecord(inputRec?.args);
-    let params = wrappedArgs;
-    if (!params && inputRec) {
-      const rest = Object.fromEntries(
-        Object.entries(inputRec).filter(
-          ([key]) => key !== "providerIdentifier" && key !== "toolName" && key !== "args",
-        ),
-      );
-      if (Object.keys(rest).length > 0) params = rest;
-    }
-    return { server: providerId, tool: mcpToolName, params };
-  }
-
-  // Dot-namespaced MCP tools (e.g. Antigravity's `paseo.create_agent`).
-  if (
-    (detailType === "unknown" || detailType === "") &&
-    DOT_MCP_NAME_PATTERN.test(rawName) &&
-    !FILE_EXTENSION_PATTERN.test(rawName)
-  ) {
-    const dot = rawName.indexOf(".");
-    return {
-      server: rawName.slice(0, dot),
-      tool: rawName.slice(dot + 1),
-      params: inputRec,
-    };
-  }
-
-  // Pending/permission Cursor ACP MCP calls before rawInput arrives carry `metadata.title: "<server>: <tool>"`.
-  if (lowerName === "other" && metaTitle) {
-    const match = COLON_MCP_TITLE_PATTERN.exec(metaTitle);
-    if (match && !NON_MCP_TITLE_PREFIXES.has(match[1]!.toLowerCase())) {
-      return { server: match[1]!, tool: match[2]!, params: inputRec };
-    }
-  }
-
-  return null;
-}
-
-const COMPACT_ARG_HINT_KEYS = [
-  "file_path",
-  "filePath",
-  "path",
-  "query",
-  "search",
-  "pattern",
-  "url",
-  "title",
-  "name",
-  "id",
-  "agentId",
-  "agent_id",
-  "provider",
-  "model",
-  "merge_request_iid",
-  "merge_request_id",
-  "iid",
-  "project_id",
-  "projectId",
-  "ref",
-  "ref_name",
-  "sha",
-  "command",
-  "initialPrompt",
-  "prompt",
-] as const;
-
-function formatCompactHintValue(key: string, value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const cleaned = value.replace(/\s+/g, " ").trim();
-    if (!cleaned) return undefined;
-    if ((key === "file_path" || key === "filePath" || key === "path") && cleaned.includes("/")) {
-      const segments = cleaned.split("/").filter(Boolean);
-      if (cleaned.length > 44 && segments.length > 2) {
-        return `…/${segments.slice(-2).join("/")}`;
-      }
-    }
-    return cleaned.length > 48 ? `${cleaned.slice(0, 47)}…` : cleaned;
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return key.toLowerCase().endsWith("iid") ? `#${value}` : String(value);
-  }
-  return undefined;
-}
-
-const IGNORED_FALLBACK_HINT_KEYS = new Set([
-  "limit",
-  "per_page",
-  "perPage",
-  "page",
-  "offset",
-  "sinceHours",
-  "since_hours",
-  "timeout",
-  "timeoutMs",
-]);
-
-function extractCompactArgHint(params?: Record<string, unknown>): string | undefined {
-  if (!params) return undefined;
-  for (const key of COMPACT_ARG_HINT_KEYS) {
-    const formatted = formatCompactHintValue(key, params[key]);
-    if (formatted) return formatted;
-  }
-  for (const [key, value] of Object.entries(params)) {
-    if (key.startsWith("_") || IGNORED_FALLBACK_HINT_KEYS.has(key)) continue;
-    const formatted = formatCompactHintValue(key, value);
-    if (formatted) return formatted;
-  }
-  return undefined;
-}
-
-function splitTitledOther(metaTitle: string): { verb: string; target: string } {
-  const match = /^([A-Za-z][A-Za-z0-9 _-]{1,18}):\s+(.+)$/.exec(metaTitle);
-  if (match) {
-    return { verb: match[1]!.trim(), target: match[2]!.trim() };
-  }
-  return { verb: "Tool", target: metaTitle };
-}
-
-function summarizeChecklistEntries(
-  items: unknown[],
-): { activeTitle?: string; summary: string } | undefined {
-  const normalized = items
-    .map((entry) => asRecord(entry))
-    .filter((entry): entry is Record<string, unknown> => Boolean(entry));
-  if (normalized.length === 0) return undefined;
-  let completed = 0;
-  let activeTitle: string | undefined;
-  let firstTitle: string | undefined;
-  for (const item of normalized) {
-    const status = asString(item.status)?.toLowerCase();
-    const title = asString(item.title) ?? asString(item.content);
-    if (!firstTitle && title) firstTitle = title;
-    if (status === "completed" || status === "done") completed += 1;
-    else if (!activeTitle && (status === "in_progress" || status === "running") && title) {
-      activeTitle = title;
-    }
-  }
-  const lead = activeTitle ?? firstTitle;
-  const countTag = completed > 0 ? `${completed}/${normalized.length}` : `${normalized.length} items`;
-  return {
-    activeTitle: lead,
-    summary: lead ? `${lead} (${countTag})` : countTag,
-  };
-}
-
-function isCursorTaskTool(lowerName: string, inputToolName?: string, metaTitle?: string): boolean {
-  return (
-    inputToolName === "task" ||
-    (lowerName === "other" && Boolean(metaTitle && /^task:\s*/i.test(metaTitle)))
-  );
-}
-
-function isCursorPlanTool(lowerName: string, inputToolName?: string, metaTitle?: string): boolean {
-  return (
-    inputToolName === "createplan" ||
-    (lowerName === "other" && Boolean(metaTitle && /^create plan(?::|\s|$)/i.test(metaTitle)))
-  );
+function duration(detail: Fields) {
+  return number(detail.durationMs) || (number(detail.durationSeconds) ?? 0) * 1000 || undefined;
 }
 
 export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall {
-  const rawName = (data.name || "").trim();
-  const lowerName = rawName.toLowerCase();
-  const detail = asRecord(data.detail) ?? {};
-  const detailType = typeof detail.type === "string" ? detail.type.toLowerCase() : "";
-  const status = normalizeStatus(data.status);
-  const error = asString(data.error) ?? undefined;
-  const durationMs = typeof detail.durationMs === "number" ? detail.durationMs : undefined;
-  const metaTitle = asString(asRecord(data.metadata)?.title)?.trim();
-  const rawInputRec =
-    asRecord(detail.input) ?? asRecord(detail.arguments) ?? asRecord(detail.args);
-  const inputToolName = asString(rawInputRec?._toolName)?.toLowerCase();
-
-  // Subagent notification card (rendered ungrouped outside Activity Group)
-  if (lowerName === "agent_message" || Boolean(data.agentMessage)) {
-    const msg = asRecord(data.agentMessage);
-    const event = asString(msg?.event) ?? "finished";
-    const sender = asRecord(msg?.sender);
-    const senderTitle = asString(sender?.title) ?? asString(sender?.id);
-    const rawText = asString(detail.text) ?? "";
-    const match = /<agent-response>\s*([\s\S]*?)\s*<\/agent-response>/i.exec(rawText);
-    const body = (match?.[1] ?? rawText).trim();
-    const firstLine = body
-      .split("\n")
-      .map((l) => l.trim())
-      .find(Boolean);
-    const title = senderTitle || firstLine || "Subagent notification";
-    const eventLabel =
-      event === "finished"
-        ? "Finished"
-        : event === "errored"
-          ? "Errored"
-          : event === "permission-required"
-            ? "Needs permission"
-            : event;
-    return {
-      category: "task",
-      verb: "Agent",
-      target: title,
-      status,
-      error,
-      agentNotification: {
-        title,
-        eventLabel,
-        body,
-        failed: event === "errored" || status === "failed",
-      },
-      hasExpandableBody: body.length > 0,
-    };
-  }
-
-  // Shell / Git
-  if (
-    detailType === "shell" ||
-    lowerName === "bash" ||
-    lowerName === "shell" ||
-    lowerName === "run_command"
-  ) {
-    const inputRec = asRecord(detail.input) ?? asRecord(detail.arguments) ?? {};
-    const command =
-      asString(detail.command) ??
-      asString(inputRec.command) ??
-      asString(inputRec.CommandLine) ??
-      "";
-    const { display, cdHint } = formatShellDisplayCommand(command);
-    const isGit = /^\s*git(?:\.exe)?(?:\s|$)/i.test(display) || lowerName === "git";
-    const cmdLines = display
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const firstLine = cmdLines[0] ?? (isGit ? "git" : "command");
-    const rawOutput = asString(detail.output) ?? extractTextFromOutput(detail.output);
-    const parsedOutput = parseShellOutputEnvelope(rawOutput);
-    const output = parsedOutput.output;
-    const exitCode =
-      typeof detail.exitCode === "number"
-        ? detail.exitCode
-        : parsedOutput.exitCode !== undefined
-          ? parsedOutput.exitCode
-          : detail.exitCode === null
-            ? null
-            : undefined;
-    const shellDurationMs = durationMs ?? parsedOutput.durationMs;
-    const commandExtraLines = cmdLines.length > 1 ? cmdLines.length - 1 : 0;
-    const hasExpandableBody = Boolean(
-      output?.trim() ||
-        parsedOutput.truncatedFilePath ||
-        error ||
-        commandExtraLines > 0 ||
-        firstLine.length > 64 ||
-        Boolean(cdHint) ||
-        status === "failed" ||
-        status === "running",
-    );
-    const positiveOutcome =
-      status === "completed" ? detectPositiveShellOutcome(command, output, exitCode) : undefined;
-    return {
-      category: isGit ? "git" : "shell",
-      verb: isGit ? "Git" : "Shell",
-      target: `$ ${firstLine}`,
-      subpath: cdHint,
-      status,
-      durationMs: shellDurationMs,
-      positiveOutcome,
-      command,
-      commandExtraLines,
-      cwd: asString(detail.cwd),
-      exitCode,
-      truncatedFilePath: parsedOutput.truncatedFilePath,
-      output,
-      error,
-      language: "bash",
-      hasExpandableBody,
-    };
-  }
-
-  // Read
-  if (detailType === "read" || lowerName === "read" || lowerName === "read_file") {
-    const inputRec = asRecord(detail.input) ?? {};
-    const filePath =
-      asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path) ?? "";
-    const { basename, subpath } = filePath ? splitPathForDisplay(filePath) : { basename: "file" };
-    const offset = typeof detail.offset === "number" ? detail.offset : undefined;
-    const limit = typeof detail.limit === "number" ? detail.limit : undefined;
-    const lineRangeLabel =
-      offset !== undefined && limit !== undefined
-        ? `L${offset}–${offset + Math.max(limit - 1, 0)}`
-        : offset !== undefined
-          ? `L${offset}+`
-          : undefined;
-    const code = asString(detail.content) ?? extractTextFromOutput(detail.output);
-    return {
-      category: "read",
-      verb: "Read",
-      target: basename,
-      subpath,
-      status,
-      durationMs,
-      filePath: filePath || undefined,
-      lineRangeLabel,
-      startLine: offset ?? 1,
-      code,
-      language: languageFromPath(filePath),
-      error,
-      hasExpandableBody: Boolean(code || error),
-    };
-  }
-
-  // Edit (handles Edit, Create when oldString is absent, and Delete when newString is empty)
-  if (detailType === "edit" || lowerName === "edit" || lowerName === "edit_file") {
-    const inputRec = asRecord(detail.input) ?? {};
-    const filePath =
-      asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path) ?? "";
-    const { basename, subpath } = filePath ? splitPathForDisplay(filePath) : { basename: "file" };
-    const rawUnified = asString(detail.unifiedDiff) ?? asString(detail.diff);
-    const oldStr = asString(detail.oldString);
-    const newStr = asString(detail.newString);
-
-    // Antigravity ACP emits newly created files as `type: "edit"` with no `oldString`.
-    if (!rawUnified && !oldStr && newStr) {
-      const lineCount = countNonEmptyLines(newStr);
-      return {
-        category: "write",
-        verb: "Create",
-        target: basename,
-        subpath,
-        status,
-        durationMs,
-        filePath: filePath || undefined,
-        code: newStr,
-        startLine: 1,
-        isNewFile: true,
-        fileBadge: lineCount > 0 ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}` : "new",
-        language: languageFromPath(filePath),
-        error,
-        hasExpandableBody: Boolean(newStr || error),
-      };
-    }
-
-    const isDelete = !rawUnified && Boolean(oldStr) && !newStr && detail.newString === "";
-    const computed = rawUnified
-      ? parseUnifiedDiffToStructured(rawUnified)
-      : oldStr !== undefined || newStr !== undefined
-        ? computeLineDiff(oldStr ?? "", newStr ?? "")
-        : undefined;
-    return {
-      category: "edit",
-      verb: isDelete ? "Delete" : "Edit",
-      target: basename,
-      subpath,
-      status,
-      durationMs,
-      filePath: filePath || undefined,
-      diff: computed?.unifiedText || undefined,
-      diffLines: computed && computed.lines.length > 0 ? computed.lines : undefined,
-      diffAdded: computed?.added,
-      diffRemoved: computed?.removed,
-      language: languageFromPath(filePath),
-      error,
-      hasExpandableBody: Boolean(computed?.unifiedText || error),
-    };
-  }
-
-  // Write
-  if (detailType === "write" || lowerName === "write" || lowerName === "write_file") {
-    const inputRec = asRecord(detail.input) ?? {};
-    const filePath =
-      asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path) ?? "";
-    const { basename, subpath } = filePath ? splitPathForDisplay(filePath) : { basename: "file" };
-    const code = asString(detail.content) ?? asString(inputRec.content);
-    const lineCount = code ? countNonEmptyLines(code) : 0;
-    const isOverwrite = inputRec.Overwrite === true;
-    const isNewFile = !isOverwrite;
-    return {
-      category: "write",
-      verb: isOverwrite ? "Write" : "Create",
-      target: basename,
-      subpath,
-      status,
-      durationMs,
-      filePath: filePath || undefined,
-      code,
-      startLine: 1,
-      isNewFile,
-      fileBadge:
-        lineCount > 0
-          ? isNewFile
-            ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}`
-            : `${lineCount} ${lineCount === 1 ? "line" : "lines"}`
-          : isNewFile
-            ? "new"
-            : undefined,
-      language: languageFromPath(filePath),
-      error,
-      hasExpandableBody: Boolean(code || error),
-    };
-  }
-
-  // Search (grep / glob / web_search / search)
-  if (
-    detailType === "search" ||
-    lowerName === "grep" ||
-    lowerName === "glob" ||
-    lowerName === "search" ||
-    lowerName === "search_web"
-  ) {
-    const toolName = asString(detail.toolName)?.toLowerCase() ?? lowerName;
-    const verb =
-      toolName === "grep"
-        ? "Grep"
-        : toolName === "glob"
-          ? "Glob"
-          : toolName === "web_search" || toolName === "search_web"
-            ? "Web"
-            : "Search";
-    const query = asString(detail.query) ?? asString(asRecord(detail.input)?.query) ?? "";
-    const filePaths = Array.isArray(detail.filePaths)
-      ? detail.filePaths.filter((p): p is string => typeof p === "string")
-      : undefined;
-    const webResults = Array.isArray(detail.webResults)
-      ? detail.webResults.flatMap((entry): WebResultItem[] => {
-          const rec = asRecord(entry);
-          const title = asString(rec?.title);
-          const url = asString(rec?.url);
-          return title && url ? [{ title, url }] : [];
-        })
-      : undefined;
-    const numFiles = typeof detail.numFiles === "number" ? detail.numFiles : filePaths?.length;
-    const numMatches = typeof detail.numMatches === "number" ? detail.numMatches : undefined;
-    const countParts: string[] = [];
-    if (typeof numFiles === "number" && numFiles > 0) {
-      countParts.push(`${numFiles} ${numFiles === 1 ? "file" : "files"}`);
-    }
-    if (typeof numMatches === "number" && numMatches > 0) {
-      countParts.push(`${numMatches} ${numMatches === 1 ? "match" : "matches"}`);
-    }
-    if (countParts.length === 0 && webResults && webResults.length > 0) {
-      countParts.push(`${webResults.length} results`);
-    }
-    const output = asString(detail.content) ?? extractTextFromOutput(detail.output);
-    return {
-      category: "search",
-      verb,
-      target: query || rawName || "Search",
-      status,
-      durationMs:
-        durationMs ??
-        (typeof detail.durationSeconds === "number" ? detail.durationSeconds * 1000 : undefined),
-      searchFiles: filePaths,
-      webResults,
-      searchCountLabel: countParts.length > 0 ? countParts.join(" · ") : undefined,
-      output,
-      error,
-      hasExpandableBody: Boolean(
-        output?.trim() || (filePaths && filePaths.length > 0) || (webResults && webResults.length > 0) || error,
-      ),
-    };
-  }
-
-  // Fetch
-  if (detailType === "fetch" || lowerName === "fetch" || lowerName === "web_fetch") {
-    const url = asString(detail.url) ?? asString(asRecord(detail.input)?.url) ?? "";
-    const code = typeof detail.code === "number" ? detail.code : undefined;
-    const codeText = asString(detail.codeText);
-    const httpStatusLabel = code ? (codeText ? `${code} ${codeText}` : String(code)) : undefined;
-    const output = asString(detail.result) ?? extractTextFromOutput(detail.output);
-    return {
-      category: "fetch",
-      verb: "Fetch",
-      target: url ? summarizeUrl(url) : "URL",
-      status,
-      durationMs,
-      url: url || undefined,
-      httpStatusLabel,
-      output,
-      error,
-      hasExpandableBody: Boolean(output?.trim() || url || error),
-    };
-  }
-
-  // Subagent
-  if (
-    detailType === "sub_agent" ||
-    lowerName === "task" ||
-    lowerName === "invoke_subagent" ||
-    isCursorTaskTool(lowerName, inputToolName, metaTitle)
-  ) {
-    const inputRec = rawInputRec ?? {};
-    const outputRec = asRecord(detail.output);
-    const subAgentType =
-      asString(detail.subAgentType) ??
-      asString(inputRec.subagentType) ??
-      asString(inputRec.subAgentType) ??
-      asString(inputRec.TypeName);
-    const metaTaskDescription =
-      metaTitle && /^task:\s*/i.test(metaTitle)
-        ? metaTitle.replace(/^task:\s*/i, "").trim() || undefined
-        : undefined;
-    const description =
-      asString(detail.description) ??
-      asString(inputRec.description) ??
-      metaTaskDescription ??
-      asString(inputRec.Role) ??
-      asString(inputRec.Prompt) ??
-      asString(inputRec.prompt);
-    const actions = Array.isArray(detail.actions)
-      ? detail.actions.flatMap((entry): SubagentActionItem[] => {
-          const rec = asRecord(entry);
-          const toolName = asString(rec?.toolName);
-          if (!toolName) return [];
-          return [{ toolName, summary: asString(rec?.summary) }];
-        })
-      : undefined;
-    const promptBody = asString(inputRec.prompt) ?? asString(inputRec.Prompt);
-    const output =
-      asString(detail.log) ??
-      extractTextFromOutput(detail.output) ??
-      (promptBody && promptBody !== description ? promptBody : undefined);
-    const subagentDurationMs =
-      durationMs ??
-      (typeof outputRec?.durationMs === "number" ? outputRec.durationMs : undefined);
-    const target = description || subAgentType || "Subagent";
-    return {
-      category: "task",
-      verb: subAgentType && subAgentType !== target ? `Agent · ${subAgentType}` : "Agent",
-      target,
-      status,
-      durationMs: subagentDurationMs,
-      subagentDescription: description,
-      subagentActions: actions,
-      output,
-      error,
-      hasExpandableBody: Boolean(output?.trim() || (actions && actions.length > 0) || error),
-    };
-  }
-
-  // Worktree setup
-  if (detailType === "worktree_setup") {
-    const branch = asString(detail.branchName) ?? "worktree";
-    const commands = Array.isArray(detail.commands)
-      ? detail.commands.flatMap((entry): WorktreeCommandItem[] => {
-          const rec = asRecord(entry);
-          const cmd = asString(rec?.command);
-          if (!cmd) return [];
-          return [
-            {
-              command: cmd,
-              status: asString(rec?.status) ?? "completed",
-              exitCode: typeof rec?.exitCode === "number" ? rec.exitCode : null,
-              log: asString(rec?.log),
-              durationMs: typeof rec?.durationMs === "number" ? rec.durationMs : undefined,
-            },
-          ];
-        })
-      : undefined;
-    const output = asString(detail.log);
-    return {
-      category: "worktree",
-      verb: "Setup",
-      target: branch,
-      status,
-      worktreeBranch: branch,
-      worktreeCommands: commands,
-      output,
-      error,
-      hasExpandableBody: Boolean(output?.trim() || (commands && commands.length > 0) || error),
-    };
-  }
-
-  // Plan
-  if (detailType === "plan" || isCursorPlanTool(lowerName, inputToolName, metaTitle)) {
-    const text = asString(detail.text) ?? asString(rawInputRec?.plan) ?? "";
-    const metaPlanName =
-      metaTitle && /^create plan:\s*/i.test(metaTitle)
-        ? metaTitle.replace(/^create plan:\s*/i, "").trim() || undefined
-        : undefined;
-    const firstLine =
-      asString(rawInputRec?.name) ??
-      metaPlanName ??
-      (text
-        .split("\n")
-        .map((l) => l.replace(/^#+\s*/, "").trim())
-        .find(Boolean) ??
-        "Execution plan");
-    return {
-      category: "plan",
-      verb: "Plan",
-      target: firstLine,
-      status,
-      output: text,
-      error,
-      hasExpandableBody: Boolean(text.trim() || error),
-    };
-  }
-
-  // Plain text status (codex_retry, antigravity_quota_wait, mobile_steps, etc.)
-  if (detailType === "plain_text") {
-    const label = asString(detail.label);
-    const text = asString(detail.text) ?? "";
-    const firstLine = text
-      .split("\n")
-      .map((l) => l.trim())
-      .find(Boolean);
-    return {
-      category: "status",
-      verb: label || "Status",
-      target: firstLine || rawName || "Status update",
-      status,
-      output: text && text !== firstLine ? text : undefined,
-      error,
-      hasExpandableBody: Boolean((text && text !== firstLine) || error),
-    };
-  }
-
-  // MCP or generic unknown tool
-  const rawOutput = detail.output ?? detail.result;
-  let output = extractTextFromOutput(rawOutput);
-  if (!output && rawOutput !== undefined && rawOutput !== null && rawOutput !== "") {
-    try {
-      output = JSON.stringify(rawOutput, null, 2);
-    } catch {
-      output = String(rawOutput);
-    }
-  }
-
-  const resolvedMcp = resolveMcpToolIdentity({
-    rawName,
-    lowerName,
-    detailType,
-    inputRec: rawInputRec,
-    metaTitle,
-  });
-  if (resolvedMcp) {
-    const { rows: paramRows, rawJson: rawInputJson } = resolvedMcp.params
-      ? extractParamRows(resolvedMcp.params)
-      : { rows: [] };
-    const hint = extractCompactArgHint(resolvedMcp.params);
-    return {
-      category: "mcp",
-      verb: `MCP · ${resolvedMcp.server}`,
-      target: resolvedMcp.tool,
-      subpath: hint,
-      status,
-      durationMs,
-      paramRows: paramRows.length > 0 ? paramRows : undefined,
-      rawInputJson,
-      output,
-      error,
-      hasExpandableBody: Boolean(
-        paramRows.length > 0 || rawInputJson || output?.trim() || error,
-      ),
-    };
-  }
-
-  const displayInputRec =
-    rawInputRec && "_toolName" in rawInputRec
-      ? Object.fromEntries(Object.entries(rawInputRec).filter(([key]) => key !== "_toolName"))
-      : rawInputRec;
-  const { rows: paramRows, rawJson: rawInputJson } =
-    displayInputRec && Object.keys(displayInputRec).length > 0
-      ? extractParamRows(displayInputRec)
-      : { rows: [] };
-
-  // Checklist / progress tools (Cursor `updateTodos`, Antigravity `update_steps`)
-  if (inputToolName === "updatetodos" || lowerName === "update_steps") {
-    const checklist = Array.isArray(displayInputRec?.todos)
-      ? summarizeChecklistEntries(displayInputRec.todos)
-      : Array.isArray(displayInputRec?.steps)
-        ? summarizeChecklistEntries(displayInputRec.steps)
-        : undefined;
-    const strippedMeta = metaTitle?.replace(/^update todos:\s*/i, "").trim();
-    return {
-      category: "other",
-      verb: lowerName === "update_steps" ? "Steps" : "Todos",
-      target: checklist?.summary || strippedMeta || rawName || "Todos",
-      status,
-      durationMs,
-      paramRows: paramRows.length > 0 ? paramRows : undefined,
-      rawInputJson,
-      output,
-      error,
-      hasExpandableBody: Boolean(paramRows.length > 0 || rawInputJson || output?.trim() || error),
-    };
-  }
-
-  let verb = "Tool";
-  let target = rawName || "tool";
-  if ((lowerName === "other" || !rawName) && metaTitle) {
-    const split = splitTitledOther(metaTitle);
-    verb = split.verb;
-    target = split.target;
-  } else if ((lowerName === "other" || !rawName) && inputToolName) {
-    target = asString(rawInputRec?._toolName) ?? inputToolName;
-  }
-  const otherHint =
-    verb === "Tool" && target === rawName ? extractCompactArgHint(displayInputRec) : undefined;
-
-  return {
-    category: "other",
-    verb,
-    target,
-    subpath: otherHint,
-    status,
-    durationMs,
-    paramRows: paramRows.length > 0 ? paramRows : undefined,
-    rawInputJson,
-    output,
-    error,
-    hasExpandableBody: Boolean(paramRows.length > 0 || rawInputJson || output?.trim() || error),
-  };
+  const c = context(data);
+  const tool = resolveRule(c).describe(c);
+  const error = str(data.error);
+  const canDiagnose = c.status === "failed" || !!tool.exitCode || !!tool.agentNotification?.failed;
+  const hasExpandableBody = Boolean(error || canDiagnose || tool.output || tool.code || tool.diff ||
+    tool.agentNotification?.body || tool.searchFiles?.length || tool.webResults?.length || tool.url ||
+    tool.subagentActions?.length || tool.worktreeCommands?.length || tool.paramRows?.length || tool.rawInputJson ||
+    tool.truncatedFilePath || tool.commandExtraLines || (tool.command &&
+      (tool.subpath || tool.command.length > 64 || c.status === "running")));
+  return { ...tool, error, status: c.status, durationMs: duration(c.detail) ?? tool.durationMs,
+    canDiagnose, hasExpandableBody };
 }
 
-export function classifyEntryToolKind(entry: StepTrailEntry): string {
-  if (entry.kind === "lumen-reasoning") return "reasoning";
-  const rawName = typeof entry.data.name === "string" ? entry.data.name.trim() : "";
-  const name = rawName.toLowerCase();
-  const detail = asRecord(entry.data.detail);
-  const detailType = typeof detail?.type === "string" ? detail.type.toLowerCase() : "";
-  const input = asRecord(detail?.input) ?? asRecord(detail?.arguments) ?? asRecord(detail?.args);
-  const inputToolName = asString(input?._toolName)?.toLowerCase();
-  const metaTitle = asString(asRecord(entry.data.metadata)?.title)?.trim();
-  const command = asString(detail?.command) ?? asString(input?.command) ?? "";
-  if (detailType === "shell" || name === "bash" || name === "shell" || name === "run_command") {
-    const { display } = formatShellDisplayCommand(command);
-    return /^\s*git(?:\.exe)?(?:\s|$)/i.test(display) ? "git" : "shell";
-  }
-  if (detailType === "read" || name === "read" || name === "read_file") return "read";
-  if (detailType === "edit" || name === "edit" || name === "edit_file") return "edit";
-  if (detailType === "write" || name === "write" || name === "write_file") return "write";
-  if (detailType === "search" || name === "grep" || name === "glob" || name === "search_web") {
-    return "search";
-  }
-  if (detailType === "fetch" || name === "fetch" || name === "web_fetch") return "fetch";
-  if (
-    detailType === "sub_agent" ||
-    name === "task" ||
-    name === "invoke_subagent" ||
-    isCursorTaskTool(name, inputToolName, metaTitle)
-  ) {
-    return "task";
-  }
-  if (detailType === "worktree_setup") return "worktree";
-  if (detailType === "plan" || isCursorPlanTool(name, inputToolName, metaTitle)) return "plan";
-  if (
-    resolveMcpToolIdentity({
-      rawName,
-      lowerName: name,
-      detailType,
-      inputRec: input,
-      metaTitle,
-    })
-  ) {
-    return "mcp";
-  }
-  return detailType || name || "tool";
+export function toolPayload(data: Fields): LiveToolCallPayload {
+  return { name: str(data.name) ?? "", status: str(data.status) ?? "completed",
+    detail: record(data.detail), metadata: record(data.metadata), agentMessage: record(data.agentMessage),
+    error: str(data.error) };
 }
 
-export function summarizeTrailEntry(entry: StepTrailEntry): StepTrailEntrySummary {
+export function summarizeTrailEntry(entry: StepTrailEntry): StepTrailEntrySummary & { edit?: FileEdit } {
+  const { id, sourceId, data } = entry;
   if (entry.kind === "lumen-reasoning") {
-    const phase = typeof entry.data.phase === "string" ? entry.data.phase : undefined;
-    return {
-      id: entry.id,
-      sourceId: entry.sourceId,
-      kind: "lumen-reasoning",
-      toolKind: "reasoning",
-      status: phase === "streaming" ? "running" : "completed",
-    };
+    return { id, sourceId, kind: entry.kind, toolKind: "reasoning",
+      status: data.phase === "streaming" ? "running" : "completed" };
   }
-  const status = typeof entry.data.status === "string" ? entry.data.status : "completed";
-  return {
-    id: entry.id,
-    sourceId: entry.sourceId,
-    kind: "lumen-tool-call",
-    toolKind: classifyEntryToolKind(entry),
-    status,
-  };
+  const c = context(toolPayload(data));
+  const { kind } = resolveRule(c);
+  const git = kind === "shell" && isGit(c, formatShellDisplayCommand(shellCommand(c)).display);
+  const changed = (kind === "edit" || kind === "write") && c.filePath && c.status !== "failed" && c.status !== "canceled";
+  return { id, sourceId, kind: "lumen-tool-call", toolKind: git ? "git" : kind, status: c.status,
+    edit: changed ? fileEdit(c, kind === "write") : undefined };
 }
 
-export function buildStepTrailPresentation(input: {
-  entries: readonly StepTrailEntrySummary[];
-  actor: string;
-  isTail: boolean;
-  agentRunning: boolean;
-  seed: string;
-}): StepTrailPresentation {
-  const { entries, actor, isTail, agentRunning, seed } = input;
+export function groupFileEdits(entries: readonly ReturnType<typeof summarizeTrailEntry>[]) {
+  const files = new Map<string, FileEdit[]>();
+  for (const { edit } of entries) {
+    if (!edit) continue;
+    const changes = files.get(edit.filePath) ?? [];
+    changes.push(edit);
+    files.set(edit.filePath, changes);
+  }
+  return files;
+}
+
+function netEdit(edits: FileEdit[]): FileEdit {
+  const first = edits[0]!, last = edits.at(-1)!;
+  if (edits.length === 1) return first;
+  // Collapse only proven snapshot chains. Independent replacement snippets
+  // belong to different parts of the file and must retain their own hunks.
+  const continuous = edits.every((edit, i) => {
+    if (!edit.snapshot) return false;
+    if (!i) return true;
+    const previous = edits[i - 1]!;
+    return edit.write || (edit.created && previous.deleted) ||
+      (edit.before !== undefined && previous.after === edit.before);
+  });
+  if (continuous && last.after !== undefined && (first.created || first.before !== undefined || first.write)) {
+    const before = first.created ? "" : first.before;
+    return { ...last, before, patch: undefined, created: first.created && !last.deleted,
+      write: before === undefined && !last.deleted };
+  }
+  // A full replacement supersedes any earlier hunks without a known baseline.
+  const replacement = edits.findLastIndex(edit => edit.write && edit.after !== undefined);
+  if (replacement > 0) return netEdit(edits.slice(replacement));
+  const chunks = edits.map(edit => {
+    if (edit.patch) return edit.patch;
+    const before = edit.created ? "" : edit.before;
+    if (before === undefined || edit.after === undefined) return;
+    return computeLineDiff(before, edit.after).unifiedText;
+  });
+  return { ...last, created: false, write: false, patch: chunks.filter(Boolean).join("\n") || undefined };
+}
+
+export function buildTrailFileChanges(files: ReturnType<typeof groupFileEdits>) {
+  return Array.from(files, ([filePath, edits]) => {
+    const summary = describeEdit(netEdit(edits));
+    return { ...summary, filePath, basename: summary.target, kind: summary.verb.toLowerCase(), editCount: edits.length };
+  });
+}
+
+export function buildStepTrailPresentation({ entries, actor, isTail, agentRunning, seed }: {
+  entries: readonly StepTrailEntrySummary[]; actor: string; isTail: boolean; agentRunning: boolean; seed: string;
+}) {
   const count = entries.length;
-  const hasReasoning = entries.some((entry) => entry.kind === "lumen-reasoning");
-  const unit: StepTrailPresentation["unit"] = hasReasoning
-    ? count === 1
-      ? "step"
-      : "steps"
-    : count === 1
-      ? "tool call"
-      : "tool calls";
-
-  let runningCount = 0;
-  let canceledCount = 0;
-
-  for (const entry of entries) {
-    if (agentRunning && isActiveStatus(entry.status)) runningCount += 1;
-    else if (entry.status === "canceled") canceledCount += 1;
-  }
-
-  const tailActive = isTail && agentRunning;
-  const statuses: StepTrailStatusBadge[] = [];
-  if (runningCount > 0) statuses.push({ kind: "running", count: runningCount });
-  else if (tailActive) statuses.push({ kind: "thinking", count: 1 });
-  // Intermediate tool failures are intentionally quiet (self-healed inside the trail).
-  if (canceledCount > 0) statuses.push({ kind: "canceled", count: canceledCount });
-
-  let headline = `${actor} 的行动记录`;
-  let foundRunning = false;
-  if (agentRunning) {
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i]!;
-      if (!isActiveStatus(entry.status)) continue;
-      const action = normalizeToolActionKind(entry.toolKind);
-      headline = pickPersonaActionLine(actor, action, `${seed}:${i}`);
-      foundRunning = true;
-      break;
-    }
-  }
-  if (!foundRunning && tailActive) {
-    headline = pickPersonaActionLine(actor, "thinking", `${seed}:${count}`);
-  }
-
-  const isActive = runningCount > 0 || tailActive;
-  const mascotMode = isGeminiActor(actor)
-    ? isActive
-      ? "gemini-active"
-      : "gemini-idle"
-    : "default";
-
-  return {
-    count,
-    unit,
-    headline,
-    statuses,
-    isActive,
-    mascotMode,
-  };
+  const unit = (entries.some(e => e.kind === "lumen-reasoning") ? "step" : "tool call") + (count === 1 ? "" : "s");
+  const running = agentRunning ? entries.filter(e => e.status === "running").length : 0;
+  const canceled = entries.filter(e => e.status === "canceled").length;
+  const isActive = running > 0 || (agentRunning && isTail);
+  const statuses = [];
+  if (running) statuses.push({ kind: "running", count: running });
+  else if (isActive) statuses.push({ kind: "thinking", count: 1 });
+  if (canceled) statuses.push({ kind: "canceled", count: canceled });
+  const index = running ? entries.findLastIndex(e => e.status === "running") : count;
+  const action = running ? normalizeToolActionKind(entries[index]!.toolKind) : "thinking";
+  const headline = isActive ? pickPersonaActionLine(actor, action, `${seed}:${index}`) : `${actor} 的行动记录`;
+  const mascotMode = isGeminiActor(actor) ? isActive ? "gemini-active" : "gemini-idle" : "default";
+  return { count, unit, headline, statuses, isActive, mascotMode } as const;
 }
 
-export function extractReasoningPreview(text: string): {
-  excerpt: string;
-  paragraphs: string[];
-} {
-  const paragraphs = text
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-  const firstRaw = paragraphs[0] ?? "";
-  const cleaned = firstRaw
-    .replace(/^#+\s*/, "")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-  const excerpt = cleaned.length > 96 ? `${cleaned.slice(0, 95)}…` : cleaned;
-  return { excerpt, paragraphs };
+export function extractReasoningPreview(text: string) {
+  const paragraphs = text.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  const clean = (paragraphs[0] ?? "").replace(/^#+\s*/, "").replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1").replace(/\s+/g, " ").trim();
+  return { excerpt: clip(clean, 96), paragraphs };
 }
 
-/**
- * Aggregates all file edits, creations, writes, and deletions inside a StepTrail
- * into one review-ready entry per touched file. When a file has multiple full-text
- * edits (`v0 -> v1 -> v2`), computes the clean net diff (`v0 -> v2`).
- */
-export function buildTrailFileChanges(entries: readonly StepTrailEntry[]): TrailFileChange[] {
-  interface Accumulator {
-    filePath: string;
-    editCount: number;
-    wasCreated: boolean;
-    wasDeleted: boolean;
-    firstOldText?: string;
-    hasFirstOld: boolean;
-    lastNewText?: string;
-    unifiedChunks: string[];
-  }
-
-  const byPath = new Map<string, Accumulator>();
-
-  for (const entry of entries) {
-    if (entry.kind !== "lumen-tool-call") continue;
-    const rawName = typeof entry.data.name === "string" ? entry.data.name.trim().toLowerCase() : "";
-    const detail = asRecord(entry.data.detail) ?? {};
-    const detailType = typeof detail.type === "string" ? detail.type.toLowerCase() : "";
-    const isEdit = detailType === "edit" || rawName === "edit" || rawName === "edit_file";
-    const isWrite = detailType === "write" || rawName === "write" || rawName === "write_file";
-    if (!isEdit && !isWrite) continue;
-
-    const status = normalizeStatus(typeof entry.data.status === "string" ? entry.data.status : "completed");
-    if (status === "failed" || status === "canceled") continue;
-
-    const inputRec = asRecord(detail.input) ?? {};
-    const filePath =
-      asString(detail.filePath) ?? asString(inputRec.filePath) ?? asString(inputRec.path);
-    if (!filePath) continue;
-
-    let acc = byPath.get(filePath);
-    if (!acc) {
-      acc = {
-        filePath,
-        editCount: 0,
-        wasCreated: false,
-        wasDeleted: false,
-        hasFirstOld: false,
-        unifiedChunks: [],
-      };
-      byPath.set(filePath, acc);
-    }
-    acc.editCount += 1;
-
-    if (isWrite) {
-      const content = asString(detail.content) ?? asString(inputRec.content);
-      const isOverwrite = inputRec.Overwrite === true;
-      if (acc.editCount === 1 && !isOverwrite) {
-        acc.wasCreated = true;
-      }
-      if (content !== undefined) {
-        acc.lastNewText = content;
-        acc.wasDeleted = false;
-      }
-      continue;
-    }
-
-    const rawUnified = asString(detail.unifiedDiff) ?? asString(detail.diff);
-    const oldStr = asString(detail.oldString);
-    const newStr = asString(detail.newString);
-
-    if (!rawUnified && !oldStr && newStr) {
-      if (acc.editCount === 1) acc.wasCreated = true;
-      acc.lastNewText = newStr;
-      acc.wasDeleted = false;
-      continue;
-    }
-
-    if (!rawUnified && oldStr && detail.newString === "") {
-      if (!acc.hasFirstOld) {
-        acc.firstOldText = oldStr;
-        acc.hasFirstOld = true;
-      }
-      acc.lastNewText = "";
-      acc.wasDeleted = true;
-      continue;
-    }
-
-    if (oldStr !== undefined || newStr !== undefined) {
-      if (!acc.hasFirstOld && oldStr !== undefined) {
-        acc.firstOldText = oldStr;
-        acc.hasFirstOld = true;
-      }
-      if (newStr !== undefined) {
-        acc.lastNewText = newStr;
-        acc.wasDeleted = false;
-      }
-    }
-    if (rawUnified) {
-      acc.unifiedChunks.push(rawUnified);
+export function computeStepTrailTiming(entries: readonly StepTrailEntry[], endedAt?: number) {
+  let start = Infinity, end = number(endedAt) ?? 0, sum = 0;
+  for (const { data, timestamp } of entries) {
+    const detail = record(data.detail) ?? {};
+    const shell = str(detail.type)?.toLowerCase() === "shell";
+    const ms = duration(detail) ?? (shell ? parseShellOutputEnvelope(str(detail.output)).durationMs : 0) ?? 0;
+    sum += ms;
+    if (timestamp > 0 && Number.isFinite(timestamp)) {
+      start = Math.min(timestamp, start);
+      end = Math.max(end, timestamp + ms);
     }
   }
-
-  const results: TrailFileChange[] = [];
-  for (const acc of byPath.values()) {
-    const { basename, subpath } = splitPathForDisplay(acc.filePath);
-    const language = languageFromPath(acc.filePath);
-
-    if (acc.wasCreated && !acc.wasDeleted && acc.lastNewText !== undefined) {
-      const lineCount = countNonEmptyLines(acc.lastNewText);
-      results.push({
-        filePath: acc.filePath,
-        basename,
-        subpath,
-        kind: "create",
-        editCount: acc.editCount,
-        language,
-        isNewFile: true,
-        fileBadge: lineCount > 0 ? `new · ${lineCount} ${lineCount === 1 ? "line" : "lines"}` : "new",
-        code: acc.lastNewText,
-      });
-      continue;
-    }
-
-    if (acc.hasFirstOld && acc.lastNewText !== undefined) {
-      const computed = computeLineDiff(acc.firstOldText ?? "", acc.lastNewText);
-      results.push({
-        filePath: acc.filePath,
-        basename,
-        subpath,
-        kind: acc.wasDeleted ? "delete" : "edit",
-        editCount: acc.editCount,
-        language,
-        diff: computed.unifiedText || undefined,
-        diffLines: computed.lines.length > 0 ? computed.lines : undefined,
-        diffAdded: computed.added,
-        diffRemoved: computed.removed,
-      });
-      continue;
-    }
-
-    if (acc.unifiedChunks.length > 0) {
-      const combined = acc.unifiedChunks.join("\n");
-      const parsed = parseUnifiedDiffToStructured(combined);
-      results.push({
-        filePath: acc.filePath,
-        basename,
-        subpath,
-        kind: "edit",
-        editCount: acc.editCount,
-        language,
-        diff: parsed.unifiedText,
-        diffLines: parsed.lines.length > 0 ? parsed.lines : undefined,
-        diffAdded: parsed.added,
-        diffRemoved: parsed.removed,
-      });
-      continue;
-    }
-
-    if (acc.lastNewText !== undefined) {
-      const lineCount = countNonEmptyLines(acc.lastNewText);
-      results.push({
-        filePath: acc.filePath,
-        basename,
-        subpath,
-        kind: "write",
-        editCount: acc.editCount,
-        language,
-        fileBadge: lineCount > 0 ? `${lineCount} ${lineCount === 1 ? "line" : "lines"}` : undefined,
-        code: acc.lastNewText,
-      });
-    }
-  }
-
-  return results;
+  const total = Math.max(sum, end - start);
+  return { startedAtMs: Number.isFinite(start) ? start : undefined, durationMs: total >= 1000 ? total : undefined };
 }
 
-const NOTABLE_DURATION_MS = 3000;
-
-/**
- * Only surfaces notable durations (>= 3s) on individual tool rows so trivial
- * millisecond timings don't add visual clutter.
- */
-export function formatDuration(ms?: number): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < NOTABLE_DURATION_MS) {
-    return undefined;
-  }
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+export function formatDuration(ms?: number, trail = false) {
+  if (ms == null || !Number.isFinite(ms) || ms < (trail ? 1000 : 3000)) return;
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return (trail && ms >= 10000 ? seconds : (ms / 1000).toFixed(1)) + "s";
+  return Math.floor(seconds / 60) + "m" + (seconds % 60 ? ` ${seconds % 60}s` : "");
 }
 
-export interface StepTrailTiming {
-  startedAtMs?: number;
-  durationMs?: number;
-}
-
-/**
- * Computes overall wall-clock / tool elapsed timing for a StepTrail group.
- * Uses earliest entry timestamp to exact sealed `endedAt` (when provided by projection)
- * or latest finish timestamp, falling back to summed `detail.durationMs`.
- */
-export function computeStepTrailTiming(
-  entries: readonly StepTrailEntry[],
-  endedAt?: number,
-): StepTrailTiming {
-  let minStart = Infinity;
-  let maxEnd = 0;
-  let sumToolDurationMs = 0;
-
-  for (const entry of entries) {
-    const detail = asRecord(entry.data.detail);
-    const shellFallbackDur =
-      asString(detail?.type)?.toLowerCase() === "shell"
-        ? (parseShellOutputEnvelope(asString(detail?.output)).durationMs ?? 0)
-        : 0;
-    const dur =
-      typeof detail?.durationMs === "number" && Number.isFinite(detail.durationMs) && detail.durationMs > 0
-        ? detail.durationMs
-        : typeof detail?.durationSeconds === "number" &&
-            Number.isFinite(detail.durationSeconds) &&
-            detail.durationSeconds > 0
-          ? detail.durationSeconds * 1000
-          : shellFallbackDur;
-    sumToolDurationMs += dur;
-
-    const ts = typeof entry.timestamp === "number" && Number.isFinite(entry.timestamp) && entry.timestamp > 0
-      ? entry.timestamp
-      : 0;
-    if (ts > 0) {
-      if (ts < minStart) minStart = ts;
-      const end = ts + dur;
-      if (end > maxEnd) maxEnd = end;
-    }
-  }
-
-  if (typeof endedAt === "number" && Number.isFinite(endedAt) && endedAt > maxEnd) {
-    maxEnd = endedAt;
-  }
-
-  const startedAtMs = minStart !== Infinity ? minStart : undefined;
-  const wallSpan = startedAtMs !== undefined && maxEnd >= startedAtMs ? maxEnd - startedAtMs : 0;
-  const total = Math.max(wallSpan, sumToolDurationMs);
-  return {
-    startedAtMs,
-    durationMs: total >= 1000 ? total : undefined,
-  };
-}
-
-/** Formats StepTrail overall elapsed duration cleanly (`4.2s`, `28s`, `1m 14s`). */
-export function formatStepTrailDuration(ms?: number): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 1000) {
-    return undefined;
-  }
-  const sec = ms / 1000;
-  if (sec < 10) return `${sec.toFixed(1)}s`;
-  if (sec < 60) return `${Math.round(sec)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
-}
+export const formatStepTrailDuration = (ms?: number) => formatDuration(ms, true);

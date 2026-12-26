@@ -1,0 +1,31 @@
+.btw-panel, .btw-selection {
+  color: var(--paseo-foreground);
+  background: var(--paseo-surface, Canvas);
+  display: flex;
+  gap: 8px;
+}
+.btw-panel { flex-direction: column; padding: 16px; }
+.btw-selection {
+  position: fixed;
+  z-index: 1001;
+  padding: 4px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.btw-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.btw-panel header strong { margin-right: auto; }
+.btw-panel textarea { resize: vertical; min-height: 3rem; flex-shrink: 0; font: inherit; }
+.btw-history { overflow: auto; min-height: 4rem; overscroll-behavior: contain; }
+.btw-history:empty { display: none; }
+.btw-turn { display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+.btw-turn + .btw-turn { margin-top: 16px; }
+.btw-turn strong, .btw-panel blockquote { white-space: pre-wrap; }
+.btw-turn small, .btw-panel blockquote { color: var(--paseo-foreground-muted, inherit); }
+.btw-panel blockquote {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--paseo-border);
+  max-height: 5rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

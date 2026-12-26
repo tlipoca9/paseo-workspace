@@ -10,45 +10,16 @@ export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
 export const subagentGuardSettingsSchema = z.object({
   enabled: z.boolean().default(true),
-  /**
-   * Maximum total agent hierarchy levels including the root agent.
-   * Example: 3 = Level 1 (root) -> Level 2 (subagent) -> Level 3 (nested subagent).
-   * Level 3 agents cannot spawn Level 4 subagents.
-   */
   maxLevels: z.number().int().min(1).max(10).default(3),
-  /**
-   * Apply a launch wrapper to Paseo-spawned Codex `app-server` processes that passes
-   * `--disable multi_agent --disable multi_agent_v2 -c agents.enabled=false`.
-   */
   wrapCodex: z.boolean().default(true),
-  /**
-   * Block native harness browser tools inside Paseo (Antigravity `browser_subagent` /
-   * `open_browser_url` / etc., Codex native browser features via launch wrap) and instruct
-   * agents to use Paseo's built-in `browser_*` tools for all web/browser operations.
-   */
   blockAntigravityBrowserSubagent: z.boolean().default(true),
-  /**
-   * Append `Agent` and `Task` to Claude Code's `providerOptions.disallowedTools`.
-   */
   disableClaudeNativeSubagents: z.boolean().default(true),
-  /**
-   * Default `thinkingOptionId` automatically applied to spawned subagents when the caller
-   * omits `settings.thinkingOptionId` and the target model supports that option.
-   * Empty string disables automatic defaulting.
-   */
   defaultSubagentThinking: z.string().default("medium"),
 });
 
 export type SubagentGuardConfig = z.infer<typeof subagentGuardSettingsSchema>;
 
-export const SUBAGENT_GUARD_DEFAULTS: SubagentGuardConfig = {
-  enabled: true,
-  maxLevels: 3,
-  wrapCodex: true,
-  blockAntigravityBrowserSubagent: true,
-  disableClaudeNativeSubagents: true,
-  defaultSubagentThinking: "medium",
-};
+export const SUBAGENT_GUARD_DEFAULTS = subagentGuardSettingsSchema.parse({});
 
 export const subagentGuardSettingsDefinition = defineSettings({
   id: "subagent-guard",
@@ -57,52 +28,33 @@ export const subagentGuardSettingsDefinition = defineSettings({
   schema: subagentGuardSettingsSchema,
 });
 
-export type ParentLabelsLookup = (
-  agentId: string,
-) => Promise<Readonly<Record<string, unknown>> | null | undefined>;
+type Labels = Readonly<Record<string, unknown>> | null | undefined;
+export type ParentLabelsLookup = (agentId: string) => Promise<Labels>;
 
-export function getParentAgentId(
-  labels: Readonly<Record<string, unknown>> | null | undefined,
-): string | null {
-  const raw = labels?.[PARENT_AGENT_ID_LABEL];
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : null;
+export function nonBlank(value: unknown): string | null {
+  return typeof value === "string" ? value.trim() || null : null;
 }
 
-/**
- * Computes 0-based nesting depth for an agent from its `paseo.parent-agent-id` chain:
- * - 0 = root agent (Level 1)
- * - 1 = direct child subagent (Level 2)
- * - 2 = nested grandchild subagent (Level 3)
- * - 3 = 4th-level subagent (Level 4, rejected when maxLevels === 3)
- */
+export function getParentAgentId(labels: Labels): string | null {
+  return nonBlank(labels?.[PARENT_AGENT_ID_LABEL]);
+}
+
+// Depth counts edges from the root. Missing ancestors still count as a hop.
 export async function resolveAgentNestingDepth(
-  agentId: string,
-  labels: Readonly<Record<string, unknown>> | null | undefined,
-  lookupParentLabels: ParentLabelsLookup,
-  maxHops = 16,
+  agentId: string, labels: Labels, lookupParentLabels: ParentLabelsLookup, maxHops = 16,
 ): Promise<number> {
-  const visited = new Set<string>([agentId]);
-  let currentParentId = getParentAgentId(labels);
+  const visited = new Set([agentId]);
+  let parent = getParentAgentId(labels);
   let depth = 0;
-
-  while (currentParentId && depth < maxHops) {
-    if (visited.has(currentParentId)) {
-      break;
-    }
-    visited.add(currentParentId);
-    depth += 1;
-
-    let parentLabels: Readonly<Record<string, unknown>> | null | undefined;
+  while (parent && depth < maxHops && !visited.has(parent)) {
+    visited.add(parent);
+    depth++;
     try {
-      parentLabels = await lookupParentLabels(currentParentId);
+      parent = getParentAgentId(await lookupParentLabels(parent));
     } catch {
       break;
     }
-    currentParentId = getParentAgentId(parentLabels);
   }
-
   return depth;
 }
 
@@ -134,61 +86,25 @@ export function formatProviderModel(provider: string, model: string | null | und
   return normalizedModel ? `${normalizedProvider}/${normalizedModel}` : normalizedProvider;
 }
 
-export function normalizeShownModels(
-  shownModels: readonly string[] | null | undefined,
-): string[] {
-  if (!shownModels || shownModels.length === 0) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const raw of shownModels) {
-    const trimmed = raw.trim();
-    if (!trimmed || seen.has(trimmed)) {
-      continue;
-    }
-    seen.add(trimmed);
-    result.push(trimmed);
-  }
-  return result;
+export function normalizeShownModels(models?: readonly string[] | null): string[] {
+  return [...new Set(models?.map(model => model.trim()).filter(Boolean))];
 }
 
 export function isModelInShownModels(
-  shownModels: readonly string[] | null | undefined,
-  modelId: string | null | undefined,
+  models: readonly string[] | null | undefined, modelId: string | null | undefined,
 ): boolean {
-  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
-  if (!trimmed) {
-    return false;
-  }
-  const normalized = normalizeShownModels(shownModels);
-  if (normalized.length === 0) {
-    return false;
-  }
-  const lower = trimmed.toLowerCase();
-  return normalized.some((entry) => entry === trimmed || entry.toLowerCase() === lower);
+  const id = nonBlank(modelId)?.toLowerCase();
+  return !!id && !!models?.some(model => model.trim().toLowerCase() === id);
 }
 
 export function matchesParentModel(
   parent: ParentAgentModelSpec | null | undefined,
-  requestedProvider: string,
-  requestedModel: string | null | undefined,
+  provider: string,
+  model: string | null | undefined,
 ): boolean {
-  if (!parent) {
-    return false;
-  }
-  const parentProvider = parent.provider.trim();
-  const parentModel =
-    typeof parent.model === "string" && parent.model.trim().length > 0
-      ? parent.model.trim()
-      : null;
-  const targetProvider = requestedProvider.trim();
-  const targetModel =
-    typeof requestedModel === "string" && requestedModel.trim().length > 0
-      ? requestedModel.trim()
-      : null;
-
-  return targetProvider === parentProvider && (parentModel === null || targetModel === parentModel);
+  if (!parent || parent.provider.trim() !== provider.trim()) return false;
+  const inherited = nonBlank(parent.model);
+  return inherited === null || inherited === nonBlank(model);
 }
 
 export class SubagentModelNotAllowedError extends Error {
@@ -261,30 +177,16 @@ export function evaluateSessionOpen(
   depth: number,
   codexWrapPath: string | null,
 ): SessionOpenEvaluation | null {
-  if (!config.enabled) {
-    return null;
-  }
-
-  const parentAgentId = getParentAgentId(request.labels);
-
-  // Never interfere with unparented background helper workers (e.g. observational-memory).
-  if (request.background && !parentAgentId) {
-    return null;
-  }
-
+  const parent = getParentAgentId(request.labels);
+  if (!config.enabled || (request.background && !parent)) return null;
   const level = depth + 1;
-
-  // Hard cap on new subagent creation (applies even if `background: true` is passed to prevent bypass).
-  if (request.reason === "create" && parentAgentId && level > config.maxLevels) {
+  // Apply the creation cap before skipping non-interactive and background work.
+  if (request.reason === "create" && parent && level > config.maxLevels) {
     throw new SubagentDepthLimitError(depth, config.maxLevels);
   }
+  if (request.purpose !== "interactive") return null;
 
-  // Only inject interactive guard env and launch wrap on interactive sessions.
-  if (request.purpose !== "interactive") {
-    return null;
-  }
-
-  const nextEnv: Record<string, string> = {
+  const env = {
     ...request.env,
     PASEO_SUBAGENT_GUARD: "1",
     PASEO_SUBAGENT_DEPTH: String(depth),
@@ -293,45 +195,45 @@ export function evaluateSessionOpen(
     PASEO_SUBAGENT_PROVIDER: request.provider,
     PASEO_SUBAGENT_GUARD_BLOCK_BROWSER: config.blockAntigravityBrowserSubagent ? "1" : "0",
   };
-
-  const shouldWrapCodex =
-    config.wrapCodex && request.provider === "codex" && !request.wrap && Boolean(codexWrapPath);
-
-  const nextResult: PluginHookResult<"agent.open.before"> = {
-    ...request,
-    env: nextEnv,
-    ...(shouldWrapCodex && codexWrapPath ? { wrap: [codexWrapPath] as const } : {}),
-  };
-
+  const wrap = config.wrapCodex && request.provider === "codex" && !request.wrap && codexWrapPath;
   return {
-    result: nextResult,
-    appliedCodexWrap: shouldWrapCodex,
+    result: { ...request, env, ...(wrap ? { wrap: [wrap] as const } : {}) },
+    appliedCodexWrap: !!wrap,
     depth,
     level,
   };
 }
 
-const CLAUDE_NATIVE_SUBAGENT_TOOLS = ["Agent", "Task"] as const;
-
 export interface ThinkingOptionLike {
   readonly id: string;
 }
 
-/**
- * Resolves the configured default subagent thinking option against the target model's
- * supported `thinkingOptions`. Returns `null` if disabled or unsupported by the model so
- * agent creation never fails validation on non-thinking or custom models.
- */
 export function resolveDefaultSubagentThinkingOption(
   options: readonly ThinkingOptionLike[] | null | undefined,
   preferred: string | null | undefined,
 ): string | null {
-  const target = typeof preferred === "string" ? preferred.trim().toLowerCase() : "";
-  if (!target || !options || options.length === 0) {
-    return null;
-  }
-  const match = options.find((opt) => opt.id.trim().toLowerCase() === target);
-  return match ? match.id : null;
+  const target = nonBlank(preferred)?.toLowerCase();
+  if (!target) return null;
+  return options?.find(opt => opt.id.trim().toLowerCase() === target)?.id ?? null;
+}
+
+function validateModel(
+  { parent, targetProvider }: SubagentModelPolicyContext,
+  provider: string, model?: string | null,
+) {
+  if (matchesParentModel(parent, provider, model)) return;
+  const disabled = targetProvider && !targetProvider.enabled;
+  const allowedModels = disabled ? [] : normalizeShownModels(targetProvider?.shownModels);
+  if (isModelInShownModels(allowedModels, model)) return;
+
+  throw new SubagentModelNotAllowedError({
+    reason: disabled ? "provider_disabled" : allowedModels.length ? "not_in_allowlist" : "empty_allowlist",
+    parentProvider: parent?.provider.trim() ?? null,
+    parentModel: nonBlank(parent?.model),
+    requestedProvider: provider.trim(),
+    requestedModel: nonBlank(model),
+    allowedModels,
+  });
 }
 
 export function evaluateAgentCreate(
@@ -340,114 +242,25 @@ export function evaluateAgentCreate(
   modelContext?: SubagentModelPolicyContext | null,
   resolvedDefaultThinking?: string | null,
 ): PluginHookResult<"agent.create.before"> {
-  if (!config.enabled) {
-    return;
+  if (!config.enabled) return;
+  const parent = getParentAgentId(request.labels);
+  let next = request.config;
+  if (parent && modelContext) validateModel(modelContext, next.provider, next.model);
+
+  const thinking = nonBlank(resolvedDefaultThinking);
+  if (parent && !nonBlank(next.thinkingOptionId) && thinking) {
+    next = { ...next, thinkingOptionId: thinking };
   }
 
-  const parentAgentId = getParentAgentId(request.labels);
-  if (parentAgentId && modelContext) {
-    const parent = modelContext.parent ?? null;
-    const requestedProvider = request.config.provider.trim();
-    const requestedModel =
-      typeof request.config.model === "string" && request.config.model.trim().length > 0
-        ? request.config.model.trim()
-        : null;
-
-    if (!matchesParentModel(parent, requestedProvider, requestedModel)) {
-      const targetProvider = modelContext.targetProvider ?? null;
-      const parentProvider = parent ? parent.provider.trim() : null;
-      const parentModel =
-        parent && typeof parent.model === "string" && parent.model.trim().length > 0
-          ? parent.model.trim()
-          : null;
-
-      if (targetProvider && !targetProvider.enabled) {
-        throw new SubagentModelNotAllowedError({
-          reason: "provider_disabled",
-          parentProvider,
-          parentModel,
-          requestedProvider,
-          requestedModel,
-          allowedModels: [],
-        });
-      }
-
-      const allowedModels = normalizeShownModels(targetProvider?.shownModels);
-      if (allowedModels.length === 0) {
-        throw new SubagentModelNotAllowedError({
-          reason: "empty_allowlist",
-          parentProvider,
-          parentModel,
-          requestedProvider,
-          requestedModel,
-          allowedModels,
-        });
-      }
-
-      if (!requestedModel || !isModelInShownModels(allowedModels, requestedModel)) {
-        throw new SubagentModelNotAllowedError({
-          reason: "not_in_allowlist",
-          parentProvider,
-          parentModel,
-          requestedProvider,
-          requestedModel,
-          allowedModels,
-        });
-      }
+  if (config.disableClaudeNativeSubagents && next.provider === "claude") {
+    const options = next.providerOptions && typeof next.providerOptions === "object"
+      ? next.providerOptions as Record<string, unknown> : {};
+    const disallowedTools = Array.isArray(options.disallowedTools)
+      ? options.disallowedTools.filter((item): item is string => typeof item === "string") : [];
+    for (const tool of ["Agent", "Task"]) {
+      if (!disallowedTools.includes(tool)) disallowedTools.push(tool);
     }
+    next = { ...next, providerOptions: { ...options, disallowedTools } };
   }
-
-  let nextConfig = request.config;
-  let mutated = false;
-
-  const hasExplicitThinking =
-    typeof request.config.thinkingOptionId === "string" &&
-    request.config.thinkingOptionId.trim().length > 0;
-  const fallbackThinking =
-    typeof resolvedDefaultThinking === "string" && resolvedDefaultThinking.trim().length > 0
-      ? resolvedDefaultThinking.trim()
-      : null;
-
-  if (parentAgentId && !hasExplicitThinking && fallbackThinking) {
-    nextConfig = {
-      ...nextConfig,
-      thinkingOptionId: fallbackThinking,
-    };
-    mutated = true;
-  }
-
-  if (config.disableClaudeNativeSubagents && nextConfig.provider === "claude") {
-    const existingOptions =
-      nextConfig.providerOptions && typeof nextConfig.providerOptions === "object"
-        ? (nextConfig.providerOptions as Record<string, unknown>)
-        : {};
-    const existingDisallowed = Array.isArray(existingOptions.disallowedTools)
-      ? existingOptions.disallowedTools.filter((item): item is string => typeof item === "string")
-      : [];
-
-    const mergedDisallowed = [...existingDisallowed];
-    for (const tool of CLAUDE_NATIVE_SUBAGENT_TOOLS) {
-      if (!mergedDisallowed.includes(tool)) {
-        mergedDisallowed.push(tool);
-      }
-    }
-
-    nextConfig = {
-      ...nextConfig,
-      providerOptions: {
-        ...existingOptions,
-        disallowedTools: mergedDisallowed,
-      },
-    };
-    mutated = true;
-  }
-
-  if (!mutated) {
-    return;
-  }
-
-  return {
-    ...request,
-    config: nextConfig,
-  };
+  if (next !== request.config) return { ...request, config: next };
 }

@@ -7,7 +7,7 @@ import {
   groupSubscriptionsByWorkspace,
   type FinishSubscriptionItem,
   type WatchedChildSummary,
-} from "./select.ts";
+} from "./callbacks.ts";
 
 function sub(
   overrides: Partial<FinishSubscriptionItem> &

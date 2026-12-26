@@ -1,678 +1,226 @@
-import React, { memo, useCallback, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { memo, useMemo, useRef, useState } from "react";
+import { Button, Icon, Tabs } from "@getpaseo/plugin/client/ui";
+import { useTrailAnimation } from "../animation-gate";
 import {
-  GEMINI_BLINK_CLOSED_URI,
-  GEMINI_BLINK_HALF_URI,
   GEMINI_BLINK_OPEN_URI,
+  GEMINI_BLINK_HALF_URI,
+  GEMINI_BLINK_CLOSED_URI,
   GEMINI_IDLE_STAR_URI,
-  isGeminiActor,
 } from "../mascot-assets";
-import { splitTrailingEllipsis } from "../persona-copy";
-import { holdRowBeforeExpand } from "../scroll-anchor";
 import {
   buildStepTrailPresentation,
+  computeStepTrailTiming,
   formatStepTrailDuration,
-  isActiveStatus,
+  groupFileEdits,
+  summarizeTrailEntry,
+  toolPayload,
   type StepTrailEntrySummary,
+  type StepTrailPayload,
 } from "../model";
-import type { LumenTokens } from "../theme";
-import { AnimatedEllipsis } from "./animated-ellipsis";
-import { useLumenAnimationActive } from "./use-lumen-animation-active";
+import { splitTrailingEllipsis } from "../persona-copy";
+import { holdRowBeforeExpand } from "../scroll-anchor";
+import { FileChangesView } from "./file-changes-view";
+import { ReasoningCard } from "./reasoning-card";
+import { ToolCard } from "./tool-card";
 
-const isWeb = Platform.OS === "web";
+type Presentation = ReturnType<typeof buildStepTrailPresentation>;
+const frames = [GEMINI_BLINK_OPEN_URI, GEMINI_BLINK_HALF_URI, GEMINI_BLINK_CLOSED_URI];
 
-export interface StepTrailCardProps {
-  entries: readonly StepTrailEntrySummary[];
-  actor: string;
-  isTail: boolean;
-  agentRunning: boolean;
-  seed: string;
-  tokens: LumenTokens;
-  /** Earliest entry timestamp (ms) for live ticking total elapsed while active. */
-  startedAtMs?: number;
-  /** Settled total elapsed duration (ms) across the trail. */
-  totalDurationMs?: number;
-  /** Number of unique modified files in this trail; enables the Steps | Files view switch. */
-  fileCount?: number;
-  renderEntry: (index: number) => React.ReactNode;
-  renderFilesView?: () => React.ReactNode;
-}
-
-const MascotBadge = memo(function MascotBadge({
-  mode,
-  isActive,
-  animating,
-  tokens,
-}: {
-  mode: "gemini-active" | "gemini-idle" | "default";
-  isActive: boolean;
-  animating: boolean;
-  tokens: LumenTokens;
-}) {
-  if (isWeb && mode === "gemini-active") {
+const MascotBadge = memo(function MascotBadge({ mode }: { mode: Presentation["mascotMode"] }) {
+  if (mode === "gemini-active") {
+    return (
+      <span className="lumen-mascot-active" aria-hidden>
+        {frames.map((uri, i) => (
+          <span
+            key={i}
+            className={`lumen-mascot-layer lumen-mascot-f${i + 1}`}
+            style={{ backgroundImage: `url("${uri}")` }}
+          />
+        ))}
+      </span>
+    );
+  }
+  if (mode === "gemini-idle") {
     return (
       <span
-        className="lumen-mascot-active"
-        data-lumen-animating={animating ? "true" : "false"}
-        aria-hidden="true"
-      >
-        <span
-          className="lumen-mascot-layer lumen-mascot-f1"
-          style={{ backgroundImage: `url("${GEMINI_BLINK_OPEN_URI}")` }}
-        />
-        <span
-          className="lumen-mascot-layer lumen-mascot-f2"
-          style={{ backgroundImage: `url("${GEMINI_BLINK_HALF_URI}")` }}
-        />
-        <span
-          className="lumen-mascot-layer lumen-mascot-f3"
-          style={{ backgroundImage: `url("${GEMINI_BLINK_CLOSED_URI}")` }}
-        />
-      </span>
-    );
-  }
-  if (isWeb && mode === "gemini-idle") {
-    return (
-      <span className="lumen-mascot-idle" aria-hidden="true">
-        <span
-          className="lumen-mascot-star"
-          style={{ backgroundImage: `url("${GEMINI_IDLE_STAR_URI}")` }}
-        />
-      </span>
-    );
-  }
-  return (
-    <View
-      style={{
-        width: 22,
-        height: 22,
-        borderRadius: 6,
-        backgroundColor: tokens.surface2,
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-    >
-      <Text
-        style={{
-          fontSize: 11,
-          fontWeight: "600",
-          fontFamily: tokens.fontMono,
-          color: isActive ? tokens.accent : tokens.foregroundMuted,
-        }}
-      >
-        ✦
-      </Text>
-    </View>
-  );
-});
-
-const TrailNode = memo(function TrailNode({
-  kind,
-  active,
-  animating,
-  failed,
-  isGemini,
-  tokens,
-}: {
-  kind: "lumen-tool-call" | "lumen-reasoning";
-  active: boolean;
-  animating: boolean;
-  failed: boolean;
-  isGemini: boolean;
-  tokens: LumenTokens;
-}) {
-  const starColor = isGemini ? tokens.starLavender : tokens.accent;
-
-  if (active) {
-    if (isWeb) {
-      return (
-        <span
-          className="lumen-node-active"
-          data-lumen-animating={animating ? "true" : "false"}
-          style={{
-            border: `1.5px solid ${starColor}`,
-            backgroundColor: tokens.surface1,
-            boxShadow: `0 0 0 3px ${tokens.accentBg}`,
-          }}
-        >
-          <span
-            style={{
-              width: 4.5,
-              height: 4.5,
-              borderRadius: 999,
-              backgroundColor: starColor,
-            }}
-          />
-        </span>
-      );
-    }
-    return (
-      <View
-        style={{
-          width: 12,
-          height: 12,
-          borderRadius: 999,
-          borderWidth: 1.5,
-          borderColor: starColor,
-          backgroundColor: tokens.surface1,
-        }}
+        aria-hidden
+        className="lumen-star"
+        style={{ backgroundImage: `url("${GEMINI_IDLE_STAR_URI}")` }}
       />
     );
   }
+  return (
+    <span aria-hidden className="lumen-star">
+      ✦
+    </span>
+  );
+});
 
-  // Intermediate failed steps stay calm and neutral on the rail (no red alarm noise)
-  if (failed) {
-    return (
-      <View
-        style={{
-          width: 14,
-          height: 14,
-          borderRadius: 999,
-          backgroundColor: tokens.surface2,
-          borderWidth: 1,
-          borderColor: tokens.borderSubtle,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <View
-          style={{
-            width: 4.5,
-            height: 4.5,
-            borderRadius: 999,
-            backgroundColor: tokens.foregroundSubtle,
-          }}
-        />
-      </View>
-    );
-  }
+function TrailNode({ entry, running }: { entry: StepTrailEntrySummary; running: boolean }) {
+  const active = running && entry.status === "running";
+  const rail = useRef<HTMLDivElement>(null);
+  useTrailAnimation(rail, active);
+  const quiet = entry.status === "failed" || entry.status === "canceled";
+  const reasoning = entry.kind === "lumen-reasoning";
+  const state = active ? "running" : quiet ? "quiet" : reasoning ? "reasoning" : "done";
+  return (
+    <div ref={rail} className="lumen-rail" aria-hidden>
+      <span className="lumen-node" data-state={state}>
+        {active || quiet ? "●" : reasoning ? "✦" : "✓"}
+      </span>
+    </div>
+  );
+}
 
-  // Reasoning node
-  if (kind === "lumen-reasoning") {
-    return (
-      <View
-        style={{
-          width: 15,
-          height: 15,
-          borderRadius: 999,
-          backgroundColor: tokens.accentBg,
-          borderWidth: 1,
-          borderColor: tokens.accentBorder,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
+function TrailHeading({ presentation, count }: { presentation: Presentation; count: string }) {
+  const { base, hasEllipsis } = splitTrailingEllipsis(presentation.headline);
+  return (
+    <>
+      <MascotBadge mode={presentation.mascotMode} />
+      <span
+        style={{ flex: 1, minWidth: 0, textAlign: "left", lineHeight: 1.4, whiteSpace: "normal" }}
       >
-        <Text
+        {base}
+        {hasEllipsis && (
+          <span className="lumen-ellipsis">
+            {" "}
+            <span>.</span>
+            <span>.</span>
+            <span>.</span>
+          </span>
+        )}
+        <small style={{ marginInlineStart: 8, color: "var(--paseo-foreground-muted)" }}>
+          {count}
+        </small>
+      </span>
+      {presentation.statuses.map(({ kind, count }) => (
+        <small
+          key={kind}
           style={{
-            fontSize: 8.5,
-            lineHeight: 10,
-            color: starColor,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            color: kind === "canceled" ? "var(--paseo-foreground-muted)" : "var(--paseo-accent)",
           }}
         >
-          ✦
-        </Text>
-      </View>
-    );
+          {kind !== "canceled" && <span className="lumen-dot-pulse" />}
+          {kind === "thinking" ? kind : `${count} ${kind}`}
+        </small>
+      ))}
+    </>
+  );
+}
+
+interface StepTrailProps {
+  agentId: string;
+  actor: string;
+  running: boolean;
+  cwd?: string;
+  data: StepTrailPayload;
+}
+
+export function StepTrailCard({ agentId, actor, running, cwd, data }: StepTrailProps) {
+  const [expanded, setExpanded] = useState(false);
+  const [view, setView] = useState<"steps" | "files">("steps");
+  const summary = useRef<HTMLButtonElement>(null);
+  const { entries, isTail, endedAt, groupKey } = data;
+  const summaries = useMemo(() => entries.map(summarizeTrailEntry), [entries]);
+  const files = useMemo(() => groupFileEdits(summaries), [summaries]);
+  const timing = useMemo(() => computeStepTrailTiming(entries, endedAt), [entries, endedAt]);
+  const presentation = buildStepTrailPresentation({
+    entries: summaries,
+    actor,
+    agentRunning: running,
+    isTail: isTail === true,
+    seed: entries[0]?.sourceId ?? groupKey,
+  });
+  useTrailAnimation(summary, presentation.isActive);
+  const duration = !presentation.isActive && formatStepTrailDuration(timing.durationMs);
+  const count = `${presentation.count} ${presentation.unit}` + (duration ? " · " + duration : "");
+  const canSwitch = entries.length >= 2 && files.size > 0;
+
+  function toggle() {
+    if (!expanded) holdRowBeforeExpand(summary.current);
+    setExpanded(!expanded);
   }
 
-  // Completed tool step: calm semantic node with crisp minimal check
+  function collapse() {
+    setExpanded(false);
+    summary.current?.scrollIntoView({ block: "nearest" });
+  }
+
   return (
-    <View
-      style={{
-        width: 14,
-        height: 14,
-        borderRadius: 999,
-        backgroundColor: tokens.successBg,
-        borderWidth: 1,
-        borderColor: tokens.borderSubtle,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <Text
+    <div data-testid="lumen-step-trail" style={{ marginBlock: 2, minWidth: 0 }}>
+      <button
+        ref={summary}
+        type="button"
+        className="paseo-btn"
+        data-testid="lumen-step-trail-summary"
+        aria-expanded={expanded}
+        aria-label={`${presentation.headline} · ${count}`}
+        onClick={toggle}
         style={{
-          fontSize: 8.5,
-          fontWeight: "700",
-          lineHeight: 10,
-          color: tokens.success,
+          display: "flex",
+          width: "100%",
+          gap: 8,
+          alignItems: "center",
+          paddingInline: 8,
+          height: "auto",
+          minHeight: 36,
+          fontSize: 13,
+          fontWeight: 500,
+          backgroundColor: presentation.isActive ? "var(--paseo-accent-tint)" : undefined,
         }}
       >
-        ✓
-      </Text>
-    </View>
-  );
-});
-
-export const StepTrailCard = memo(function StepTrailCard({
-  entries,
-  actor,
-  isTail,
-  agentRunning,
-  seed,
-  tokens,
-  totalDurationMs,
-  fileCount = 0,
-  renderEntry,
-  renderFilesView,
-}: StepTrailCardProps) {
-  const [expanded, setExpanded] = useState(false);
-  const [viewMode, setViewMode] = useState<"steps" | "files">("steps");
-  const rootRef = useRef<View>(null);
-  const canSwitchFiles = fileCount > 0 && entries.length >= 2 && Boolean(renderFilesView);
-  const activeView = canSwitchFiles ? viewMode : "steps";
-
-  const isGemini = isGeminiActor(actor);
-
-  const presentation = useMemo(
-    () =>
-      buildStepTrailPresentation({
-        entries,
-        actor,
-        isTail,
-        agentRunning,
-        seed,
-      }),
-    [entries, actor, isTail, agentRunning, seed],
-  );
-  const shouldAnimate = useLumenAnimationActive(rootRef, presentation.isActive);
-
-  // Duration is secondary metadata: never tick while active (prevents flicker and
-  // keeps the right slot dedicated to live running/thinking status).
-  const settledDurationLabel = presentation.isActive
-    ? undefined
-    : formatStepTrailDuration(totalDurationMs);
-
-  const handleToggle = useCallback(() => {
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        const el = rootRef.current as unknown;
-        const htmlEl = typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
-        holdRowBeforeExpand(htmlEl);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleCollapseFromBottom = useCallback(() => {
-    setExpanded(false);
-    const el = rootRef.current as unknown;
-    if (typeof HTMLElement !== "undefined" && el instanceof HTMLElement) {
-      el.scrollIntoView?.({ block: "nearest" });
-    }
-  }, []);
-
-  const headlineParts = useMemo(
-    () => splitTrailingEllipsis(presentation.headline),
-    [presentation.headline],
-  );
-
-  const countLabel = `${presentation.count} ${presentation.unit}`;
-  const hoverVars = useMemo(
-    () =>
-      isWeb
-        ? ({
-            "--lumen-hover": tokens.surface2,
-            "--lumen-hover-border": isGemini ? tokens.geminiBorderHover : tokens.borderHover,
-          } as Record<string, string>)
-        : undefined,
-    [tokens.surface2, tokens.geminiBorderHover, tokens.borderHover, isGemini],
-  );
-
-  const headlineStyle = useMemo(
-    () => ({
-      fontSize: tokens.fontSize.ui,
-      lineHeight: 18,
-      fontWeight: "500" as const,
-      fontFamily: tokens.fontUi,
-      color: presentation.isActive ? tokens.foreground : tokens.foregroundMuted,
-      flexShrink: 1,
-    }),
-    [tokens.fontSize.ui, tokens.fontUi, tokens.foreground, tokens.foregroundMuted, presentation.isActive],
-  );
-
-  const railBgStyle = useMemo(
-    () => ({ backgroundColor: tokens.border } as object),
-    [tokens.border],
-  );
-
-  return (
-    <View
-      ref={rootRef}
-      style={{ marginVertical: 2 }}
-      testID="lumen-step-trail"
-      {...(isWeb
-        ? ({
-            className: "lumen-contain",
-            dataSet: { lumenAnimating: shouldAnimate ? "true" : "false" },
-          } as object)
-        : {})}
-    >
-      {/* Light Inline Disclosure Line */}
-      <Pressable
-        onPress={handleToggle}
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
-        accessibilityLabel={`${presentation.headline} · ${countLabel}`}
-        testID="lumen-step-trail-summary"
-        style={[
-          {
-            borderWidth: 1,
-            borderColor: "transparent",
-            borderRadius: tokens.radius.control,
-            backgroundColor: presentation.isActive ? tokens.accentBg : "transparent",
-            paddingVertical: 5,
-            paddingHorizontal: 8,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            overflow: "hidden",
-          },
-          hoverVars as object,
-        ]}
-        {...(isWeb
-          ? ({
-              className: "lumen-summary",
-              dataSet: {
-                active: presentation.isActive ? "true" : "false",
-                expanded: expanded ? "true" : "false",
-              },
-            } as object)
-          : {})}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-          <MascotBadge
-            mode={presentation.mascotMode}
-            isActive={presentation.isActive}
-            animating={shouldAnimate}
-            tokens={tokens}
-          />
-          <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", flexShrink: 1, minWidth: 0 }}>
-              <Text style={headlineStyle}>{headlineParts.base}</Text>
-              {headlineParts.hasEllipsis ? (
-                <AnimatedEllipsis style={headlineStyle} active={shouldAnimate} />
-              ) : null}
-            </View>
-            <Text
-              style={{
-                fontSize: tokens.fontSize.xs,
-                lineHeight: 16,
-                fontWeight: "400",
-                fontFamily: tokens.fontUi,
-                color: tokens.foregroundSubtle,
-                flexShrink: 0,
-              }}
-            >
-              {countLabel}
-              {settledDurationLabel ? ` · ${settledDurationLabel}` : ""}
-            </Text>
-          </View>
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          {presentation.statuses.map((st) => {
-            const isMuted = st.kind === "canceled";
-            const isAnimated = st.kind === "running" || st.kind === "thinking";
-            const badgeColor = isMuted
-              ? tokens.foregroundMuted
-              : isGemini
-                ? tokens.starLavender
-                : tokens.accent;
-            const label = st.kind === "thinking" ? "thinking" : `${st.count} ${st.kind}`;
-            return (
-              <View
-                key={st.kind}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                }}
-              >
-                {isWeb && isAnimated ? (
-                  <span
-                    className="lumen-dot-pulse"
-                    data-lumen-animating={shouldAnimate ? "true" : "false"}
-                    style={{ backgroundColor: badgeColor }}
-                  />
-                ) : null}
-                <Text
-                  style={{
-                    fontSize: 11,
-                    lineHeight: 16,
-                    fontWeight: "600",
-                    fontFamily: tokens.fontUi,
-                    color: badgeColor,
-                  }}
-                >
-                  {label}
-                </Text>
-              </View>
-            );
-          })}
-          {isWeb ? (
-            <span
-              className="lumen-chevron"
-              data-open={expanded ? "true" : "false"}
-              style={{ color: tokens.foregroundMuted }}
-              aria-hidden="true"
+        <TrailHeading presentation={presentation} count={count} />
+        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={14} />
+      </button>
+      {expanded && (
+        <div style={{ padding: "6px 4px 2px 10px", minWidth: 0 }}>
+          {canSwitch && (
+            <Tabs<"steps" | "files">
+              value={view}
+              onValueChange={setView}
+              options={[
+                { value: "steps", label: `Steps (${entries.length})` },
+                { value: "files", label: `Files (${files.size})` },
+              ]}
             />
-          ) : (
-            <Text style={{ color: tokens.foregroundMuted, fontSize: 11 }}>
-              {expanded ? "▴" : "▾"}
-            </Text>
           )}
-        </View>
-      </Pressable>
-
-      {/* Lazy-mounted StepTrail Expanded Body — ZERO children mounted while collapsed */}
-      {expanded ? (
-        <View style={{ paddingLeft: 10, paddingTop: 4, paddingBottom: 2 }}>
-          <View
-            style={{
-              paddingTop: canSwitchFiles ? 4 : 6,
-              paddingBottom: 6,
-              paddingRight: 4,
-              paddingLeft: activeView === "files" ? 4 : 2,
-              gap: 6,
-            }}
-          >
-            {canSwitchFiles ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingLeft: activeView === "files" ? 0 : 4,
-                  paddingBottom: 2,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    padding: 2,
-                    borderRadius: 8,
-                    backgroundColor: tokens.surfaceRaised,
-                    borderWidth: 1,
-                    borderColor: tokens.borderSubtle,
-                    gap: 2,
-                  }}
-                >
-                  {(
-                    [
-                      { id: "steps" as const, label: `Steps (${entries.length})` },
-                      { id: "files" as const, label: `Files (${fileCount})` },
-                    ] as const
-                  ).map((tab) => {
-                    const selected = activeView === tab.id;
-                    return (
-                      <Pressable
-                        key={tab.id}
-                        onPress={() => setViewMode(tab.id)}
-                        accessibilityRole="tab"
-                        accessibilityState={{ selected }}
-                        style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 3,
-                          borderRadius: 6,
-                          backgroundColor: selected
-                            ? isGemini
-                              ? tokens.geminiSurface
-                              : tokens.accentBg
-                            : "transparent",
-                          borderWidth: selected ? 1 : 0,
-                          borderColor: selected
-                            ? isGemini
-                              ? tokens.geminiBorder
-                              : tokens.accentBorder
-                            : "transparent",
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            fontWeight: selected ? "600" : "500",
-                            fontFamily: tokens.fontUi,
-                            color: selected ? tokens.foreground : tokens.foregroundMuted,
-                          }}
-                        >
-                          {tab.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {activeView === "files" && renderFilesView
-              ? renderFilesView()
-              : entries.map((entry, idx) => {
-              const isSingle = entries.length === 1;
-              const isFirst = idx === 0;
-              const isLast = idx === entries.length - 1;
-              const active = agentRunning && isActiveStatus(entry.status);
-              const failed = entry.status === "failed";
-
-              return (
-                <View
-                  key={entry.id}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "stretch",
-                    gap: 6,
-                  }}
-                >
-                  <View
-                    style={{
-                      width: 22,
-                      alignItems: "center",
-                      position: "relative",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {!isSingle && !isFirst ? (
-                      <View
-                        style={[
-                          {
-                            position: "absolute",
-                            top: -7,
-                            height: 17,
-                            width: 1.5,
-                            borderRadius: 1,
-                            opacity: 0.9,
-                          },
-                          railBgStyle,
-                        ]}
-                      />
-                    ) : null}
-                    {!isSingle && !isLast ? (
-                      <View
-                        style={[
-                          {
-                            position: "absolute",
-                            top: 28,
-                            bottom: -7,
-                            width: 1.5,
-                            borderRadius: 1,
-                            opacity: 0.9,
-                          },
-                          railBgStyle,
-                        ]}
-                      />
-                    ) : null}
-                    <View
-                      style={{
-                        marginTop: 11,
-                        width: 16,
-                        height: 16,
-                        alignItems: "center",
-                        justifyContent: "center",
+          {canSwitch && view === "files" ? (
+            <FileChangesView files={files} cwd={cwd} />
+          ) : (
+            <div>
+              {entries.map(({ id, kind, data }, index) => (
+                <div key={id} className="lumen-trail-step">
+                  <TrailNode entry={summaries[index]!} running={running} />
+                  {kind === "lumen-reasoning" ? (
+                    <ReasoningCard
+                      actor={actor}
+                      running={running}
+                      data={{
+                        text: typeof data.text === "string" ? data.text : "",
+                        phase: typeof data.phase === "string" ? data.phase : undefined,
                       }}
-                    >
-                      <TrailNode
-                        kind={entry.kind}
-                        active={active}
-                        animating={shouldAnimate}
-                        failed={failed}
-                        isGemini={isGemini}
-                        tokens={tokens}
-                      />
-                    </View>
-                  </View>
-
-                  <View style={{ flex: 1, minWidth: 0 }}>{renderEntry(idx)}</View>
-                </View>
-              );
-            })}
-          </View>
-
-          <Pressable
-            onPress={handleCollapseFromBottom}
-            accessibilityRole="button"
-            style={[
-              {
-                alignSelf: "flex-start",
-                minHeight: 26,
-                paddingVertical: 4,
-                paddingHorizontal: 8,
-                borderRadius: tokens.radius.control,
-                backgroundColor: "transparent",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-              },
-              hoverVars as object,
-            ]}
-            {...(isWeb ? ({ className: "lumen-collapse" } as object) : {})}
-          >
-            {isWeb ? (
-              <span
-                className="lumen-chevron"
-                data-open="true"
-                style={{ color: tokens.foregroundSubtle }}
-                aria-hidden="true"
-              />
-            ) : (
-              <Text style={{ color: tokens.foregroundSubtle, fontSize: 11 }}>▴</Text>
-            )}
-            <Text
-              style={{
-                fontSize: 11,
-                fontWeight: "500",
-                fontFamily: tokens.fontUi,
-                color: tokens.foregroundMuted,
-              }}
-            >
-              Collapse {countLabel}
-              {settledDurationLabel ? ` · ${settledDurationLabel}` : ""}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-    </View>
+                    />
+                  ) : (
+                    <ToolCard
+                      agentId={agentId}
+                      running={running}
+                      cwd={cwd}
+                      data={toolPayload(data)}
+                      inTrail
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <Button variant="ghost" size="sm" icon="ChevronUp" onPress={collapse}>
+            Collapse {count}
+          </Button>
+        </div>
+      )}
+    </div>
   );
-});
+}

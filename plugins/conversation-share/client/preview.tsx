@@ -1,307 +1,118 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  Text,
-  View,
-} from "react-native";
+import { Text, View } from "react-native";
 import { useMutation } from "@tanstack/react-query";
 import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import {
-  Alert,
-  Button,
-  Card,
-  CodeText,
-  CopyButton,
-  ExternalLink,
-  FlatList,
-  Icon,
+  Alert, Badge, Button, Card, CodeText, CopyButton, ExternalLink, FlatList, PaneToolbar,
+  SettingsRow, TextInput, useToast,
 } from "@getpaseo/plugin/client/ui";
-import { preview, type Entry } from "../shared/contracts";
-import { ErrorText, Field, Heading } from "./components";
-import { palette, styles } from "./theme";
+import { preview } from "../shared/contracts";
 import { PreviewEntry } from "./entry";
 import { selectThrough } from "./selection";
 import { useVisibleEnd } from "./use-visible-end";
 import { usePublication } from "./use-publication";
 import { UploadProgress } from "./upload-progress";
 
-type PreviewProps = PluginAgentPanelProps & {
-  openSettings(): void;
-  openShares(): void;
-};
-export function SharePreview(props: PreviewProps) {
-  return <AgentPreview key={props.params.agentId} {...props} />;
-}
+const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 } as const;
+const fill = { flex: 1, minHeight: 0 };
 
-function AgentPreview({
-  params,
-  theme,
-  openSettings,
-  openShares,
-}: PreviewProps) {
-  const c = palette(theme);
+export function SharePreview({ params: { agentId }, theme, openSettings, openShares }:
+  PluginAgentPanelProps & { openSettings(): void; openShares(): void }) {
+  const { colors } = theme;
+  const toast = useToast();
   const load = useRpc(preview);
-  const creation = usePublication(params.agentId);
+  const creation = usePublication(agentId);
+  const link = creation.job?.result;
   const [title, setTitle] = useState("");
   const [selected, setSelected] = useState(new Set<string>());
-  const [linkError, setLinkError] = useState<unknown>();
-  const list = useRef<{
-    scrollToOffset(params: { offset: number; animated?: boolean }): void;
-  } | null>(null);
+  const list = useRef<{ scrollToOffset(p: { offset: number; animated: boolean }): void } | null>(null);
   const { viewport, rows, visibleEnd, refresh } = useVisibleEnd();
   const capture = useMutation({
-    mutationFn: () => load({ agentId: params.agentId }),
+    mutationFn: () => load({ agentId }),
     onSuccess: ({ snapshot }) => {
       setTitle(snapshot.title);
-      setSelected(new Set(snapshot.entries.map((entry) => entry.id)));
+      setSelected(new Set(snapshot.entries.map(entry => entry.id)));
     },
   });
+  useEffect(() => { capture.mutate(); }, [agentId]);
   useEffect(() => {
-    if (creation.data)
-      list.current?.scrollToOffset({ offset: 0, animated: true });
-  }, [creation.data?.id]);
-  useEffect(() => {
-    capture.mutate();
-  }, []);
-  const toggle = (id: string) =>
-    setSelected((current) => {
-      const next = new Set(current);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
-  const generate = () => {
-    setLinkError(undefined);
-    creation.start({
-      draftId: capture.data!.draftId,
-      title,
-      entryIds: [...selected],
-    });
-  };
-  const imageFailures =
-    capture.data?.snapshot.entries.filter((entry) =>
-      entry.images?.some((image) => "error" in image),
-    ).length || 0;
+    if (link) list.current?.scrollToOffset({ offset: 0, animated: true });
+  }, [link?.id]);
+
+  const draft = capture.data;
+  const entries = draft?.snapshot.entries ?? [];
+  const failures = entries.filter(e => e.images?.some(image => "error" in image));
+  const toggle = (id: string) => setSelected(current => {
+    const next = new Set(current);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
   const header = (
     <View style={{ gap: 12, marginBottom: 12 }}>
-      <Heading
-        theme={theme}
-        title="分享会话"
-        description="选择要分享的记录，生成只读链接。"
-        icon="Share2"
-      >
-        <View style={styles.row}>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="RefreshCw"
-            loading={capture.isPending}
-            disabled={creation.isPending}
-            onPress={() => {
-              creation.reset();
-              capture.mutate();
-            }}
-          >
-            {capture.isPending ? "读取会话…" : "重新加载"}
-          </Button>
-          <Button variant="ghost" size="sm" icon="Link" onPress={openShares}>
-            已分享链接
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="Settings2"
-            onPress={openSettings}
-          >
-            服务设置
-          </Button>
+      <PaneToolbar style={row}>
+        <Button variant="ghost" icon="RefreshCw" loading={capture.isPending}
+          disabled={creation.pending || capture.isPending} onPress={() => { creation.reset(); capture.mutate(); }}>
+          {capture.isPending ? "读取会话…" : "重新加载"}
+        </Button>
+        <Button variant="ghost" icon="Link" onPress={openShares}>已分享链接</Button>
+        <Button variant="ghost" icon="Settings2" onPress={openSettings}>服务设置</Button>
+      </PaneToolbar>
+      {link && <Card style={{ gap: 8 }}>
+        <Badge label="分享链接已生成" tone="success" />
+        <CodeText selectable>{link.url}</CodeText>
+        <View style={row}>
+          <CopyButton text={link.url} label="复制链接" copiedLabel="已复制" variant="secondary" />
+          <ExternalLink href={link.url} onError={() => toast.error("无法打开阅读页")}>
+            <Text style={{ color: colors.accentText, padding: 8 }}>打开阅读页</Text>
+          </ExternalLink>
         </View>
-      </Heading>
-      {capture.data && !capture.isPending ? (
-        <Card style={{ gap: 16 }}>
-          <Field
-            theme={theme}
-            label="分享标题"
-            value={title}
-            onChangeText={setTitle}
-            maxLength={200}
-          />
-          {imageFailures > 0 ? (
-            <Alert
-              tone="warning"
-              description={`${imageFailures} 条记录的图片未保存。请查看记录中的原因，恢复图片后重新加载，或取消选择这些记录。`}
-            />
-          ) : null}
-        </Card>
-      ) : capture.isPending ? (
-        <Card>
-          <View style={styles.row}>
-            <ActivityIndicator size="small" color={c.foregroundMuted} />
-            <Text style={[styles.body, { color: c.foregroundMuted }]}>
-              正在整理会话记录…
-            </Text>
-          </View>
-        </Card>
-      ) : null}
-      {creation.data ? (
-        <Card style={{ gap: 12 }}>
-          <View style={styles.row}>
-            <Icon name="CircleCheck" size={16} color={c.statusSuccess} />
-            <Text style={[styles.heading, { color: c.foreground }]}>
-              分享链接已生成
-            </Text>
-          </View>
-          <CodeText selectable tone="muted" size="sm">
-            {creation.data.url}
-          </CodeText>
-          <View style={styles.row}>
-            <CopyButton
-              text={creation.data.url}
-              label="复制链接"
-              copiedLabel="已复制"
-              variant="secondary"
-              size="sm"
-            />
-            <ExternalLink href={creation.data.url} onError={setLinkError}>
-              <Text style={[styles.label, { color: c.foreground, padding: 8 }]}>
-                打开阅读页
-              </Text>
-            </ExternalLink>
-          </View>
-        </Card>
-      ) : null}
-      <ErrorText error={capture.error || creation.error || linkError} />
-      {capture.data && !capture.isPending ? (
-        <View
-          style={[
-            styles.row,
-            { justifyContent: "space-between", marginTop: 12 },
-          ]}
-        >
-          <Text style={[styles.label, { color: c.foregroundMuted }]}>
-            会话记录 · 已选 {selected.size} /{" "}
-            {capture.data.snapshot.entries.length}
-          </Text>
-          <View style={styles.row}>
-            <Button
-              variant="ghost"
-              size="sm"
-              onPress={() =>
-                setSelected(
-                  new Set(
-                    capture.data!.snapshot.entries.map((item) => item.id),
-                  ),
-                )
-              }
-            >
-              全选
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onPress={() => setSelected(new Set())}
-            >
-              清空选择
-            </Button>
-          </View>
+      </Card>}
+      {capture.error && <Alert tone="error" description={capture.error.message} />}
+      {draft && <>
+        <SettingsRow label="分享标题" hint="持有链接的任何人都可以阅读你选择的记录。">
+          <TextInput value={title} onChangeText={setTitle} accessibilityLabel="分享标题" maxLength={200}
+            style={{ color: colors.foreground, borderWidth: 1, borderColor: colors.border, padding: 8 }} />
+        </SettingsRow>
+        {failures.length > 0 && <Alert tone="warning"
+          description={`${failures.length} 条记录的图片未保存。请恢复图片后重新加载，或取消选择这些记录。`} />}
+        <View style={row}>
+          <Badge label={`已选 ${selected.size} / ${entries.length} 条`} />
+          <Button variant="ghost" onPress={() => setSelected(selectThrough(entries, entries.length - 1))}>全选</Button>
+          <Button variant="ghost" onPress={() => setSelected(new Set())}>清空选择</Button>
         </View>
-      ) : null}
+      </>}
     </View>
   );
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
-      <View ref={viewport} onLayout={refresh} style={{ flex: 1, minHeight: 0 }}>
-        <FlatList
-          ref={(node) => {
-            list.current = node;
-          }}
-          style={{ flex: 1 }}
-          key={capture.data?.draftId || "loading"}
-          data={capture.isPending ? [] : capture.data?.snapshot.entries || []}
-          keyExtractor={(item) => item.id}
-          extraData={selected}
-          contentContainerStyle={styles.page}
-          ListHeaderComponent={header}
-          onScroll={refresh}
-          scrollEventThrottle={100}
-          onContentSizeChange={refresh}
+    <View style={fill}>
+      <View ref={viewport} onLayout={refresh} style={fill}>
+        <FlatList ref={node => { list.current = node; }} key={draft?.draftId ?? "loading"} data={entries}
+          keyExtractor={item => item.id} extraData={selected} ListHeaderComponent={header}
+          contentContainerStyle={{ padding: 16, maxWidth: 800, width: "100%", alignSelf: "center" }}
+          onScroll={refresh} scrollEventThrottle={100} onContentSizeChange={refresh}
           renderItem={({ item, index }) => (
-            <PreviewEntry
-              containerRef={(node) => {
-                if (node) rows.set(index, node);
-                else rows.delete(index);
-              }}
-              onLayout={refresh}
-              item={item}
-              index={index}
-              selected={selected.has(item.id)}
-              onToggle={() => toggle(item.id)}
-              theme={theme}
-            />
-          )}
-        />
+            <PreviewEntry containerRef={node => { if (node) rows.set(index, node); else rows.delete(index); }}
+              onLayout={refresh} item={item} index={index} selected={selected.has(item.id)}
+              onToggle={() => toggle(item.id)} theme={theme} />
+          )} />
       </View>
-      {capture.data && !capture.isPending ? (
-        <View
-          style={{
-            borderTopWidth: 1,
-            borderTopColor: c.border,
-            backgroundColor: c.surface0,
-          }}
-        >
-          <View
-            style={[styles.page, { paddingTop: 12, paddingBottom: 12, gap: 8 }]}
-          >
-            <UploadProgress
-              job={creation.job}
-              reconnecting={creation.reconnecting}
-              onCancel={creation.cancel}
-              onRetry={creation.retry}
-              theme={theme}
-            />
-            <View style={[styles.row, { justifyContent: "space-between" }]}>
-              <Text
-                accessibilityLiveRegion="polite"
-                style={[styles.label, { color: c.foreground }]}
-              >
-                已选 {selected.size} / {capture.data.snapshot.entries.length} 条
-              </Text>
-              <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-                {visibleEnd >= 0
-                  ? `当前看到第 ${visibleEnd + 1} 条`
-                  : "向下滚动查看记录"}
-              </Text>
-            </View>
-            <View style={[styles.row, { justifyContent: "space-between" }]}>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="ListStart"
-                disabled={visibleEnd < 0 || creation.isPending}
-                onPress={() => {
-                  setSelected(
-                    selectThrough(capture.data!.snapshot.entries, visibleEnd),
-                  );
-                }}
-              >
-                选择到这里
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                icon="Share2"
-                loading={creation.isPending}
-                disabled={!title.trim() || !selected.size}
-                onPress={generate}
-              >
-                {creation.isPending ? "正在上传…" : "生成分享链接"}
-              </Button>
-            </View>
-            <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-              选择从开头到当前可见的最后一条，取消后续记录。
-            </Text>
-          </View>
+      {creation.error && <Alert tone="error" description={creation.error} />}
+      <UploadProgress {...creation} colors={colors} />
+      {draft && <View style={{ padding: 12, gap: 6, borderTopWidth: 1, borderColor: colors.border }}>
+        <View style={row}>
+          <CodeText size="xs" accessibilityLiveRegion="polite">已选 {selected.size} / {entries.length} 条</CodeText>
+          <Button variant="secondary" size="sm" icon="ListStart" disabled={visibleEnd < 0 || creation.pending}
+            onPress={() => setSelected(selectThrough(entries, visibleEnd))}>选择到这里</Button>
+          <Button size="sm" icon="Share2" loading={creation.pending}
+            disabled={creation.pending || !title.trim() || !selected.size || failures.some(e => selected.has(e.id))}
+            onPress={() => creation.start({ draftId: draft.draftId, title, entryIds: [...selected] })}>
+            {creation.pending ? "正在上传…" : "生成分享链接"}
+          </Button>
         </View>
-      ) : null}
+        <CodeText size="xs" tone="muted" numberOfLines={1}>
+          {visibleEnd < 0 ? "向下滚动查看记录" : `选择至当前可见的第 ${visibleEnd + 1} 条，取消后续记录。`}
+        </CodeText>
+      </View>}
     </View>
   );
 }

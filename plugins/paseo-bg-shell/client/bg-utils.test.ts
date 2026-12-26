@@ -1,10 +1,9 @@
+import { formatBytes, formatDuration } from "@paseo-ws/kit/shared";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   filterLogLines,
-  formatBytes,
   formatCommandPreview,
-  formatDuration,
   isSplitLayoutWidth,
   RECENT_ATTENTION_WINDOW_MS,
   resolveWorkspaceActivityIndicator,

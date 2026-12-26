@@ -1,142 +1,46 @@
-import { useEffect, useState } from "react";
-import { ActivityIndicator, Text, View } from "react-native";
-import { Alert, Button, Card } from "@getpaseo/plugin/client/ui";
-import type { Publication } from "../shared/contracts";
+import { View } from "react-native";
+import { Alert, Badge, Button, Card, CodeText, StatusDot } from "@getpaseo/plugin/client/ui";
+import { formatBytes, formatDuration } from "@paseo-ws/kit/shared";
+import type { PluginTheme } from "@getpaseo/plugin";
 import { isPublishing } from "../shared/publication";
-import { palette, styles, type Theme } from "./theme";
+import type { usePublication } from "./use-publication";
 
-function size(bytes: number) {
-  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-}
-
-function duration(seconds: number) {
-  return seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
-}
-
-export function UploadProgress({
-  job,
-  reconnecting,
-  onCancel,
-  onRetry,
-  theme,
-}: {
-  job: Publication | null;
-  reconnecting: boolean;
-  onCancel(): void;
-  onRetry(): void;
-  theme: Theme;
-}) {
-  const c = palette(theme);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!isPublishing(job)) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [job?.id, isPublishing(job)]);
+export function UploadProgress({ job, busy, reconnecting, control, colors }:
+  ReturnType<typeof usePublication> & { colors: PluginTheme["colors"] }) {
   if (!job || job.phase === "completed") return null;
-  const percent = job.totalBytes
-    ? Math.floor((job.sentBytes / job.totalBytes) * 100)
-    : 0;
   const active = isPublishing(job);
-  const elapsed = Math.max(0, (now - job.startedAt) / 1000);
-  const speed =
-    elapsed >= 1 ? (job.sentBytes - (job.resumedBytes || 0)) / elapsed : 0;
-  const remaining = speed
-    ? Math.ceil((job.totalBytes - job.sentBytes) / speed)
-    : 0;
+  const elapsed = Date.now() - job.startedAt;
+  const speed = elapsed >= 1000 ? (job.sentBytes - (job.resumedBytes ?? 0)) * 1000 / elapsed : 0;
+  const percent = job.totalBytes ? Math.floor(100 * job.sentBytes / job.totalBytes) : 0;
   const label = {
-    preparing: "正在准备并压缩图片",
-    uploading: `正在上传 · ${percent}%`,
-    saving: "上传完成，正在校验并保存分享",
-    failed: "上传失败",
-    canceled: "上传已取消",
-    completed: "分享已生成",
+    preparing: "正在准备并压缩", uploading: `正在上传 · ${percent}%`, saving: "正在校验并保存",
+    failed: "上传失败", canceled: "上传已取消",
   }[job.phase];
   return (
-    <Card style={{ gap: 8, padding: 12 }}>
-      <View style={[styles.row, { justifyContent: "space-between" }]}>
-        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-          <Text
-            accessibilityLiveRegion="polite"
-            style={[styles.label, { color: c.foreground }]}
-          >
-            {label}
-          </Text>
-          <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-            {job.entryCount} 条记录 · {job.imageCount} 张图片
-            {active
-              ? ` · 已用 ${Math.max(0, Math.floor((now - job.startedAt) / 1000))} 秒`
-              : ""}
-          </Text>
-        </View>
-        {active ? (
-          <Button variant="ghost" size="sm" onPress={onCancel}>
-            取消上传
-          </Button>
-        ) : (
-          <Button variant="ghost" size="sm" onPress={onRetry}>
-            继续上传
-          </Button>
-        )}
+    <Card style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <StatusDot status={active ? "running" : job.error ? "danger" : "warning"} />
+        <Badge label={label} />
+        <CodeText size="xs">{job.entryCount} 条 · {job.imageCount} 张图片 {active && formatDuration(elapsed)}</CodeText>
+        <Button size="sm" variant="ghost" disabled={busy} onPress={control}>{active ? "取消上传" : "继续上传"}</Button>
       </View>
-      {job.phase === "uploading" || job.phase === "saving" ? (
-        <>
-          <View
-            accessibilityRole="progressbar"
-            accessibilityValue={{
-              min: 0,
-              max: 100,
-              now: percent,
-              text: `${percent}%`,
-            }}
-            style={{
-              height: 6,
-              borderRadius: theme.radius.pill,
-              overflow: "hidden",
-              backgroundColor: c.border,
-            }}
-          >
-            <View
-              style={{
-                height: 6,
-                width: `${percent}%`,
-                backgroundColor: c.accent,
-              }}
-            />
-          </View>
-          <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-            {size(job.sentBytes)} / {size(job.totalBytes)} · 原始{" "}
-            {size(job.originalBytes)}
-          </Text>
-          {job.totalChunks ? (
-            <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-              已保存 {job.completedChunks || 0} / {job.totalChunks} 个分块
-              {job.resumedBytes ? ` · 从 ${size(job.resumedBytes)} 继续` : ""}
-            </Text>
-          ) : null}
-          {job.phase === "uploading" && speed > 0 && remaining > 0 ? (
-            <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-              平均 {(speed / 1024).toFixed(0)} KiB/s · 预计还需{" "}
-              {duration(remaining)}
-            </Text>
-          ) : null}
-        </>
-      ) : job.phase === "preparing" ? (
-        <ActivityIndicator size="small" color={c.foregroundMuted} />
-      ) : null}
-      {job.phase === "failed" && job.error ? (
-        <Alert tone="error" size="sm" description={job.error} />
-      ) : null}
-      {reconnecting ? (
-        <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-          暂时无法获取进度，正在重新连接上传任务…
-        </Text>
-      ) : active ? (
-        <Text style={[styles.caption, { color: c.foregroundMuted }]}>
-          可关闭面板，重新打开后继续查看进度
-        </Text>
-      ) : null}
+      {job.totalBytes > 0 && <>
+        <View accessibilityRole="progressbar" accessibilityLabel="上传进度" accessibilityValue={{ min: 0, max: 100, now: percent }}
+          style={{ backgroundColor: colors.border }}>
+          <View style={{ height: 5, width: `${percent}%`, backgroundColor: colors.accent }} />
+        </View>
+        <CodeText size="xs" tone="muted">
+          {formatBytes(job.sentBytes)} / {formatBytes(job.totalBytes)} · 原始 {formatBytes(job.originalBytes)}
+          {` · 分块 ${job.completedChunks ?? 0}/${job.totalChunks}`}
+          {job.resumedBytes ? ` · 从 ${formatBytes(job.resumedBytes)} 继续` : ""}
+          {job.phase === "uploading" && speed > 0 &&
+            ` · 平均 ${formatBytes(speed)}/s · 剩余 ${formatDuration(1000 * (job.totalBytes - job.sentBytes) / speed)}`}
+        </CodeText>
+      </>}
+      {job.error && <Alert tone="error" description={job.error} />}
+      {active && <CodeText size="xs" tone="muted" accessibilityLiveRegion="polite">
+        {reconnecting ? "暂时无法获取进度，正在重新连接…" : "可关闭面板，重新打开后继续查看进度"}
+      </CodeText>}
     </Card>
   );
 }

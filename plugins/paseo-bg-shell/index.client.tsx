@@ -1,32 +1,20 @@
 import type {
-  PluginActivityIndicatorRegistration,
   PluginAgentPanelProps,
   PluginClientContext,
   PluginText,
 } from "@getpaseo/plugin/client";
-import { BG_TASKS_PANEL_ID, type BgTaskSnapshot } from "./shared/contracts.ts";
+import { bgTasksSubscribe, BG_TASKS_PANEL_ID, type BgTaskSnapshot } from "./shared/contracts.ts";
 import { bgMessages } from "./client/bg-i18n.ts";
-import { BgTasksAgentPanel } from "./client/bg-panel.tsx";
-import { createBgTasksStore } from "./client/bg-store.ts";
-import { resolveWorkspaceActivityIndicator } from "./client/bg-utils.ts";
-
-const ACTIVITY_INDICATOR_ID = "bg-tasks-activity";
-
-function activityLabelForState(state: {
-  readonly tone: "running" | "attention";
-  readonly count: number;
-}): PluginText {
-  return bgMessages.message(
-    state.tone === "running" ? "activityRunning" : "activityAttention",
-    { count: state.count },
-  );
-}
+import { BgPanel } from "./client/bg-panel.tsx";
+import { createActivityIndicatorReconciler, createSubscriptionStore } from "@paseo-ws/kit/client";
+import { resolveWorkspaceActivityIndicator, type WorkspaceActivityIndicatorState } from "./client/bg-utils.ts";
 
 export default function contribute(client: PluginClientContext) {
-  const store = createBgTasksStore(client);
-
+  const store = createSubscriptionStore<BgTaskSnapshot[]>([], publish =>
+    client.subscribe(bgTasksSubscribe, {}, event => publish(event.tasks)));
+  const selection = createSubscriptionStore(new Map<string, string>());
   const PanelComponent = (props: PluginAgentPanelProps) => (
-    <BgTasksAgentPanel {...props} store={store} />
+    <BgPanel key={props.params.agentId} {...props} store={store} selection={selection} />
   );
   const removePanel = client.addAgentPanel({
     id: BG_TASKS_PANEL_ID,
@@ -50,62 +38,42 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
-  // Workspace-scoped quiet activity indicators: running / attention / removed when clean.
-  const indicators = new Map<string, PluginActivityIndicatorRegistration<PluginText>>();
+  const indicators = createActivityIndicatorReconciler<WorkspaceActivityIndicatorState, PluginText>({
+    id: "bg-tasks-activity",
+    addActivityIndicator: input => client.addActivityIndicator(input),
+    describe: ({ tone, count }) => ({
+      tone, panelId: BG_TASKS_PANEL_ID,
+      label: bgMessages.message(tone === "running" ? "activityRunning" : "activityAttention", { count }),
+    }),
+    equal: (a, b) => a.tone === b.tone && a.count === b.count,
+  });
 
-  const syncIndicators = () => {
-    const byWorkspace = new Map<string, BgTaskSnapshot[]>();
+  function sync() {
+    const groups = new Map<string, BgTaskSnapshot[]>();
     for (const task of store.getSnapshot()) {
       if (!task.workspaceId) continue;
-      const list = byWorkspace.get(task.workspaceId) ?? [];
-      list.push(task);
-      byWorkspace.set(task.workspaceId, list);
+      const group = groups.get(task.workspaceId) ?? [];
+      group.push(task);
+      groups.set(task.workspaceId, group);
     }
-
-    const nowMs = Date.now();
-
-    for (const [workspaceId, reg] of indicators.entries()) {
-      const list = byWorkspace.get(workspaceId);
-      const next = list ? resolveWorkspaceActivityIndicator(list, nowMs) : null;
-      if (!next) {
-        reg.remove();
-        indicators.delete(workspaceId);
-      } else {
-        reg.update({
-          tone: next.tone,
-          panelId: BG_TASKS_PANEL_ID,
-          label: activityLabelForState(next),
-        });
-      }
+    const desired = new Map<string, WorkspaceActivityIndicatorState>();
+    for (const [id, tasks] of groups) {
+      const state = resolveWorkspaceActivityIndicator(tasks);
+      if (state) desired.set(id, state);
     }
+    indicators.sync(desired);
+  }
 
-    for (const [workspaceId, list] of byWorkspace.entries()) {
-      if (indicators.has(workspaceId)) continue;
-      const next = resolveWorkspaceActivityIndicator(list, nowMs);
-      if (!next) continue;
-
-      const reg = client.addActivityIndicator({
-        id: ACTIVITY_INDICATOR_ID,
-        workspaceId,
-        tone: next.tone,
-        panelId: BG_TASKS_PANEL_ID,
-        label: activityLabelForState(next),
-      });
-      indicators.set(workspaceId, reg);
-    }
-  };
-
-  syncIndicators();
-  const unsubIndicators = store.subscribe(syncIndicators);
-
+  sync();
+  const unsubscribe = store.subscribe(sync);
+  const expiry = setInterval(sync, 60_000);
   return () => {
-    unsubIndicators();
-    for (const reg of indicators.values()) {
-      reg.remove();
-    }
-    indicators.clear();
+    clearInterval(expiry);
+    unsubscribe();
+    indicators.dispose();
     removeCommand();
     removePanel();
+    selection.dispose();
     store.dispose();
   };
 }

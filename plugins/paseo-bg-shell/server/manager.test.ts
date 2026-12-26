@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, readdir, writeFile, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -298,7 +298,7 @@ test("unexpected SIGKILL of supervisor and child without exit sentinel classifie
     const restored = manager2.listAll()[0];
     assert.equal(restored?.id, started.id);
     assert.equal(restored?.status, "interrupted");
-    assert.match(restored?.note ?? "", /reboot or SIGKILL/i);
+    assert.equal(restored?.note, "unexpectedExit");
     assert.doesNotMatch(restored?.note ?? "", /Paseo\/plugin restart/i);
   } finally {
     manager2?.dispose({ terminateRunning: true });
@@ -412,4 +412,84 @@ test("deliverTerminalNotification sends steer by default and respects refresh fa
   );
   assert.equal(b3, "queue");
   assert.equal(sent.at(-1)?.behavior, "queue");
+});
+
+test("agent tools reject another agent's tasks while drawer logs allow bounded head and tail reads", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-scope-"));
+  const manager = new BackgroundTaskManager(dir);
+  t.after(async () => {
+    manager.dispose({ terminateRunning: true });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const { id } = await manager.start({
+    agentId: "owner", name: "sample", command: "printf abcdef", cwd: dir, notifyOnCompletion: false,
+  });
+  await waitForStatus(manager, id, task => task.status === "completed");
+  assert.throws(() => manager.kill("other", id), { code: "unknownTask" });
+  await assert.rejects(manager.readLogs("other", id), { code: "unknownTask" });
+  assert.throws(() => manager.kill(undefined, id), { code: "alreadyFinished" });
+  assert.equal((await manager.readLogs("owner", id, { maxBytes: 3, tail: false })).content, "abc");
+  const tail = await manager.readLogs(undefined, id, { maxBytes: 3 });
+  assert.equal(tail.content, "def");
+  assert.equal(tail.totalBytes, 6);
+  assert.equal(tail.truncated, true);
+  assert.equal(manager.dismiss({ agentId: "other", taskId: id }), 0);
+});
+
+test("a synchronous notifier failure can be retried without duplicate successful delivery", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-retry-"));
+  const manager = new BackgroundTaskManager(dir);
+  t.after(async () => {
+    manager.dispose({ terminateRunning: true });
+    await rm(dir, { recursive: true, force: true });
+  });
+  let attempts = 0;
+  manager.setTerminalNotifier(() => {
+    if (++attempts === 1) throw new Error("offline");
+  });
+  const { id } = await manager.start({ agentId: "owner", name: "notify", command: "true", cwd: dir });
+  await waitForStatus(manager, id, t => t.status === "completed");
+  manager.flushPendingNotifications();
+  manager.flushPendingNotifications();
+  await Promise.resolve();
+  assert.equal(manager.listAll()[0]?.notificationDelivered, true);
+  assert.equal(attempts, 2);
+});
+
+test("an unwritable state path blocks start before spawn and leaves failed dismissals visible", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-state-"));
+  const file = path.join(dir, "state.json");
+  const manager = new BackgroundTaskManager(dir);
+  t.after(async () => {
+    manager.dispose({ terminateRunning: true });
+    await rm(dir, { recursive: true, force: true });
+  });
+  const input = { agentId: "owner", name: "example", command: "true", cwd: dir };
+  const { id } = await manager.start(input);
+  await waitForStatus(manager, id, task => task.status === "completed");
+  await rename(file, file + ".backup");
+  await mkdir(file);
+  assert.throws(() => manager.dismiss({ taskId: id }), { code: "operationFailed" });
+  assert.equal(manager.getStatus("owner")[0]?.id, id);
+  const files = await readdir(dir);
+  await assert.rejects(manager.start({ ...input, command: "touch launched" }), { code: "operationFailed" });
+  assert.deepEqual(await readdir(dir), files);
+  assert.equal(manager.listAll().length, 1);
+  assert.equal((await readdir(dir)).some(f => f.endsWith(".spec.json") || f.endsWith(".tmp")), false);
+});
+
+test("sparse historical records retain the interrupted reason without replaying notifications", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-legacy-"));
+  await writeFile(path.join(dir, "state.json"), JSON.stringify({ tasks: [{
+    id: "abc123", agentId: "owner", name: "legacy", command: "true", logPath: path.join(dir, "abc123.log"),
+    note: "Exited unexpectedly without reporting status (host reboot or SIGKILL)",
+  }] }));
+  const manager = new BackgroundTaskManager(dir);
+  t.after(async () => {
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const task = manager.getStatus("owner")[0];
+  assert.equal(task?.note, "unexpectedExit");
+  assert.equal(task?.notificationDelivered, true);
 });

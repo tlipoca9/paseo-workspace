@@ -11,16 +11,7 @@ export const BG_RUNNER_SCRIPT_VERSION = 1;
 
 export const BG_RUNNER_SCRIPT = `// paseo-bg-shell detached supervisor v${BG_RUNNER_SCRIPT_VERSION}
 import { spawn } from "node:child_process";
-import {
-  closeSync,
-  existsSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 
 const specPath = process.argv[2];
 if (!specPath) process.exit(2);
@@ -37,19 +28,7 @@ try {
   process.exit(3);
 }
 
-const {
-  id,
-  shell,
-  command,
-  cwd,
-  env,
-  logPath,
-  metaPath,
-  exitPath,
-  stopPath,
-  timeoutSeconds,
-  startedAtMs,
-} = spec;
+const { id, shell, command, cwd, env, logPath, metaPath, exitPath, stopPath, timeoutSeconds, startedAtMs } = spec;
 
 function writeJsonAtomic(targetPath, data) {
   const tmpPath = \`\${targetPath}.\${process.pid}.\${Date.now()}.tmp\`;
@@ -118,14 +97,8 @@ process.on("SIGHUP", () => {
 function finalize(code, sig) {
   if (settled) return;
   settled = true;
-  if (timeoutTimer) {
-    clearTimeout(timeoutTimer);
-    timeoutTimer = null;
-  }
-  if (escalateTimer) {
-    clearTimeout(escalateTimer);
-    escalateTimer = null;
-  }
+  clearTimeout(timeoutTimer);
+  clearTimeout(escalateTimer);
 
   const wasStopped = killRequested || (typeof stopPath === "string" && existsSync(stopPath));
   let status;
@@ -165,20 +138,19 @@ function finalize(code, sig) {
   process.exit(0);
 }
 
-try {
-  child = spawn(shell, ["-c", command], {
-    cwd,
-    env,
-    detached: true,
-    stdio: ["ignore", logFd, logFd],
-  });
-} catch (err) {
+function spawnFailed(err) {
   try {
     writeSync(logFd, \`\\n[paseo-bg-shell] spawn error: \${err?.message ?? String(err)}\\n\`);
-  } catch {
-    // Ignore log write failure.
-  }
+  } catch { /* The log may be unavailable. */ }
   finalize(1, null);
+}
+
+try {
+  child = spawn(shell, ["-c", command], {
+    cwd, env, detached: true, stdio: ["ignore", logFd, logFd],
+  });
+} catch (err) {
+  spawnFailed(err);
 }
 
 try {
@@ -202,16 +174,6 @@ if (killRequested || (typeof stopPath === "string" && existsSync(stopPath))) {
   requestStop(false);
 }
 
-child.on("error", (err) => {
-  try {
-    writeSync(logFd, \`\\n[paseo-bg-shell] spawn error: \${err.message}\\n\`);
-  } catch {
-    // Ignore log write failure.
-  }
-  finalize(1, null);
-});
-
-child.on("close", (code, sig) => {
-  finalize(code, sig);
-});
+child.on("error", spawnFailed);
+child.on("close", finalize);
 `;

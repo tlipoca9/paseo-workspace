@@ -22,5 +22,8 @@
     "@types/node": "^22.15.3",
     "typescript": "^5.9.3",
     "zod": "4.4.3"
+  },
+  "dependencies": {
+    "@paseo-ws/kit": "file:../../packages/plugin-kit"
   }
 }

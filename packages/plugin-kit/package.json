@@ -1,0 +1,26 @@
+{
+  "name": "@paseo-ws/kit",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./client": "./client/index.ts",
+    "./server": "./server/index.ts",
+    "./shared": "./shared/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test client/*.test.ts server/*.test.ts shared/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^27.0.0",
+    "@types/node": "^22.15.3",
+    "@types/react": "~19.2.0",
+    "@types/react-dom": "~19.2.0",
+    "jsdom": "^27.0.0",
+    "postcss": "^8.5.6",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3"
+  }
+}

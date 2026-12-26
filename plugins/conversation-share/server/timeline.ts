@@ -11,95 +11,54 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-export function normalize(item: Item, id: string, timestamp: string): Entry {
-  const base = { id, timestamp };
-  switch (item.type) {
-    case "user_message":
-      return { ...base, kind: "user", text: item.text };
-    case "assistant_message":
-      return { ...base, kind: "assistant", text: item.text };
-    case "reasoning":
-      return { ...base, kind: "reasoning", text: item.text };
-    case "tool_call": {
-      const detail = item.detail;
-      let input = "";
-      let output = "";
-      switch (detail.type) {
-        case "shell":
-          input = [detail.cwd && `cwd: ${detail.cwd}`, detail.command]
-            .filter(Boolean)
-            .join("\n");
-          output = text(detail.output);
-          if (detail.exitCode != null)
-            output += `\nexit code: ${detail.exitCode}`;
-          break;
-        case "read":
-          input = text({
-            filePath: detail.filePath,
-            offset: detail.offset,
-            limit: detail.limit,
-          });
-          output = text(detail.content);
-          break;
-        case "write":
-          input = detail.filePath;
-          output = text(detail.content);
-          break;
-        case "edit":
-          input = detail.filePath;
-          output =
-            detail.unifiedDiff ??
-            text({ oldString: detail.oldString, newString: detail.newString });
-          break;
-        case "unknown":
-          input = text(detail.input);
-          output = text(detail.output);
-          break;
-        case "plain_text":
-          input = detail.label || "";
-          output = detail.text || "";
-          break;
-        default:
-          output = text(detail);
-      }
-      if (item.error != null) output += `\n${text(item.error)}`;
-      return {
-        ...base,
-        kind: "tool",
-        name: item.name,
-        status: item.status,
-        input,
-        output,
-      };
+type Tool = Extract<Item, { type: "tool_call" }>["detail"];
+
+function toolText(detail: Tool): [string, string] {
+  switch (detail.type) {
+    case "shell": {
+      const input = [detail.cwd && `cwd: ${detail.cwd}`, detail.command].filter(Boolean).join("\n");
+      const exit = detail.exitCode == null ? "" : `\nexit code: ${detail.exitCode}`;
+      return [input, text(detail.output) + exit];
     }
-    case "error":
-    case "notification":
-      return { ...base, kind: "note", text: item.message };
-    case "todo":
-      return {
-        ...base,
-        kind: "note",
-        text: item.items
-          .map((task) => `- [${task.completed ? "x" : " "}] ${task.text}`)
-          .join("\n"),
-      };
-    default:
-      return {
-        ...base,
-        kind: "note",
-        text: "```json\n" + text(item) + "\n```",
-      };
+    case "read": {
+      const { filePath, offset, limit, content } = detail;
+      return [text({ filePath, offset, limit }), text(content)];
+    }
+    case "write": return [detail.filePath, text(detail.content)];
+    case "edit": {
+      const { oldString, newString } = detail;
+      return [detail.filePath, detail.unifiedDiff ?? text({ oldString, newString })];
+    }
+    case "unknown": return [text(detail.input), text(detail.output)];
+    case "plain_text": return [detail.label || "", detail.text || ""];
+    default: return ["", text(detail)];
   }
 }
 
-export async function capture(
-  agent: Pick<Agent, "timeline">,
-): Promise<Snapshot> {
-  let page = await agent.timeline.refetch({
-    direction: "tail",
-    limit: 200,
-    projection: "projected",
-  });
+export function normalize(item: Item, id: string, timestamp: string): Entry {
+  const base = { id, timestamp };
+  switch (item.type) {
+    case "user_message": return { ...base, kind: "user", text: item.text };
+    case "assistant_message": return { ...base, kind: "assistant", text: item.text };
+    case "reasoning": return { ...base, kind: "reasoning", text: item.text };
+    case "tool_call": {
+      const [input, result] = toolText(item.detail);
+      const output = item.error == null ? result : `${result}\n${text(item.error)}`;
+      return { ...base, kind: "tool", name: item.name, status: item.status, input, output };
+    }
+    case "error":
+    case "notification": return { ...base, kind: "note", text: item.message };
+    case "todo": {
+      const lines = item.items.map(task => `- [${task.completed ? "x" : " "}] ${task.text}`);
+      return { ...base, kind: "note", text: lines.join("\n") };
+    }
+    default: return { ...base, kind: "note", text: "```json\n" + text(item) + "\n```" };
+  }
+}
+
+export async function capture(agent: Pick<Agent, "timeline">): Promise<Snapshot> {
+  const options = { limit: 200, projection: "projected" } as const;
+  let page = await agent.timeline.refetch({ ...options, direction: "tail" });
   const epoch = page.epoch;
   const title = [...(page.agent?.title || "会话分享")].slice(0, 200).join("");
   const provider = page.agent?.provider;
@@ -113,14 +72,8 @@ export async function capture(
       throw new Error("读取期间会话历史发生变化，请重新预览");
     for (const entry of page.entries) {
       if (entries.has(entry.seqStart)) continue;
-      const normalized = await captureImages(
-        normalize(
-          entry.item,
-          `${entry.seqStart}-${entry.seqEnd}`,
-          entry.timestamp,
-        ),
-        cwd,
-      );
+      const item = normalize(entry.item, `${entry.seqStart}-${entry.seqEnd}`, entry.timestamp);
+      const normalized = await captureImages(item, cwd);
       size += Buffer.byteLength(JSON.stringify(normalized));
       if (entries.size >= 10000 || size > 24 * 1024 * 1024)
         throw new Error(
@@ -134,12 +87,7 @@ export async function capture(
     if (!cursor || cursors.has(key))
       throw new Error("会话历史分页未能继续，请重新预览");
     cursors.add(key);
-    page = await agent.timeline.refetch({
-      direction: "before",
-      cursor,
-      limit: 200,
-      projection: "projected",
-    });
+    page = await agent.timeline.refetch({ ...options, direction: "before", cursor });
   }
   if (!entries.size) throw new Error("这个会话还没有可分享的记录");
   return {

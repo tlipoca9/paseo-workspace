@@ -30,6 +30,7 @@
     "zod": "4.4.3"
   },
   "dependencies": {
+    "@paseo-ws/kit": "file:../../packages/plugin-kit",
     "mdast-util-from-markdown": "2.0.2"
   }
 }

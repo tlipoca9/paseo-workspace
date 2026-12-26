@@ -97,3 +97,40 @@ describe("parseUnifiedDiffToStructured", () => {
     assert.ok(add?.segments?.some((s) => s.changed && s.text === "inspect"));
   });
 });
+
+it("distinguishes file headers from content that looks like a patch header", () => {
+  const raw = "--- a/foo\r\n+++ b/foo\r\n@@ -9 +9 @@\r\n--- old\r\n+++ new\r\n";
+  const result = parseUnifiedDiffToStructured(raw);
+  assert.equal(result.added, 1);
+  assert.equal(result.removed, 1);
+  assert.equal(result.lines.find((l) => l.type === "add")?.text, "++ new");
+  assert.equal(result.lines.find((l) => l.type === "remove")?.oldLine, 9);
+});
+
+it("bounds work for unrelated files while preserving common edges and line numbers", () => {
+  const file = (label: string) =>
+    ["same", ...Array.from({ length: 700 }, (_, i) => label + i), "end"].join("\n");
+  const result = computeLineDiff(file("old"), file("new"));
+  assert.equal(result.added, 700);
+  assert.equal(result.removed, 700);
+  assert.equal(result.lines[1]?.oldLine, 2);
+  assert.equal(result.lines.at(-1)?.newLine, 701);
+});
+
+it("handles empty sides and normalizes line endings without losing blank lines", () => {
+  assert.equal(computeLineDiff("", "x\n\n").added, 2);
+  assert.equal(computeLineDiff("a\r\nb\r\n", "").removed, 2);
+  assert.equal(computeLineDiff("a\r\n", "a\n").unifiedText, "");
+});
+
+it("keeps changes to the final newline visible in both directions", () => {
+  for (const [before, after] of [
+    ["a", "a\n"],
+    ["a\r\n", "a"],
+  ] as const) {
+    const change = computeLineDiff(before, after);
+    assert.equal(change.added, 1);
+    assert.equal(change.removed, 1);
+    assert.match(change.unifiedText, /\\ No newline at end of file/);
+  }
+});

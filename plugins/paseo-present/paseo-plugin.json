@@ -1,0 +1,8 @@
+{
+  "id": "paseo-present",
+  "name": "Paseo Present",
+  "description": "Preview tables, Markdown, images, HTML, files and links in chat.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

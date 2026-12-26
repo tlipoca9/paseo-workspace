@@ -1,218 +1,54 @@
 import { defineTranslations } from "@getpaseo/plugin/client";
-import type { BgTaskStatus } from "../shared/contracts.ts";
 
 export const bgMessages = defineTranslations({
   resources: {
     en: {
-      // Surface titles & commands
-      panelTitle: "Background Tasks",
-      commandOpen: "Open Background Tasks",
-
-      // Quiet activity indicator accessible labels
-      activityRunning_one: "1 background task running",
-      activityRunning_other: "{{count}} background tasks running",
-      activityAttention_one: "1 background task did not pass",
-      activityAttention_other: "{{count}} background tasks did not pass",
-
-      // Plain human status labels
-      statusRunning: "Running",
-      statusCompleted: "Completed",
-      statusFailed: "Failed",
-      statusKilled: "Stopped",
-      statusTimedOut: "Timed out",
-      statusInterrupted: "Interrupted",
-
-      // Panel navigation & filters
-      scopeSession: "This session",
-      scopeAll: "All ({{count}})",
-      filterAll: "All",
-      filterRunning: "Running",
-      filterIssues: "Failed",
-      backToList: "Tasks",
-      clearFinished: "Clear finished",
-
-      // Panel empty states
-      emptyTitle: "No background tasks yet",
-      emptyBody:
-        "When an agent runs a background build, test suite, or monitor, you can inspect its live logs and control it here.",
-      emptySessionBody: "This session has no background tasks",
-      emptyFilterBody: "No tasks match the current filter",
-      selectTaskHint: "Select a task to inspect its logs",
-      actionViewAllTasks: "View all tasks ({{count}})",
-      actionResetFilter: "Show all statuses",
-
-      // Detail header & metadata
-      metaExitCode: "Exit {{code}}",
-      metaSignal: "Signal {{signal}}",
-      metaPid: "PID {{pid}}",
-      metaNotifyOn: "Notifies agent",
-      metaNotifyOff: "Silent",
-      metaSurvived: "Survived restart",
-      commandCollapse: "Hide script",
-      commandMoreLines: "+{{count}} lines",
-
-      // Actions
-      actionStop: "Stop",
-      actionRerun: "Re-run",
-      actionDismiss: "Dismiss",
-      actionRefresh: "Refresh",
-      actionCopyLogs: "Copy logs",
-      actionCopyCommand: "Copy command",
-      actionCopied: "Copied",
-      actionFollow: "Follow",
-      actionHead: "Head",
-      actionTail: "Tail",
-
-      // Log viewer
-      logSearchPlaceholder: "Filter logs…",
-      logSearchClear: "Clear log filter",
-      logTruncatedTail: "Showing last {{shown}} of {{total}}",
-      logTruncatedHead: "Showing first {{shown}} of {{total}}",
-      logWaiting: "Waiting for output…",
-      logEmpty: "No output recorded.",
-      logNoMatches: 'No lines match "{{query}}".',
-      logLoadError: "Could not read log file",
-
-      // Human-friendly notes
-      noteLegacyRestart: "Stopped during an earlier restart. Re-run to start a fresh attempt.",
-      noteUnexpectedExit:
-        "Process ended unexpectedly without an exit code (system reboot or force-kill). Re-run to start again.",
-      noteTimedOut: "Stopped automatically after reaching its time limit.",
-
-      // Toasts
-      toastStopped: 'Stop signal sent to "{{name}}"',
-      toastRerun: 'Started "{{name}}" again',
-      toastActionFailed: "Action failed: {{error}}",
-      toastCleared_one: "Cleared 1 finished task",
-      toastCleared_other: "Cleared {{count}} finished tasks",
-
-      // Relative time
-      timeJustNow: "just now",
-      timeMinutesAgo: "{{count}}m ago",
-      timeHoursAgo: "{{count}}h ago",
-      timeDaysAgo: "{{count}}d ago",
+      panelTitle: "Background Tasks", commandOpen: "Open Background Tasks",
+      activityRunning_one: "1 background task running", activityRunning_other: "{{count}} background tasks running",
+      activityAttention_one: "1 task needs attention", activityAttention_other: "{{count}} tasks need attention",
+      running: "Running", completed: "Completed", failed: "Failed", killed: "Stopped",
+      timed_out: "Timed out", interrupted: "Interrupted",
+      session: "This session", all: "All", issues: "Issues", back: "Tasks", clear: "Clear finished",
+      empty: "No background tasks yet", noTasks: "No tasks match these filters",
+      hint: "When an agent starts a background command, its status and live logs appear here.",
+      exit: "Exit {{code}}", notify: "Notifies agent", silent: "Silent", survived: "Survived restart",
+      collapse: "Hide script", more: "+{{count}} lines", justNow: "just now",
+      stop: "Stop", rerun: "Re-run", dismiss: "Dismiss", refresh: "Refresh",
+      copyLogs: "Copy logs", copyCommand: "Copy command", follow: "Follow", head: "Head", tail: "Tail",
+      search: "Filter logs…", reset: "Clear log filter", waiting: "Waiting for output…",
+      emptyLog: "No output recorded", noMatches: "No lines match this filter",
+      first: "First {{shown}} of {{total}}", last: "Last {{shown}} of {{total}}",
+      unexpectedExit: "Process ended without reporting an exit status. Check for a reboot or force-kill.",
+      timeout: "Stopped automatically after reaching the time limit.", spawnFailed: "Runner failed to start.",
+      unknownTask: "Task not found", ambiguousTask: "More than one task matches this ID",
+      alreadyFinished: "Task already finished", operationFailed: "Task operation failed",
+      missingFile: "File or directory not found", permissionDenied: "Check daemon file permissions",
+      diskFull: "Free up disk space and retry", ioFailed: "Check the task directory and retry",
+      stopped: "Stop signal sent", restarted: "Started again",
+      cleared_one: "Cleared one task", cleared_other: "Cleared {{count}} tasks",
     },
     "zh-CN": {
-      panelTitle: "后台任务",
-      commandOpen: "打开后台任务面板",
-
-      activityRunning_other: "{{count}} 个后台任务运行中",
-      activityAttention_other: "{{count}} 个后台任务未通过",
-
-      statusRunning: "运行中",
-      statusCompleted: "已完成",
-      statusFailed: "未通过",
-      statusKilled: "已停止",
-      statusTimedOut: "已超时",
-      statusInterrupted: "异常中断",
-
-      scopeSession: "当前会话",
-      scopeAll: "全部 ({{count}})",
-      filterAll: "全部",
-      filterRunning: "运行中",
-      filterIssues: "未通过",
-      backToList: "任务列表",
-      clearFinished: "清除已完成",
-
-      emptyTitle: "暂无后台任务",
-      emptyBody:
-        "当 Agent 在后台运行构建、测试或长时监控时，你可以在这里查看实时日志、筛选输出或随时控制进程。",
-      emptySessionBody: "当前会话暂无后台任务",
-      emptyFilterBody: "当前筛选条件下暂无匹配任务",
-      selectTaskHint: "选择左侧任务查看日志与详情",
-      actionViewAllTasks: "查看全部任务 ({{count}})",
-      actionResetFilter: "显示全部状态",
-
-      metaExitCode: "退出码 {{code}}",
-      metaSignal: "信号 {{signal}}",
-      metaPid: "PID {{pid}}",
-      metaNotifyOn: "完成后通知 Agent",
-      metaNotifyOff: "静默模式",
-      metaSurvived: "重启后无缝续跑",
-      commandCollapse: "收起脚本",
-      commandMoreLines: "+{{count}} 行",
-
-      actionStop: "停止",
-      actionRerun: "重新运行",
-      actionDismiss: "移除",
-      actionRefresh: "刷新",
-      actionCopyLogs: "复制日志",
-      actionCopyCommand: "复制命令",
-      actionCopied: "已复制",
-      actionFollow: "跟随最新",
-      actionHead: "查看头部",
-      actionTail: "查看尾部",
-
-      logSearchPlaceholder: "筛选日志…",
-      logSearchClear: "清除日志筛选",
-      logTruncatedTail: "显示尾部 {{shown}}（共 {{total}}）",
-      logTruncatedHead: "显示头部 {{shown}}（共 {{total}}）",
-      logWaiting: "等待输出…",
-      logEmpty: "暂无日志输出。",
-      logNoMatches: "没有包含「{{query}}」的日志行。",
-      logLoadError: "无法读取日志文件",
-
-      noteLegacyRestart: "任务在之前的重启中已中止，点击「重新运行」可重新发起。",
-      noteUnexpectedExit:
-        "进程未返回退出码即异常结束（可能因系统重启或被强杀），点击「重新运行」可重新发起。",
-      noteTimedOut: "已达到超时上限并自动停止。",
-
-      toastStopped: "已发送停止信号给「{{name}}」",
-      toastRerun: "已重新启动「{{name}}」",
-      toastActionFailed: "操作失败：{{error}}",
-      toastCleared_other: "已清除 {{count}} 个已完成任务",
-
-      timeJustNow: "刚刚",
-      timeMinutesAgo: "{{count}} 分钟前",
-      timeHoursAgo: "{{count}} 小时前",
-      timeDaysAgo: "{{count}} 天前",
+      panelTitle: "后台任务", commandOpen: "打开后台任务面板",
+      activityRunning_other: "{{count}} 个后台任务运行中", activityAttention_other: "{{count}} 个任务需要关注",
+      running: "运行中", completed: "已完成", failed: "未通过", killed: "已停止",
+      timed_out: "已超时", interrupted: "异常中断",
+      session: "当前会话", all: "全部", issues: "异常", back: "任务列表", clear: "清除已完成",
+      empty: "暂无后台任务", noTasks: "当前筛选条件下暂无匹配任务",
+      hint: "Agent 启动后台命令后，可以在这里查看运行状态和实时日志。",
+      exit: "退出码 {{code}}", notify: "完成后通知 Agent", silent: "静默模式", survived: "重启后续跑",
+      collapse: "收起脚本", more: "+{{count}} 行", justNow: "刚刚",
+      stop: "停止", rerun: "重新运行", dismiss: "移除", refresh: "刷新",
+      copyLogs: "复制日志", copyCommand: "复制命令", follow: "跟随最新", head: "头部", tail: "尾部",
+      search: "筛选日志…", reset: "清除日志筛选", waiting: "等待输出…",
+      emptyLog: "暂无日志输出", noMatches: "没有匹配的日志行",
+      first: "显示头部 {{shown}}（共 {{total}}）", last: "显示尾部 {{shown}}（共 {{total}}）",
+      unexpectedExit: "进程未返回退出码就结束了，请检查系统重启或强制终止记录。",
+      timeout: "已达到超时上限并自动停止。", spawnFailed: "后台进程启动失败。",
+      unknownTask: "找不到该任务", ambiguousTask: "此 ID 匹配多个任务",
+      alreadyFinished: "任务已结束", operationFailed: "任务操作失败",
+      missingFile: "文件或目录不存在", permissionDenied: "请检查 daemon 的文件读写权限",
+      diskFull: "磁盘已满，请清理空间后重试", ioFailed: "请检查任务目录后重试",
+      stopped: "已发送停止信号", restarted: "已重新启动", cleared_other: "已清除 {{count}} 个任务",
     },
   },
 });
-
-export function statusLabelKey(status: BgTaskStatus):
-  | "statusRunning"
-  | "statusCompleted"
-  | "statusFailed"
-  | "statusKilled"
-  | "statusTimedOut"
-  | "statusInterrupted" {
-  switch (status) {
-    case "running":
-      return "statusRunning";
-    case "completed":
-      return "statusCompleted";
-    case "failed":
-      return "statusFailed";
-    case "killed":
-      return "statusKilled";
-    case "timed_out":
-      return "statusTimedOut";
-    case "interrupted":
-      return "statusInterrupted";
-  }
-}
-
-export type HumanNoteKey = "noteLegacyRestart" | "noteUnexpectedExit" | "noteTimedOut";
-
-export function classifyHumanNote(
-  status: BgTaskStatus,
-  rawNote: string | null,
-): { key: HumanNoteKey } | { raw: string } | null {
-  if (rawNote) {
-    if (/Paseo\/plugin restart/i.test(rawNote)) {
-      return { key: "noteLegacyRestart" };
-    }
-    if (/without reporting status|reboot or SIGKILL/i.test(rawNote)) {
-      return { key: "noteUnexpectedExit" };
-    }
-    return { raw: rawNote };
-  }
-  if (status === "timed_out") {
-    return { key: "noteTimedOut" };
-  }
-  if (status === "interrupted") {
-    return { key: "noteUnexpectedExit" };
-  }
-  return null;
-}

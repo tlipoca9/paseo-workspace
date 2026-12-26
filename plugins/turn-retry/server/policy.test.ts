@@ -666,3 +666,30 @@ describe("evaluateTurnFinish (Antigravity transient upstream 404)", () => {
     );
   });
 });
+
+describe("overlapping Antigravity notices", () => {
+  it("prefers reload, then transient recovery, then quota as policies are disabled", () => {
+    const message = [
+      "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M1: model not found",
+      "NOT_FOUND (code 404): Requested entity was not found",
+      "Individual quota reached. Resets in 2m",
+    ].join("\n");
+    const event = makeAgyEvent({ outcome: { kind: "failed", error: { message } } });
+    const config = { ...TURN_RETRY_DEFAULTS };
+    assert.equal(evaluateTurnFinishDetailed(event, config).reason, "antigravity_model_reload");
+    config.antigravityModelReloadEnabled = false;
+    assert.equal(evaluateTurnFinishDetailed(event, config).reason, "antigravity_transient_not_found");
+    config.antigravityTransientRetryEnabled = false;
+    assert.equal(evaluateTurnFinishDetailed(event, config).reason, "antigravity_quota_resume");
+  });
+
+  it("parses a reset beyond the audit summary and honors the 400 character limit", () => {
+    const notice = "Individual quota reached.".padEnd(400 - "Resets in 2m".length) + "Resets in 2m";
+    const decide = (lastAssistantText: string) =>
+      evaluateTurnFinish(makeAgyEvent({ lastAssistantText }), TURN_RETRY_DEFAULTS);
+    const decision = decide(notice);
+    assert.equal(decision.action, "continue");
+    assert.equal(decision.delayMs, 150_000);
+    assert.deepEqual(decide(notice + "."), { action: "finish" });
+  });
+});

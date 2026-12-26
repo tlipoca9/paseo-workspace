@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { BackgroundTaskManager, deliverTerminalNotification } from "./server/manager.ts";
+import { BackgroundTaskManager, TaskError, deliverTerminalNotification } from "./server/manager.ts";
 import { createBgShellTools } from "./server/tools.ts";
 import {
   bgTaskDismissRpc,
@@ -12,16 +12,9 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const manager = new BackgroundTaskManager();
-  let boundPaseo: PaseoApi | null = null;
-
   const bindPaseo = (paseo: PaseoApi) => {
-    boundPaseo = paseo;
-    manager.setTerminalNotifier(async (finished) => {
-      if (!boundPaseo) return;
-      await deliverTerminalNotification(boundPaseo, finished);
-    });
+    manager.setTerminalNotifier(async task => { await deliverTerminalNotification(paseo, task); });
   };
-
   const tools = createBgShellTools(manager, bindPaseo);
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -52,68 +45,31 @@ export default function contribute(server: PluginServerContext) {
     signal.addEventListener("abort", () => unsub(), { once: true });
   });
 
-  server.handle(bgTaskLogsRpc, async (input, { paseo }) => {
+  const ioCodes = {
+    ENOENT: "missingFile", EACCES: "permissionDenied", EPERM: "permissionDenied", ENOSPC: "diskFull",
+  } as const;
+
+  async function perform<T>(paseo: PaseoApi, action: () => T) {
     bindPaseo(paseo);
     try {
-      const res = await manager.readLogsById(input.taskId, {
-        maxBytes: input.maxBytes,
-        tail: input.tail,
-      });
-      return {
-        ok: true,
-        task: res.task,
-        content: res.content,
-        truncated: res.truncated,
-        totalBytes: res.totalBytes,
-        error: null,
-      };
+      return { ok: true as const, ...await action() };
     } catch (error) {
-      return {
-        ok: false,
-        task: null,
-        content: "",
-        truncated: false,
-        totalBytes: 0,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      if (error instanceof TaskError) return { ok: false as const, error: error.code };
+      const io = error as NodeJS.ErrnoException;
+      const code = ioCodes[io?.code as keyof typeof ioCodes] ?? "ioFailed";
+      return { ok: false as const, error: code, path: io?.path };
     }
-  });
+  }
 
-  server.handle(bgTaskKillRpc, async (input, { paseo }) => {
+  server.handle(bgTaskLogsRpc, (input, { paseo }) =>
+    perform(paseo, () => manager.readLogs(undefined, input.taskId, input)));
+  server.handle(bgTaskKillRpc, ({ taskId }, { paseo }) =>
+    perform(paseo, () => ({ task: manager.kill(undefined, taskId) })));
+  server.handle(bgTaskRerunRpc, ({ taskId }, { paseo }) =>
+    perform(paseo, async () => ({ task: await manager.rerunById(taskId) })));
+  server.handle(bgTaskDismissRpc, (input, { paseo }) => {
     bindPaseo(paseo);
-    try {
-      const task = manager.killById(input.taskId);
-      return { ok: true, task, error: null };
-    } catch (error) {
-      return {
-        ok: false,
-        task: null,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  });
-
-  server.handle(bgTaskRerunRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
-    try {
-      const task = await manager.rerunById(input.taskId);
-      return { ok: true, task, error: null };
-    } catch (error) {
-      return {
-        ok: false,
-        task: null,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  });
-
-  server.handle(bgTaskDismissRpc, async (input, { paseo }) => {
-    bindPaseo(paseo);
-    const removed = manager.dismiss({
-      taskId: input.taskId,
-      agentId: input.agentId,
-    });
-    return { ok: true, removed };
+    return { ok: true, removed: manager.dismiss(input) };
   });
 
   return () => {

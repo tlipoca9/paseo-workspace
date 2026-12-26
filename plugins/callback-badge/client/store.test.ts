@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { FinishSubscriptionItem } from "./select.ts";
-import { createCallbackStore, type FinishSubscriptionsSource } from "./store.ts";
+import type { FinishSubscriptionItem } from "./callbacks.ts";
+import { createCallbackStore, type FinishSubscriptionsSource } from "./callbacks.ts";
 
 function sub(
   id: string,

@@ -2,14 +2,22 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  deliverTerminalNotification,
+  TaskError,
   MAX_LOG_READ_BYTES,
   type BackgroundTaskManager,
 } from "./manager.ts";
 
+function toolError(error: unknown) {
+  return {
+    isError: true,
+    text: error instanceof Error ? error.message : String(error),
+    structuredContent: { code: error instanceof TaskError ? error.code : "operationFailed" },
+  };
+}
+
 export function createBgShellTools(
   manager: BackgroundTaskManager,
-  onPaseo?: (paseo: PaseoApi) => void,
+  onPaseo: (paseo: PaseoApi) => void,
 ): AgentToolDefinition[] {
   const bgRun = defineAgentTool({
     name: "bg_run",
@@ -32,7 +40,7 @@ export function createBgShellTools(
         .describe("Automatically wake this agent with a terminal notification on finish (default true)."),
     }),
     async execute(input, { agent, paseo }) {
-      onPaseo?.(paseo);
+      onPaseo(paseo);
       const agentWithWs = agent as typeof agent & { workspaceId?: string | null };
       let workspaceId: string | null = agentWithWs.workspaceId ?? null;
       if (!workspaceId) {
@@ -43,23 +51,21 @@ export function createBgShellTools(
           // Best-effort workspace association for the workspace activity indicator.
         }
       }
-      const task = await manager.start({
-        agentId: agent.id,
-        workspaceId,
-        cwd: agent.cwd,
-        name: input.name,
-        command: input.command,
-        timeoutSeconds: input.timeoutSeconds,
-        notifyOnCompletion: input.notifyOnCompletion,
-        onTerminal: async (finished) => {
-          await deliverTerminalNotification(paseo, finished);
-        },
-      });
+      try {
+        const task = await manager.start({
+          agentId: agent.id,
+          workspaceId,
+          cwd: agent.cwd,
+          ...input,
+        });
 
-      return {
-        text: `Started background task "${task.name}" (taskId: ${task.id}, pid: ${task.pid ?? "unknown"}, logPath: ${task.logPath}).`,
-        structuredContent: { ...task },
-      };
+        return {
+          text: `Started background task "${task.name}" (taskId: ${task.id}, pid: ${task.pid ?? "unknown"}, logPath: ${task.logPath}).`,
+          structuredContent: { ...task },
+        };
+      } catch (error) {
+        return toolError(error);
+      }
     },
   });
 
@@ -72,7 +78,7 @@ export function createBgShellTools(
       taskId: z.string().optional().describe("Optional taskId or unambiguous prefix."),
     }),
     execute(input, { agent, paseo }) {
-      onPaseo?.(paseo);
+      onPaseo(paseo);
       try {
         const tasks = manager.getStatus(agent.id, input.taskId);
         if (tasks.length === 0) {
@@ -87,10 +93,7 @@ export function createBgShellTools(
           structuredContent: { tasks },
         };
       } catch (error) {
-        return {
-          isError: true,
-          text: error instanceof Error ? error.message : String(error),
-        };
+        return toolError(error);
       }
     },
   });
@@ -112,12 +115,9 @@ export function createBgShellTools(
       tail: z.boolean().optional().describe("Read tail when true (default), head when false."),
     }),
     async execute(input, { agent, paseo }) {
-      onPaseo?.(paseo);
+      onPaseo(paseo);
       try {
-        const res = await manager.readLogs(agent.id, input.taskId, {
-          maxBytes: input.maxBytes,
-          tail: input.tail,
-        });
+        const res = await manager.readLogs(agent.id, input.taskId, input);
         const header = `[${res.task.id}] ${res.task.name} (${res.task.status}, ${res.totalBytes} bytes${res.truncated ? ", truncated" : ""})`;
         return {
           text: `${header}\n\n${res.content || "(empty log)"}`,
@@ -130,10 +130,7 @@ export function createBgShellTools(
           },
         };
       } catch (error) {
-        return {
-          isError: true,
-          text: error instanceof Error ? error.message : String(error),
-        };
+        return toolError(error);
       }
     },
   });
@@ -146,7 +143,7 @@ export function createBgShellTools(
       taskId: z.string().min(1).describe("Task ID or unambiguous prefix to stop."),
     }),
     execute(input, { agent, paseo }) {
-      onPaseo?.(paseo);
+      onPaseo(paseo);
       try {
         const task = manager.kill(agent.id, input.taskId);
         return {
@@ -154,10 +151,7 @@ export function createBgShellTools(
           structuredContent: { ...task },
         };
       } catch (error) {
-        return {
-          isError: true,
-          text: error instanceof Error ? error.message : String(error),
-        };
+        return toolError(error);
       }
     },
   });

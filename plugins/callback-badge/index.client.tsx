@@ -1,15 +1,11 @@
+import { defineTranslations, type PluginClientContext, type PluginText } from "@getpaseo/plugin/client";
 import {
-  defineTranslations,
-  type PluginClientContext,
-  type PluginText,
-} from "@getpaseo/plugin/client";
-import { createActivityIndicatorReconciler } from "./client/controller";
-import {
+  createCallbackIndicators,
+  createCallbackStore,
   deriveWorkspaceActivityIndicators,
   type CallbackActivityIndicatorState,
   type WatchedChildSummary,
-} from "./client/select";
-import { createCallbackStore } from "./client/store";
+} from "./client/callbacks.ts";
 
 const messages = defineTranslations({
   resources: {
@@ -48,15 +44,13 @@ export default function contribute(client: PluginClientContext) {
   const backgroundCallerIds = new Set<string>();
   const watchedChildrenById = new Map<string, WatchedChildSummary>();
   const lifetime = new AbortController();
-  let stopped = false;
 
-  const reconciler = createActivityIndicatorReconciler<PluginText>({
-    addActivityIndicator: (contribution) => client.addActivityIndicator(contribution),
-    formatLabel: formatIndicatorLabel,
-  });
+  const reconciler = createCallbackIndicators(
+    input => client.addActivityIndicator(input), formatIndicatorLabel,
+  );
 
   const syncIndicators = () => {
-    if (stopped) return;
+    if (lifetime.signal.aborted) return;
     const desired = deriveWorkspaceActivityIndicators(store.getAllWorkspaceSubscriptions(), {
       backgroundCallerIds,
       watchedChildrenById,
@@ -65,11 +59,8 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const applyAgent = (agent: ObservedAgent) => {
-    if (agent.background) {
-      backgroundCallerIds.add(agent.id);
-    } else {
-      backgroundCallerIds.delete(agent.id);
-    }
+    if (agent.background) backgroundCallerIds.add(agent.id);
+    else backgroundCallerIds.delete(agent.id);
     watchedChildrenById.set(agent.id, {
       id: agent.id,
       title: agent.title ?? null,
@@ -82,19 +73,17 @@ export default function contribute(client: PluginClientContext) {
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
     .then(({ subscription }) => {
-      if (stopped) return;
+      if (lifetime.signal.aborted) return;
       subscription.subscribe({
         snapshot: ({ entries }) => {
-          if (stopped) return;
+          if (lifetime.signal.aborted) return;
           backgroundCallerIds.clear();
           watchedChildrenById.clear();
-          for (const { agent } of entries) {
-            applyAgent(agent);
-          }
+          for (const { agent } of entries) applyAgent(agent);
           syncIndicators();
         },
         update: (message) => {
-          if (stopped || message.type !== "agent_update") return;
+          if (lifetime.signal.aborted || message.type !== "agent_update") return;
           const update = message.payload;
           if (update.kind === "remove") {
             backgroundCallerIds.delete(update.agentId);
@@ -107,15 +96,12 @@ export default function contribute(client: PluginClientContext) {
       });
     })
     .catch((error) => {
-      if (!stopped) {
-        console.error("Callback Badge: agent observation failed", error);
-      }
+      if (!lifetime.signal.aborted) console.error("Callback Badge: agent observation failed", error);
     });
 
   syncIndicators();
 
   return () => {
-    stopped = true;
     lifetime.abort();
     unsubscribeStore();
     reconciler.dispose();

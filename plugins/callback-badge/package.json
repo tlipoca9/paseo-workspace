@@ -13,7 +13,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test client/*.test.ts"
+    "test": "node --import tsx --test client/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/client": "file:../../../../github.com/tlipoca9/paseo/packages/client",
@@ -22,6 +22,10 @@
     "@types/node": "^22.15.3",
     "@types/react": "~19.2.0",
     "react": "19.1.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@paseo-ws/kit": "file:../../packages/plugin-kit"
   }
 }

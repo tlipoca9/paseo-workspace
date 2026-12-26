@@ -1,24 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { CallbackActivityIndicatorState } from "./select.ts";
-import {
-  createActivityIndicatorReconciler,
-  type ActivityIndicatorContributionInput,
-  type ActivityIndicatorHandle,
-} from "./controller.ts";
+import { createCallbackIndicators, type CallbackActivityIndicatorState } from "./callbacks.ts";
 
-describe("createActivityIndicatorReconciler", () => {
+type Input = { id: string; workspaceId: string; tone: string; label: string };
+
+describe("createCallbackIndicators", () => {
   it("adds, updates, skips no-ops, removes idle workspaces, and cleans up on dispose", () => {
-    const added: ActivityIndicatorContributionInput<string>[] = [];
+    const added: Input[] = [];
     const updates: Array<{
       id: string;
       workspaceId: string;
-      patch: Partial<Pick<ActivityIndicatorContributionInput<string>, "tone" | "label">>;
+      patch: Partial<Pick<Input, "tone" | "label">>;
     }> = [];
     const removed: Array<{ id: string; workspaceId: string }> = [];
 
-    const reconciler = createActivityIndicatorReconciler<string>({
-      addActivityIndicator(contribution): ActivityIndicatorHandle<string> {
+    const reconciler = createCallbackIndicators<string>(
+      contribution => {
         added.push(contribution);
         return {
           update(patch) {
@@ -29,12 +26,12 @@ describe("createActivityIndicatorReconciler", () => {
           },
         };
       },
-      formatLabel(state) {
+      state => {
         return state.childNames.length > 0
           ? `waiting:${state.count}:${state.childNames.join(",")}`
           : `waiting:${state.count}`;
       },
-    });
+    );
 
     const runningState: CallbackActivityIndicatorState = {
       count: 1,
