@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useTrailAnimation } from "../animation-gate";
 import {
@@ -13,15 +13,20 @@ import {
   computeStepTrailTiming,
   formatStepTrailDuration,
   groupFileEdits,
+  reasoningPayload,
   summarizeTrailEntry,
   toolPayload,
   type StepTrailEntrySummary,
   type StepTrailPayload,
 } from "../model";
 import { splitTrailingEllipsis } from "../persona-copy";
-import { useCollapseMotion } from "../collapse-motion";
+import {
+  computeOpenVisibleSlots,
+  prefersReducedMotion,
+  useCollapseMotion,
+} from "../collapse-motion";
 import { trackPointerGlow } from "../pointer-glow";
-import { holdRowBeforeExpand, isElementAtChatBottom } from "../scroll-anchor";
+import { holdRowBeforeExpand, holdRowForDisclosure, isElementAtChatBottom } from "../scroll-anchor";
 import { type OpenFileHandler } from "./code-block";
 import { FileChangesView } from "./file-changes-view";
 import { ReasoningCard } from "./reasoning-card";
@@ -76,7 +81,7 @@ function railSegmentStyle(index: number, total: number): CSSProperties | undefin
   } as CSSProperties;
 }
 
-function TrailNode({
+const TrailNode = memo(function TrailNode({
   entry,
   running,
   index,
@@ -100,7 +105,7 @@ function TrailNode({
       </span>
     </div>
   );
-}
+});
 
 function TrailHeading({ presentation, count }: { presentation: Presentation; count: string }) {
   const { base, hasEllipsis } = splitTrailingEllipsis(presentation.headline);
@@ -148,12 +153,19 @@ interface StepTrailProps {
   data: StepTrailPayload;
 }
 
+type StagedOpenSlice =
+  | { mode: "head"; count: number }
+  | { mode: "tail"; startIndex: number }
+  | null;
+
 export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: StepTrailProps) {
   const disclosure = useCollapseMotion(false);
   const [view, setView] = useState<"steps" | "files">("steps");
   const [tabAnimKey, setTabAnimKey] = useState(0);
+  const [staged, setStaged] = useState<StagedOpenSlice>(null);
   const summary = useRef<HTMLButtonElement>(null);
   const initialIdsRef = useRef<Set<string>>(new Set());
+  const pendingTailPinRef = useRef<{ scroller: HTMLElement; prevScrollHeight: number } | null>(null);
   const { entries, isTail, endedAt, groupKey } = data;
   const summaries = useMemo(() => entries.map(summarizeTrailEntry), [entries]);
   const files = useMemo(() => groupFileEdits(summaries), [summaries]);
@@ -171,13 +183,31 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
     arrivedLiveRef.current = claimLiveArrival(arrivalKey, presentation.isActive);
   }
   useTrailAnimation(summary, presentation.isActive);
+  const stepLabel = (n: number) => `${n} ${n === 1 ? "step" : "steps"}`;
   const duration = !presentation.isActive && formatStepTrailDuration(timing.durationMs);
-  const count = `${presentation.count} 步` + (duration ? " · " + duration : "");
+  const count = stepLabel(presentation.count) + (duration ? " · " + duration : "");
   const canSwitch = entries.length >= 2 && files.size > 0;
   const showTrailCollapse =
     canSwitch && view === "files" ? files.size >= 3 : entries.length >= 4;
 
   const visibleItemCount = canSwitch && view === "files" ? files.size : entries.length;
+
+  useEffect(() => {
+    if (!disclosure.mounted) {
+      pendingTailPinRef.current = null;
+      setStaged(null);
+    }
+  }, [disclosure.mounted]);
+
+  useLayoutEffect(() => {
+    const pin = pendingTailPinRef.current;
+    if (!pin || staged !== null) return;
+    pendingTailPinRef.current = null;
+    const delta = pin.scroller.scrollHeight - pin.prevScrollHeight;
+    if (delta > 0) {
+      pin.scroller.scrollTop += delta;
+    }
+  }, [staged]);
 
   function toggle() {
     if (!disclosure.open) {
@@ -187,7 +217,30 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
       }
       initialIdsRef.current = new Set(entries.map((entry) => entry.id));
       setTabAnimKey(0);
-      disclosure.openNow({ anchorBottom, itemCount: visibleItemCount });
+      const isStepsView = !(canSwitch && view === "files");
+      const visibleSlots = computeOpenVisibleSlots(summary.current);
+      const nextStaged: StagedOpenSlice =
+        isStepsView && !prefersReducedMotion() && entries.length > visibleSlots
+          ? anchorBottom
+            ? { mode: "tail", startIndex: Math.max(0, entries.length - visibleSlots) }
+            : { mode: "head", count: visibleSlots }
+          : null;
+      setStaged(nextStaged);
+      disclosure.openNow({
+        anchorBottom,
+        itemCount: visibleItemCount,
+        hasDeferredOffscreen: nextStaged !== null,
+        onSettled: nextStaged
+          ? (scroller) => {
+              if (nextStaged.mode === "tail" && scroller) {
+                pendingTailPinRef.current = { scroller, prevScrollHeight: scroller.scrollHeight };
+              } else if (nextStaged.mode === "head") {
+                holdRowForDisclosure(summary.current, "top");
+              }
+              setStaged(null);
+            }
+          : undefined,
+      });
     } else {
       disclosure.closeAnimated(disclosure.bodyRef, summary, {
         triggerEdge: "top",
@@ -197,7 +250,10 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
   }
 
   function selectView(next: "steps" | "files") {
-    if (next === view) return;
+    if (next === view || !disclosure.open) return;
+    disclosure.settleNow();
+    pendingTailPinRef.current = null;
+    setStaged(null);
     if (next === "steps") {
       initialIdsRef.current = new Set(entries.map((entry) => entry.id));
     }
@@ -247,6 +303,7 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
               type="button"
               role="tab"
               aria-selected={view === "steps"}
+              tabIndex={disclosure.closing ? -1 : undefined}
               className="lumen-seg-btn"
               onClick={() => selectView("steps")}
             >
@@ -256,6 +313,7 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
               type="button"
               role="tab"
               aria-selected={view === "files"}
+              tabIndex={disclosure.closing ? -1 : undefined}
               className="lumen-seg-btn"
               onClick={() => selectView("files")}
             >
@@ -296,39 +354,47 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
                   <FileChangesView files={files} cwd={cwd} openFile={openFile} />
                 ) : (
                   <div>
-                    {entries.map(({ id, kind, data }, index) => (
-                      <div
-                        key={id}
-                        className="lumen-trail-step"
-                        data-cascade={initialIdsRef.current.has(id) ? undefined : "live"}
-                      >
-                        <TrailNode
-                          entry={summaries[index]!}
-                          running={running}
-                          index={index}
-                          total={entries.length}
-                        />
-                        {kind === "lumen-reasoning" ? (
-                          <ReasoningCard
-                            actor={actor}
-                            running={running}
-                            data={{
-                              text: typeof data.text === "string" ? data.text : "",
-                              phase: typeof data.phase === "string" ? data.phase : undefined,
-                            }}
-                          />
-                        ) : (
-                          <ToolCard
-                            agentId={agentId}
-                            running={running}
-                            cwd={cwd}
-                            openFile={openFile}
-                            data={toolPayload(data)}
-                            inTrail
-                          />
-                        )}
-                      </div>
-                    ))}
+                    {(() => {
+                      const sliceStart =
+                        staged?.mode === "tail" ? Math.min(staged.startIndex, entries.length) : 0;
+                      const sliceEnd =
+                        staged?.mode === "head" ? Math.min(staged.count, entries.length) : entries.length;
+                      return entries.slice(sliceStart, sliceEnd).map(({ id, kind, data }, offset) => {
+                        const index = sliceStart + offset;
+                        const summaryEntry = summaries[index]!;
+                        const stepRunning = running && summaryEntry.status === "running";
+                        return (
+                          <div
+                            key={id}
+                            className="lumen-trail-step"
+                            data-cascade={initialIdsRef.current.has(id) ? undefined : "live"}
+                          >
+                            <TrailNode
+                              entry={summaryEntry}
+                              running={stepRunning}
+                              index={index}
+                              total={entries.length}
+                            />
+                            {kind === "lumen-reasoning" ? (
+                              <ReasoningCard
+                                actor={actor}
+                                running={stepRunning}
+                                data={reasoningPayload(data)}
+                              />
+                            ) : (
+                              <ToolCard
+                                agentId={agentId}
+                                running={stepRunning}
+                                cwd={cwd}
+                                openFile={openFile}
+                                data={toolPayload(data)}
+                                inTrail
+                              />
+                            )}
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 )}
               </div>
@@ -345,8 +411,8 @@ export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: 
                 </span>
                 <span>
                   {canSwitch && view === "files"
-                    ? `收起文件变更 · ${files.size} 个`
-                    : `收起全部 · ${entries.length} 步`}
+                    ? `收起文件变更 · ${files.size} ${files.size === 1 ? "file" : "files"}`
+                    : `收起全部 · ${stepLabel(entries.length)}`}
                 </span>
               </button>
             )}

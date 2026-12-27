@@ -1,4 +1,10 @@
-import { computeLineDiff, parseUnifiedDiffToStructured, type StructuredDiffLine } from "./diff.ts";
+import {
+  computeLineDiff,
+  countLineDiffChanges,
+  countUnifiedDiffChanges,
+  parseUnifiedDiffToStructured,
+  type StructuredDiffLine,
+} from "./diff.ts";
 import { isGeminiActor } from "./mascot-assets.ts";
 import { normalizeToolActionKind, pickPersonaActionLine } from "./persona-copy.ts";
 import { parseShellOutputEnvelope } from "./shell-output.ts";
@@ -240,13 +246,29 @@ function fileEdit({ detail, input, filePath }: Context, write: boolean) {
 }
 type FileEdit = ReturnType<typeof fileEdit>;
 
-function describeEdit(edit: FileEdit): Summary {
+function describeEdit(edit: FileEdit, headerOnly = false): Summary {
   const { filePath, before, after, patch, created, deleted, write } = edit;
   const file = fileInfo(filePath);
   if (created || write) {
     const lines = after ? after.replace(/\n$/, "").split("\n").length : 0;
     return { ...file, category: "write", verb: created ? "Create" : "Write", code: after,
       isNewFile: created, fileBadge: [created && "new", count(lines, "line")].filter(Boolean).join(" · ") };
+  }
+  if (headerOnly) {
+    const counts = patch
+      ? countUnifiedDiffChanges(patch)
+      : before !== undefined && after !== undefined
+        ? countLineDiffChanges(before, after)
+        : undefined;
+    const hasDiff = Boolean(patch || (counts && (counts.added > 0 || counts.removed > 0)));
+    return {
+      ...file,
+      category: "edit",
+      verb: deleted ? "Delete" : "Edit",
+      diff: hasDiff ? "\u0000" : undefined,
+      diffAdded: counts?.added,
+      diffRemoved: counts?.removed,
+    };
   }
   const diff = patch ? parseUnifiedDiffToStructured(patch)
     : before !== undefined && after !== undefined ? computeLineDiff(before, after) : undefined;
@@ -359,11 +381,36 @@ function plan({ detail, input, title }: Context): Summary {
   return { category: "plan", verb: "Plan", target, output };
 }
 
+const SHORT_STATUS_VERB_MAX = 24;
+
 function plainText({ detail, name }: Context): Summary {
+  const label = str(detail.label)?.trim();
   const text = str(detail.text)?.trim();
-  const target = str(text?.split("\n")[0], name) ?? "Status update";
-  return { category: "status", verb: str(detail.label) ?? "Status", target,
-    output: text !== target ? text : undefined };
+  const shortLabel =
+    label && !label.includes("\n") && label.length <= SHORT_STATUS_VERB_MAX ? label : undefined;
+  if (shortLabel) {
+    const firstLine = str(text?.split(/\r?\n/).find(line => line.trim()));
+    const target = firstLine ?? str(name) ?? "Status update";
+    return {
+      category: "status",
+      verb: shortLabel,
+      target,
+      output: text && text !== target ? text : undefined,
+    };
+  }
+  const source = label ?? text;
+  const firstLine = str(source?.split(/\r?\n/).find(line => line.trim()));
+  const target = firstLine ?? str(name) ?? "Status update";
+  const outputParts = [
+    label && (label !== target || label.length > 100) ? label : undefined,
+    text && text !== label && text !== target ? text : undefined,
+  ].filter(Boolean);
+  return {
+    category: "status",
+    verb: "Status",
+    target,
+    output: outputParts.length ? outputParts.join("\n\n") : undefined,
+  };
 }
 
 const hintKeys = [
@@ -421,12 +468,12 @@ function other(c: Context): Summary {
 }
 
 // Use the same rules for collapsed trail summaries and expanded cards.
-type Rule = { kind: ToolCategory; describe: (c: Context) => Summary };
+type Rule = { kind: ToolCategory; describe: (c: Context, headerOnly?: boolean) => Summary };
 const rules: Record<string, Rule> = {
   shell: { kind: "shell", describe: shell },
   read: { kind: "read", describe: read },
-  edit: { kind: "edit", describe: c => describeEdit(fileEdit(c, false)) },
-  write: { kind: "write", describe: c => describeEdit(fileEdit(c, true)) },
+  edit: { kind: "edit", describe: (c, headerOnly) => describeEdit(fileEdit(c, false), headerOnly) },
+  write: { kind: "write", describe: (c, headerOnly) => describeEdit(fileEdit(c, true), headerOnly) },
   search: { kind: "search", describe: search },
   fetch: { kind: "fetch", describe: fetchSummary },
   sub_agent: { kind: "task", describe: task },
@@ -455,9 +502,26 @@ function duration(detail: Fields) {
   return number(detail.durationMs) || (number(detail.durationSeconds) ?? 0) * 1000 || undefined;
 }
 
-export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall {
+const normalizedFullCache = new WeakMap<LiveToolCallPayload, NormalizedToolCall>();
+const normalizedHeaderCache = new WeakMap<LiveToolCallPayload, NormalizedToolCall>();
+const toolPayloadCache = new WeakMap<Fields, LiveToolCallPayload>();
+const reasoningPayloadCache = new WeakMap<Fields, LiveReasoningPayload>();
+const trailSummaryCache = new WeakMap<StepTrailEntry, StepTrailEntrySummary & { edit?: FileEdit }>();
+
+export function normalizeToolCall(
+  data: LiveToolCallPayload,
+  options?: { headerOnly?: boolean },
+): NormalizedToolCall {
+  const headerOnly = options?.headerOnly === true;
+  if (headerOnly) {
+    const fullCached = normalizedFullCache.get(data);
+    if (fullCached) return fullCached;
+  }
+  const cache = headerOnly ? normalizedHeaderCache : normalizedFullCache;
+  const cached = cache.get(data);
+  if (cached) return cached;
   const c = context(data);
-  const tool = resolveRule(c).describe(c);
+  const tool = resolveRule(c).describe(c, headerOnly);
   const error = str(data.error);
   const canDiagnose = c.status === "failed" || !!tool.exitCode || !!tool.agentNotification?.failed;
   const hasExpandableBody = Boolean(error || canDiagnose || tool.output || tool.code || tool.diff ||
@@ -465,28 +529,63 @@ export function normalizeToolCall(data: LiveToolCallPayload): NormalizedToolCall
     tool.subagentActions?.length || tool.worktreeCommands?.length || tool.paramRows?.length || tool.rawInputJson ||
     tool.truncatedFilePath || tool.commandExtraLines || (tool.command &&
       (tool.subpath || tool.command.length > 64 || c.status === "running")));
-  return { ...tool, error, status: c.status, durationMs: duration(c.detail) ?? tool.durationMs,
-    canDiagnose, hasExpandableBody };
+  const normalized: NormalizedToolCall = {
+    ...tool,
+    ...(headerOnly && tool.diff === "\u0000" ? { diff: undefined } : {}),
+    error,
+    status: c.status,
+    durationMs: duration(c.detail) ?? tool.durationMs,
+    canDiagnose,
+    hasExpandableBody,
+  };
+  cache.set(data, normalized);
+  return normalized;
 }
 
 export function toolPayload(data: Fields): LiveToolCallPayload {
-  return { name: str(data.name) ?? "", status: str(data.status) ?? "completed",
-    detail: record(data.detail), metadata: record(data.metadata), agentMessage: record(data.agentMessage),
-    error: str(data.error) };
+  const cached = toolPayloadCache.get(data);
+  if (cached) return cached;
+  const payload: LiveToolCallPayload = {
+    name: str(data.name) ?? "",
+    status: str(data.status) ?? "completed",
+    detail: record(data.detail),
+    metadata: record(data.metadata),
+    agentMessage: record(data.agentMessage),
+    error: str(data.error),
+  };
+  toolPayloadCache.set(data, payload);
+  return payload;
+}
+
+export function reasoningPayload(data: Fields): LiveReasoningPayload {
+  const cached = reasoningPayloadCache.get(data);
+  if (cached) return cached;
+  const payload: LiveReasoningPayload = {
+    text: typeof data.text === "string" ? data.text : "",
+    phase: typeof data.phase === "string" ? data.phase : undefined,
+  };
+  reasoningPayloadCache.set(data, payload);
+  return payload;
 }
 
 export function summarizeTrailEntry(entry: StepTrailEntry): StepTrailEntrySummary & { edit?: FileEdit } {
+  const cached = trailSummaryCache.get(entry);
+  if (cached) return cached;
   const { id, sourceId, data } = entry;
+  let result: StepTrailEntrySummary & { edit?: FileEdit };
   if (entry.kind === "lumen-reasoning") {
-    return { id, sourceId, kind: entry.kind, toolKind: "reasoning",
+    result = { id, sourceId, kind: entry.kind, toolKind: "reasoning",
       status: data.phase === "streaming" ? "running" : "completed" };
+  } else {
+    const c = context(toolPayload(data));
+    const { kind } = resolveRule(c);
+    const git = kind === "shell" && isGit(c, formatShellDisplayCommand(shellCommand(c)).display);
+    const changed = (kind === "edit" || kind === "write") && c.filePath && c.status !== "failed" && c.status !== "canceled";
+    result = { id, sourceId, kind: "lumen-tool-call", toolKind: git ? "git" : kind, status: c.status,
+      edit: changed ? fileEdit(c, kind === "write") : undefined };
   }
-  const c = context(toolPayload(data));
-  const { kind } = resolveRule(c);
-  const git = kind === "shell" && isGit(c, formatShellDisplayCommand(shellCommand(c)).display);
-  const changed = (kind === "edit" || kind === "write") && c.filePath && c.status !== "failed" && c.status !== "canceled";
-  return { id, sourceId, kind: "lumen-tool-call", toolKind: git ? "git" : kind, status: c.status,
-    edit: changed ? fileEdit(c, kind === "write") : undefined };
+  trailSummaryCache.set(entry, result);
+  return result;
 }
 
 export function groupFileEdits(entries: readonly ReturnType<typeof summarizeTrailEntry>[]) {

@@ -35,12 +35,14 @@ function highlightPairs(lines: StructuredDiffLine[]) {
   }
 }
 
-export function parseUnifiedDiffToStructured(unifiedText: string) {
-  const lines: StructuredDiffLine[] = [];
-  let oldLine = 1,
-    newLine = 1,
-    added = 0,
-    removed = 0;
+function walkUnifiedDiff(
+  unifiedText: string,
+  onLine?: (line: StructuredDiffLine) => void,
+): { added: number; removed: number } {
+  let oldLine = 1;
+  let newLine = 1;
+  let added = 0;
+  let removed = 0;
   let remaining = 0;
   for (const raw of unifiedText.split(/\r?\n/)) {
     const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw);
@@ -48,26 +50,35 @@ export function parseUnifiedDiffToStructured(unifiedText: string) {
       oldLine = Number(header[1]);
       newLine = Number(header[3]);
       remaining = Number(header[2] ?? 1) + Number(header[4] ?? 1);
-      lines.push({ type: "hunk", text: raw });
+      if (onLine) onLine({ type: "hunk", text: raw });
       continue;
     }
     if (!remaining && /^(---|\+\+\+)\s/.test(raw)) continue;
-    const text = raw.slice(1);
     if (raw.startsWith("+")) {
-      lines.push({ type: "add", text, newLine: newLine++ });
+      if (onLine) onLine({ type: "add", text: raw.slice(1), newLine: newLine++ });
       added++;
+      remaining = Math.max(0, remaining - 1);
     } else if (raw.startsWith("-")) {
-      lines.push({ type: "remove", text, oldLine: oldLine++ });
+      if (onLine) onLine({ type: "remove", text: raw.slice(1), oldLine: oldLine++ });
       removed++;
+      remaining = Math.max(0, remaining - 1);
     } else if (raw.startsWith(" ")) {
-      lines.push({ type: "context", text, oldLine: oldLine++, newLine: newLine++ });
-      remaining--;
-    } else {
-      if (raw) lines.push({ type: "hunk", text: raw });
-      continue;
+      if (onLine) onLine({ type: "context", text: raw.slice(1), oldLine: oldLine++, newLine: newLine++ });
+      remaining = Math.max(0, remaining - 2);
+    } else if (raw) {
+      if (onLine) onLine({ type: "hunk", text: raw });
     }
-    remaining = Math.max(0, remaining - 1);
   }
+  return { added, removed };
+}
+
+export function countUnifiedDiffChanges(unifiedText: string): { added: number; removed: number } {
+  return walkUnifiedDiff(unifiedText);
+}
+
+export function parseUnifiedDiffToStructured(unifiedText: string) {
+  const lines: StructuredDiffLine[] = [];
+  const { added, removed } = walkUnifiedDiff(unifiedText, (line) => lines.push(line));
   highlightPairs(lines);
   return { lines, added, removed, unifiedText };
 }
@@ -98,6 +109,40 @@ function alignTruncatedTails(a: string[], b: string[]) {
       }
     }
   }
+}
+
+export function countLineDiffChanges(before: string, after: string): { added: number; removed: number } {
+  const a = splitLines(before);
+  const b = splitLines(after);
+  alignTruncatedTails(a, b);
+  const endingChanged = before.endsWith("\n") !== after.endsWith("\n");
+  const full = (lines: string[], source: string) => {
+    const newline = endingChanged && !source.endsWith("\n") ? "" : "\n";
+    return lines.length ? lines.join("\n") + newline : "";
+  };
+  const patch = structuredPatch("", "", full(a, before), full(b, after), "", "", {
+    context: 3,
+    maxEditLength: 512,
+  });
+  if (!patch) {
+    let start = 0;
+    let end = 0;
+    while (start < a.length && a[start] === b[start]) start++;
+    while (end < Math.min(a.length, b.length) - start && a.at(-1 - end) === b.at(-1 - end)) end++;
+    return {
+      removed: a.length - start - end,
+      added: b.length - start - end,
+    };
+  }
+  let added = 0;
+  let removed = 0;
+  for (const hunk of patch.hunks) {
+    for (const line of hunk.lines) {
+      if (line.startsWith("+")) added++;
+      else if (line.startsWith("-")) removed++;
+    }
+  }
+  return { added, removed };
 }
 
 export function computeLineDiff(before: string, after: string) {

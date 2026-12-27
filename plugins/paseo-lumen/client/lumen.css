@@ -510,8 +510,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex: 1;
-  width: 100%;
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 34px;
   padding: 5px 0 5px 9px;
@@ -522,6 +521,7 @@
   font: 400 12.5px / 1.4 var(--paseo-ui-font);
   text-align: left;
   box-sizing: border-box;
+  overflow: hidden;
 }
 button.lumen-step-head { cursor: pointer; }
 .lumen-step-main {
@@ -530,6 +530,7 @@ button.lumen-step-head { cursor: pointer; }
   gap: 8px;
   flex: 1;
   min-width: 0;
+  overflow: hidden;
 }
 .lumen-step-meta {
   display: inline-flex;
@@ -640,6 +641,10 @@ button.lumen-chevron-slot:active { transform: scale(0.9); }
   font-weight: 600;
   color: var(--paseo-fg-muted);
   flex-shrink: 0;
+  max-width: min(220px, 42%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .lumen-verb[data-tone="info"] { color: var(--paseo-status-info); }
 .lumen-verb[data-tone="teal"] { color: var(--lumen-teal); }

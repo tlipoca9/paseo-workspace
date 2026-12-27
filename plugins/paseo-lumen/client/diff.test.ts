@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { computeLineDiff, parseUnifiedDiffToStructured } from "./diff.ts";
+import {
+  computeLineDiff,
+  countLineDiffChanges,
+  countUnifiedDiffChanges,
+  parseUnifiedDiffToStructured,
+} from "./diff.ts";
 
 describe("computeLineDiff", () => {
   it("folds unchanged lines in large files instead of showing full-file replacement", () => {
@@ -132,5 +137,39 @@ it("keeps changes to the final newline visible in both directions", () => {
     assert.equal(change.added, 1);
     assert.equal(change.removed, 1);
     assert.match(change.unifiedText, /\\ No newline at end of file/);
+    assert.deepEqual(countLineDiffChanges(before, after), { added: 1, removed: 1 });
   }
+});
+
+it("countUnifiedDiffChanges and countLineDiffChanges match full diff counts without building structured lines", () => {
+  const raw = "--- a/foo\r\n+++ b/foo\r\n@@ -9,2 +9,3 @@\r\n--- old\r\n+++ new\r\n+extra\r\n";
+  const parsed = parseUnifiedDiffToStructured(raw);
+  assert.deepEqual(countUnifiedDiffChanges(raw), { added: parsed.added, removed: parsed.removed });
+
+  const multiFile = [
+    "--- a/first.ts",
+    "+++ b/first.ts",
+    "@@ -1,3 +1,3 @@",
+    " const a = 1;",
+    "-const b = 2;",
+    "+const b = 3;",
+    " const c = 4;",
+    "--- a/second.ts",
+    "+++ b/second.ts",
+    "@@ -1,2 +1,2 @@",
+    "-const x = 1;",
+    "+const x = 2;",
+    " const y = 3;",
+  ].join("\n");
+  const parsedMulti = parseUnifiedDiffToStructured(multiFile);
+  assert.deepEqual(countUnifiedDiffChanges(multiFile), {
+    added: parsedMulti.added,
+    removed: parsedMulti.removed,
+  });
+  assert.deepEqual(countUnifiedDiffChanges(multiFile), { added: 2, removed: 2 });
+
+  const file = (label: string) =>
+    ["same", ...Array.from({ length: 700 }, (_, i) => label + i), "end"].join("\n");
+  assert.deepEqual(countLineDiffChanges(file("old"), file("new")), { added: 700, removed: 700 });
+  assert.deepEqual(countLineDiffChanges("a\r\n", "a\n"), { added: 0, removed: 0 });
 });

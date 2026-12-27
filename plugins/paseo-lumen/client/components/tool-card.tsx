@@ -298,9 +298,12 @@ export const ToolCard = memo(function ToolCard({
   openFile,
   inTrail = false,
 }: ToolCardProps) {
-  const tool = useMemo(() => normalizeToolCall(data), [data]);
   const root = useRef<HTMLDivElement>(null);
   const disclosure = useCollapseMotion(false);
+  const tool = useMemo(
+    () => normalizeToolCall(data, { headerOnly: !disclosure.mounted }),
+    [data, disclosure.mounted],
+  );
   const active = !tool.agentNotification && running && tool.status === "running";
   const failed = tool.status === "failed" || Boolean(tool.agentNotification?.failed);
   const loudFailed = failed && (!inTrail || Boolean(tool.agentNotification?.failed));

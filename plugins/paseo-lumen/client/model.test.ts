@@ -13,8 +13,10 @@ import {
   formatStepTrailDuration,
   isGroupableToolCall,
   normalizeToolCall,
+  reasoningPayload,
   splitPathForDisplay,
   summarizeTrailEntry,
+  toolPayload,
 } from "./model.ts";
 
 test("isGroupableToolCall excludes subagent notifications and active retry/quota banners", () => {
@@ -705,6 +707,13 @@ test("worktree logs, task actions, status text, web results and notifications re
   assert.equal(banner.verb, "Retry");
   assert.equal(banner.target, "Waiting");
   assert.equal(banner.output, "Waiting\nAttempt 2");
+  const longLabel =
+    "export CARGO_TARGET_DIR=/Users/tlipoca9/.local/state/agent-scratch/code/git.woa.com/agentrun/tools/zeroproxy/mr-23-redesign/target P=crates/zeroproxy-runtime-pingora/src; S=crates/zeroproxy-security/src";
+  const longStatus = tool({ type: "plain_text", label: longLabel });
+  assert.equal(longStatus.verb, "Status");
+  assert.equal(longStatus.target, longLabel);
+  assert.equal(longStatus.output, longLabel);
+  assert.equal(longStatus.hasExpandableBody, true);
   const link = { title: "API", url: "https://example.org/" };
   const search = tool({ type: "search", toolName: "web_search", webResults: [link, null] });
   assert.equal(search.verb, "Web");
@@ -961,4 +970,37 @@ test("computeRailSegmentStops runs blue->lilac once for short trails and ping-po
     const next = computeRailSegmentStops(i + 1, 15)!;
     assert.equal(cur.toColor, next.fromColor);
   }
+});
+
+test("headerOnly edit normalization skips structured diffLines while preserving counts and WeakMap payload identity", () => {
+  const rawTool = {
+    name: "edit_file",
+    status: "completed",
+    detail: {
+      type: "edit",
+      filePath: "src/app.ts",
+      oldString: "const a = 1;\nconst b = 2;\n",
+      newString: "const a = 1;\nconst b = 3;\nconst c = 4;\n",
+    },
+  };
+  const payloadA = toolPayload(rawTool);
+  const payloadB = toolPayload(rawTool);
+  assert.equal(payloadA, payloadB);
+
+  const rawReasoning = { text: "Thinking", phase: "complete" };
+  assert.equal(reasoningPayload(rawReasoning), reasoningPayload(rawReasoning));
+
+  const header = normalizeToolCall(payloadA, { headerOnly: true });
+  assert.equal(header.diffAdded, 2);
+  assert.equal(header.diffRemoved, 1);
+  assert.equal(header.hasExpandableBody, true);
+  assert.equal(header.diffLines, undefined);
+  assert.equal(header.diff, undefined);
+  assert.equal(normalizeToolCall(payloadA, { headerOnly: true }), header);
+
+  const full = normalizeToolCall(payloadA);
+  assert.equal(full.diffAdded, 2);
+  assert.equal(full.diffRemoved, 1);
+  assert.ok(full.diffLines && full.diffLines.length > 0);
+  assert.equal(normalizeToolCall(payloadA, { headerOnly: true }), full);
 });
