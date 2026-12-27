@@ -5,7 +5,6 @@ import {
   Button,
   CodeText,
   CopyButton,
-  Disclosure,
   Icon,
   Markdown,
 } from "@getpaseo/plugin/client/ui";
@@ -16,8 +15,10 @@ import {
   type LiveToolCallPayload,
   type NormalizedToolCall,
 } from "../model";
+import { useCollapseMotion } from "../collapse-motion";
+import { trackPointerGlow } from "../pointer-glow";
 import { holdRowBeforeExpand } from "../scroll-anchor";
-import { CodeBlock, FileLink } from "./code-block";
+import { CodeBlock, FileLink, type OpenFileHandler } from "./code-block";
 import { ChangeCounts } from "./file-changes-view";
 
 const icons = {
@@ -35,6 +36,21 @@ const icons = {
   status: "Info",
   other: "Wrench",
 } satisfies Record<NormalizedToolCall["category"], string>;
+
+const tones: Partial<
+  Record<NormalizedToolCall["category"], "info" | "teal" | "accent" | "lilac" | "warning" | "success">
+> = {
+  read: "info",
+  search: "teal",
+  fetch: "teal",
+  git: "warning",
+  worktree: "warning",
+  write: "lilac",
+  task: "lilac",
+  edit: "accent",
+  plan: "accent",
+  mcp: "accent",
+};
 
 const row: CSSProperties = { display: "flex", alignItems: "center", minWidth: 0, gap: 6 };
 const stack: CSSProperties = {
@@ -63,13 +79,12 @@ function DiagnoseButton({ tool, agentId }: { tool: NormalizedToolCall; agentId: 
     ]
       .filter(Boolean)
       .join("\n\n");
-    const request = {
+    dispatchBtwRequest({
       agentId,
       quote,
       mode: "plan",
       prompt: "请诊断这次工具调用失败的原因，并给出可验证的修复建议。",
-    };
-    dispatchBtwRequest(request);
+    });
   }
 
   return (
@@ -86,9 +101,8 @@ function WebLink({ url, title }: { url: string; title: string }) {
     <div style={row}>
       <button
         type="button"
-        className="paseo-btn"
+        className="lumen-inline-link"
         title={url}
-        style={{ minWidth: 0, maxWidth: "100%" }}
         onClick={() =>
           void openExternalUrl(url).then(
             () => setFailed(false),
@@ -120,44 +134,46 @@ function ToolHeading({
   const badge =
     tool.lineRangeLabel || tool.fileBadge || tool.httpStatusLabel || tool.searchCountLabel;
   const command = category === "git" || category === "shell";
+  const iconTone = failed && (!inTrail || agentNotification?.failed) ? "danger" : tones[category];
+
   return (
-    <span style={{ ...row, flexWrap: "wrap", fontSize: 12, lineHeight: 1.4 }}>
-      <Icon name={icons[category]} size={14} />
-      <strong style={{ fontWeight: 500, overflowWrap: "anywhere" }}>{verb}</strong>
-      <span
-        title={tool.filePath || tool.command || target}
-        style={{
-          ...ellipsis,
-          minWidth: 0,
-          maxWidth: "100%",
-          flexShrink: 1,
-          fontFamily: command ? "var(--paseo-mono-font)" : undefined,
-        }}
-      >
-        {target}
+    <>
+      <span className="lumen-step-main">
+        <span className="lumen-cat-badge" data-tone={iconTone} aria-hidden>
+          <Icon name={icons[category]} size={13} />
+        </span>
+        <span className="lumen-verb" data-tone={iconTone}>{verb}</span>
+        <span
+          className="lumen-target"
+          data-mono={command ? "true" : undefined}
+          title={tool.filePath || tool.command || target}
+        >
+          {target}
+        </span>
+        {!!tool.commandExtraLines && (
+          <span className="lumen-subpath">+{tool.commandExtraLines} lines</span>
+        )}
+        {subpath && <span className="lumen-subpath">{subpath}</span>}
       </span>
-      {!!tool.commandExtraLines && <small>+{tool.commandExtraLines} lines</small>}
-      {subpath && (
-        <small style={{ ...ellipsis, color: "var(--paseo-foreground-muted)" }}>{subpath}</small>
-      )}
-      {badge && <Badge label={badge} size="xs" />}
-      <ChangeCounts added={tool.diffAdded} removed={tool.diffRemoved} />
-      {positiveOutcome && <Badge label={positiveOutcome} tone="success" size="xs" />}
-      {duration && (
-        <CodeText tone="muted" size="xs">
-          {duration}
-        </CodeText>
-      )}
-      {active && <Badge label="running" dot tone="accent" size="xs" />}
-      {agentNotification && (
-        <Badge label={agentNotification.eventLabel} tone={failed ? "danger" : "accent"} size="xs" />
-      )}
-      {failed && !agentNotification && (
-        <Badge label="failed" tone={inTrail ? "neutral" : "danger"} size="xs" />
-      )}
-      {status === "canceled" && <Badge label="canceled" size="xs" />}
-      {!!tool.exitCode && <Badge label={`exit ${tool.exitCode}`} tone="warning" size="xs" />}
-    </span>
+      <span className="lumen-step-meta">
+        {badge && <span className="lumen-pill">{badge}</span>}
+        <ChangeCounts added={tool.diffAdded} removed={tool.diffRemoved} />
+        {positiveOutcome && <Badge label={positiveOutcome} tone="success" size="xs" />}
+        {duration && (
+          <CodeText tone="muted" size="xs">
+            {duration}
+          </CodeText>
+        )}
+        {agentNotification && (
+          <Badge label={agentNotification.eventLabel} tone={failed ? "danger" : "accent"} size="xs" />
+        )}
+        {failed && !agentNotification && (
+          <Badge label="failed" tone={inTrail ? "neutral" : "danger"} size="xs" />
+        )}
+        {status === "canceled" && <Badge label="canceled" size="xs" />}
+        {!!tool.exitCode && <Badge label={`exit ${tool.exitCode}`} tone="warning" size="xs" />}
+      </span>
+    </>
   );
 }
 
@@ -165,10 +181,12 @@ function ToolDetails({
   tool,
   agentId,
   cwd,
+  openFile,
 }: {
   tool: NormalizedToolCall;
   agentId: string;
   cwd?: string;
+  openFile?: OpenFileHandler;
 }) {
   const {
     command,
@@ -183,10 +201,10 @@ function ToolDetails({
     agentNotification,
   } = tool;
   return (
-    <div style={{ ...stack, padding: "4px 8px 8px", overflowWrap: "anywhere" }}>
+    <div className="lumen-step-body">
       {agentNotification?.body && <Markdown>{agentNotification.body}</Markdown>}
-      {command && <CodeBlock text={command} label="Command" />}
-      {tool.cwd && <FileLink path={tool.cwd} cwd={cwd} />}
+      {command && <CodeBlock text={command} label="Command" language="bash" />}
+      {tool.cwd && <FileLink path={tool.cwd} cwd={cwd} revealOnly />}
       {(code != null || diff) && (
         <CodeBlock
           path={filePath}
@@ -194,14 +212,16 @@ function ToolDetails({
           label={diff ? "diff" : (tool.language ?? "file")}
           text={diff ?? code ?? ""}
           diffLines={diffLines}
+          language={tool.language}
           startLine={startLine ?? 1}
+          onOpenFile={openFile}
         />
       )}
       {tool.url && <WebLink url={tool.url} title={tool.url} />}
       {!!tool.searchFiles?.length && (
         <div style={{ ...stack, maxHeight: 240, overflow: "auto", justifyItems: "start" }}>
           {tool.searchFiles.map((path, i) => (
-            <FileLink key={i} path={path} cwd={cwd} />
+            <FileLink key={i} path={path} cwd={cwd} onOpenFile={openFile} />
           ))}
         </div>
       )}
@@ -222,18 +242,11 @@ function ToolDetails({
             {exitCode != null && <small>exit {exitCode}</small>}
             {formatDuration(durationMs)}
           </div>
-          {log && <CodeBlock text={log} label="Log" tail />}
+          {log && <CodeBlock text={log} label="Log" mode="output" tail />}
         </div>
       ))}
-      {!!tool.paramRows?.length && (
-        <dl
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(0, 1fr) minmax(0, 3fr)",
-            gap: 4,
-            margin: 0,
-          }}
-        >
+      {!!tool.paramRows?.length && !tool.rawInputJson && (
+        <dl className="lumen-params">
           {tool.paramRows.map(({ key, value }) => (
             <div key={key} style={{ display: "contents" }}>
               <dt>
@@ -241,7 +254,7 @@ function ToolDetails({
                   {key}
                 </CodeText>
               </dt>
-              <dd style={{ margin: 0 }}>
+              <dd>
                 <CodeText size="sm" selectable>
                   {value}
                 </CodeText>
@@ -250,16 +263,20 @@ function ToolDetails({
           ))}
         </dl>
       )}
-      {tool.rawInputJson && <CodeBlock text={tool.rawInputJson} label="Input" />}
+      {tool.rawInputJson && <CodeBlock text={tool.rawInputJson} label="Input" language="json" />}
       {output &&
         (category === "plan" ? (
           <Markdown>{output}</Markdown>
         ) : (
-          <CodeBlock text={output} label="Output" tail />
+          <CodeBlock text={output} label="Output" mode="output" tail />
         ))}
-      {tool.truncatedFilePath && <FileLink path={tool.truncatedFilePath} cwd={cwd} />}
-      {error && <CodeBlock text={error} label="Error" tail />}
-      {tool.canDiagnose && <DiagnoseButton tool={tool} agentId={agentId} />}
+      {tool.truncatedFilePath && <FileLink path={tool.truncatedFilePath} cwd={cwd} onOpenFile={openFile} />}
+      {error && <CodeBlock text={error} label="Error" mode="output" tail />}
+      {tool.canDiagnose && (
+        <div className="lumen-detail-actions">
+          <DiagnoseButton tool={tool} agentId={agentId} />
+        </div>
+      )}
     </div>
   );
 }
@@ -269,6 +286,7 @@ interface ToolCardProps {
   agentId: string;
   running: boolean;
   cwd?: string;
+  openFile?: OpenFileHandler;
   inTrail?: boolean;
 }
 
@@ -277,38 +295,147 @@ export const ToolCard = memo(function ToolCard({
   agentId,
   running,
   cwd,
+  openFile,
   inTrail = false,
 }: ToolCardProps) {
   const tool = useMemo(() => normalizeToolCall(data), [data]);
   const root = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const label = <ToolHeading tool={tool} running={running} inTrail={inTrail} />;
-  const subtle = inTrail && ["read", "search", "fetch"].includes(tool.category);
+  const disclosure = useCollapseMotion(false);
+  const active = !tool.agentNotification && running && tool.status === "running";
+  const failed = tool.status === "failed" || Boolean(tool.agentNotification?.failed);
+  const loudFailed = failed && (!inTrail || Boolean(tool.agentNotification?.failed));
+
+  const canOpenDirect = !tool.hasExpandableBody && Boolean(tool.filePath && openFile);
+  const directCopyText = tool.filePath
+    ? tool.startLine && tool.startLine > 1
+      ? `${tool.filePath}:${tool.startLine}`
+      : tool.filePath
+    : undefined;
+
+  function toggle() {
+    if (!disclosure.open) {
+      holdRowBeforeExpand(root.current);
+      disclosure.openNow();
+    } else {
+      disclosure.closeAnimated(disclosure.bodyRef, root, { triggerEdge: "top" });
+    }
+  }
+
+  function collapse() {
+    disclosure.closeAnimated(disclosure.bodyRef, root, {
+      triggerEdge: "bottom",
+      onFallbackScroll: () => root.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }),
+    });
+  }
+
+  function openDirect() {
+    if (tool.filePath && openFile) {
+      void Promise.resolve(openFile(tool.filePath, tool.startLine)).catch(() => {});
+    }
+  }
+
+  const interactive = tool.hasExpandableBody || canOpenDirect;
+
   return (
     <div
       ref={root}
-      className={subtle ? undefined : "paseo-card"}
-      style={{ ...row, alignItems: "flex-start", paddingInline: 4, minHeight: 32 }}
+      className="lumen-step-card"
+      data-open={disclosure.mounted ? "true" : undefined}
+      data-active={active ? "true" : undefined}
+      data-failed={loudFailed ? "true" : undefined}
     >
-      <div style={{ flex: 1, minWidth: 0 }}>
+      <div
+        className="lumen-step-row"
+        data-interactive={interactive ? "true" : undefined}
+        onPointerMove={interactive ? trackPointerGlow : undefined}
+      >
         {tool.hasExpandableBody ? (
-          <Disclosure
-            label={label}
-            open={open}
-            onOpenChange={(next) => {
-              if (next) holdRowBeforeExpand(root.current);
-              setOpen(next);
-            }}
+          <button
+            type="button"
+            className="lumen-step-head"
+            aria-expanded={disclosure.open}
+            onClick={toggle}
           >
-            {open && <ToolDetails tool={tool} agentId={agentId} cwd={cwd} />}
-          </Disclosure>
+            <ToolHeading tool={tool} running={running} inTrail={inTrail} />
+          </button>
+        ) : canOpenDirect ? (
+          <button
+            type="button"
+            className="lumen-step-head"
+            title={`Open ${tool.target} in side pane`}
+            onClick={openDirect}
+          >
+            <ToolHeading tool={tool} running={running} inTrail={inTrail} />
+          </button>
         ) : (
-          <div style={{ paddingBlock: 7 }}>{label}</div>
+          <div className="lumen-step-head">
+            <ToolHeading tool={tool} running={running} inTrail={inTrail} />
+          </div>
+        )}
+        <div className="lumen-step-actions">
+          {canOpenDirect && directCopyText ? (
+            <CopyButton text={directCopyText} size="sm" accessibilityLabel="Copy file path" />
+          ) : (
+            <>
+              {tool.filePath && (
+                <FileLink
+                  compact
+                  path={tool.filePath}
+                  cwd={cwd}
+                  lineStart={tool.startLine}
+                  onOpenFile={openFile}
+                />
+              )}
+              {tool.command && (
+                <CopyButton text={tool.command} size="sm" accessibilityLabel="Copy command" />
+              )}
+            </>
+          )}
+        </div>
+        {tool.hasExpandableBody ? (
+          <button
+            type="button"
+            className="lumen-chevron-slot"
+            tabIndex={-1}
+            aria-hidden
+            onClick={toggle}
+          >
+            <span className="lumen-chevron" data-open={disclosure.open ? "true" : undefined}>
+              <Icon name="ChevronRight" size={13} />
+            </span>
+          </button>
+        ) : canOpenDirect ? (
+          <button
+            type="button"
+            className="lumen-chevron-slot"
+            title={`Open ${tool.target} in side pane`}
+            tabIndex={-1}
+            aria-hidden
+            onClick={openDirect}
+          >
+            <Icon name="PanelRightOpen" size={13} />
+          </button>
+        ) : (
+          <span className="lumen-chevron-slot" aria-hidden />
         )}
       </div>
-      {tool.filePath && <FileLink compact path={tool.filePath} cwd={cwd} />}
-      {tool.command && (
-        <CopyButton text={tool.command} size="sm" accessibilityLabel="Copy command" />
+      {disclosure.mounted && (
+        <div
+          ref={disclosure.bodyRef}
+          className="lumen-exit-wrap"
+          data-closing={disclosure.closing ?? undefined}
+          style={disclosure.exitStyle}
+        >
+          <div className="lumen-exit-inner">
+            <ToolDetails tool={tool} agentId={agentId} cwd={cwd} openFile={openFile} />
+            <button type="button" className="lumen-collapse-bar" onClick={collapse}>
+              <span className="lumen-collapse-icon" aria-hidden>
+                <Icon name="ChevronUp" size={12} />
+              </span>
+              <span>收起</span>
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

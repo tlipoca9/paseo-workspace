@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildStepTrailPresentation,
   buildTrailFileChanges,
+  computeRailSegmentStops,
   groupFileEdits,
   computeStepTrailTiming,
   detectPositiveShellOutcome,
@@ -905,4 +906,29 @@ test("an errored subagent notification allows diagnosis even when delivery succe
     agentMessage: { event: "finished" },
   });
   assert.equal(delivered.canDiagnose, false);
+});
+
+test("computeRailSegmentStops runs blue->lilac once for short trails and ping-pongs seamlessly on long trails", () => {
+  assert.equal(computeRailSegmentStops(0, 1), undefined);
+  assert.equal(computeRailSegmentStops(4, 5), undefined);
+
+  for (let i = 0; i < 3; i++) {
+    const cur = computeRailSegmentStops(i, 5)!;
+    const next = computeRailSegmentStops(i + 1, 5)!;
+    assert.equal(cur.toColor, next.fromColor);
+  }
+  assert.equal(computeRailSegmentStops(0, 5)!.from, 0);
+  assert.equal(computeRailSegmentStops(3, 5)!.to, 1);
+
+  assert.equal(computeRailSegmentStops(5, 15)!.to, 1);
+  assert.equal(computeRailSegmentStops(6, 15)!.from, 1);
+  assert.ok(computeRailSegmentStops(6, 15)!.to < 1);
+  assert.equal(computeRailSegmentStops(11, 15)!.to, 0);
+  assert.equal(computeRailSegmentStops(12, 15)!.from, 0);
+  assert.ok(computeRailSegmentStops(12, 15)!.to > 0);
+  for (let i = 0; i < 13; i++) {
+    const cur = computeRailSegmentStops(i, 15)!;
+    const next = computeRailSegmentStops(i + 1, 15)!;
+    assert.equal(cur.toColor, next.fromColor);
+  }
 });

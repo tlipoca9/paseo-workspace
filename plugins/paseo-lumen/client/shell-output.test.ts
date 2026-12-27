@@ -107,3 +107,36 @@ test("parseShellOutputEnvelope leaves plain shell output from other providers un
   const plain = "M client/model.ts\nA client/shell-output.ts\n";
   assert.deepEqual(parseShellOutputEnvelope(plain), { output: plain });
 });
+
+test("parseShellOutputEnvelope unwraps Duration header format from newer Antigravity CLI", () => {
+  const raw = [
+    "Duration: 6m34s",
+    "Command exited with code 0.",
+    "",
+    "Command output:",
+    "=== 0. Check active rossi procs ===",
+    "ok",
+  ].join("\n");
+  assert.deepEqual(parseShellOutputEnvelope(raw), {
+    output: "=== 0. Check active rossi procs ===\nok",
+    exitCode: 0,
+    durationMs: (6 * 60 + 34) * 1000,
+    truncatedFilePath: undefined,
+  });
+
+  const subsec = "Duration: 450ms\nCommand exited with code 2.\n\nCommand output:\nboom";
+  assert.deepEqual(parseShellOutputEnvelope(subsec), {
+    output: "boom",
+    exitCode: 2,
+    durationMs: 450,
+    truncatedFilePath: undefined,
+  });
+
+  const hours = "Duration: 1h2m3s\nCommand exited with code 0.\n\nNo output from the command.";
+  assert.deepEqual(parseShellOutputEnvelope(hours), {
+    output: undefined,
+    exitCode: 0,
+    durationMs: 3723_000,
+    truncatedFilePath: undefined,
+  });
+});

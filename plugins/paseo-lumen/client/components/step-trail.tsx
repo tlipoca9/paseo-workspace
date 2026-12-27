@@ -1,5 +1,5 @@
-import { memo, useMemo, useRef, useState } from "react";
-import { Button, Icon, Tabs } from "@getpaseo/plugin/client/ui";
+import { memo, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useTrailAnimation } from "../animation-gate";
 import {
   GEMINI_BLINK_OPEN_URI,
@@ -9,6 +9,7 @@ import {
 } from "../mascot-assets";
 import {
   buildStepTrailPresentation,
+  computeRailSegmentStops,
   computeStepTrailTiming,
   formatStepTrailDuration,
   groupFileEdits,
@@ -18,13 +19,24 @@ import {
   type StepTrailPayload,
 } from "../model";
 import { splitTrailingEllipsis } from "../persona-copy";
-import { holdRowBeforeExpand } from "../scroll-anchor";
+import { useCollapseMotion } from "../collapse-motion";
+import { trackPointerGlow } from "../pointer-glow";
+import { holdRowBeforeExpand, isElementAtChatBottom } from "../scroll-anchor";
+import { type OpenFileHandler } from "./code-block";
 import { FileChangesView } from "./file-changes-view";
 import { ReasoningCard } from "./reasoning-card";
 import { ToolCard } from "./tool-card";
 
 type Presentation = ReturnType<typeof buildStepTrailPresentation>;
 const frames = [GEMINI_BLINK_OPEN_URI, GEMINI_BLINK_HALF_URI, GEMINI_BLINK_CLOSED_URI];
+const seenLiveTrails = new Set<string>();
+
+function claimLiveArrival(key: string, active: boolean): boolean {
+  if (!active || seenLiveTrails.has(key)) return false;
+  if (seenLiveTrails.size > 400) seenLiveTrails.clear();
+  seenLiveTrails.add(key);
+  return true;
+}
 
 const MascotBadge = memo(function MascotBadge({ mode }: { mode: Presentation["mascotMode"] }) {
   if (mode === "gemini-active") {
@@ -42,21 +54,39 @@ const MascotBadge = memo(function MascotBadge({ mode }: { mode: Presentation["ma
   }
   if (mode === "gemini-idle") {
     return (
-      <span
-        aria-hidden
-        className="lumen-star"
-        style={{ backgroundImage: `url("${GEMINI_IDLE_STAR_URI}")` }}
-      />
+      <span className="lumen-mascot-idle" aria-hidden>
+        <span className="lumen-star" style={{ backgroundImage: `url("${GEMINI_IDLE_STAR_URI}")` }} />
+      </span>
     );
   }
   return (
-    <span aria-hidden className="lumen-star">
-      ✦
+    <span className="lumen-mascot-idle" aria-hidden>
+      <span className="lumen-star">✦</span>
     </span>
   );
 });
 
-function TrailNode({ entry, running }: { entry: StepTrailEntrySummary; running: boolean }) {
+function railSegmentStyle(index: number, total: number): CSSProperties | undefined {
+  const stops = computeRailSegmentStops(index, total);
+  if (!stops) return undefined;
+  return {
+    "--lumen-rail-from": stops.fromColor,
+    "--lumen-rail-mid": stops.midColor,
+    "--lumen-rail-to": stops.toColor,
+  } as CSSProperties;
+}
+
+function TrailNode({
+  entry,
+  running,
+  index,
+  total,
+}: {
+  entry: StepTrailEntrySummary;
+  running: boolean;
+  index: number;
+  total: number;
+}) {
   const active = running && entry.status === "running";
   const rail = useRef<HTMLDivElement>(null);
   useTrailAnimation(rail, active);
@@ -64,7 +94,7 @@ function TrailNode({ entry, running }: { entry: StepTrailEntrySummary; running: 
   const reasoning = entry.kind === "lumen-reasoning";
   const state = active ? "running" : quiet ? "quiet" : reasoning ? "reasoning" : "done";
   return (
-    <div ref={rail} className="lumen-rail" aria-hidden>
+    <div ref={rail} className="lumen-rail" style={railSegmentStyle(index, total)} aria-hidden>
       <span className="lumen-node" data-state={state}>
         {active || quiet ? "●" : reasoning ? "✦" : "✓"}
       </span>
@@ -75,39 +105,37 @@ function TrailNode({ entry, running }: { entry: StepTrailEntrySummary; running: 
 function TrailHeading({ presentation, count }: { presentation: Presentation; count: string }) {
   const { base, hasEllipsis } = splitTrailingEllipsis(presentation.headline);
   return (
-    <>
+    <span className="lumen-summary-left">
       <MascotBadge mode={presentation.mascotMode} />
-      <span
-        style={{ flex: 1, minWidth: 0, textAlign: "left", lineHeight: 1.4, whiteSpace: "normal" }}
-      >
-        {base}
-        {hasEllipsis && (
-          <span className="lumen-ellipsis">
-            {" "}
-            <span>.</span>
-            <span>.</span>
-            <span>.</span>
-          </span>
-        )}
-        <small style={{ marginInlineStart: 8, color: "var(--paseo-foreground-muted)" }}>
-          {count}
-        </small>
+      <span className="lumen-summary-text">
+        <span>
+          {base}
+          {hasEllipsis && (
+            <span className="lumen-ellipsis">
+              {" "}
+              <span>.</span>
+              <span>.</span>
+              <span>.</span>
+            </span>
+          )}
+        </span>
+        <span className="lumen-summary-count">{count}</span>
       </span>
-      {presentation.statuses.map(({ kind, count }) => (
-        <small
-          key={kind}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            color: kind === "canceled" ? "var(--paseo-foreground-muted)" : "var(--paseo-accent)",
-          }}
-        >
-          {kind !== "canceled" && <span className="lumen-dot-pulse" />}
-          {kind === "thinking" ? kind : `${count} ${kind}`}
-        </small>
+    </span>
+  );
+}
+
+function TrailStatus({ statuses }: { statuses: Presentation["statuses"] }) {
+  const muted = statuses.filter(({ kind }) => kind === "canceled");
+  if (!muted.length) return null;
+  return (
+    <span className="lumen-summary-right">
+      {muted.map(({ kind, count }) => (
+        <span key={kind} className="lumen-status-chip" data-muted="true">
+          {`${count} ${kind}`}
+        </span>
       ))}
-    </>
+    </span>
   );
 }
 
@@ -116,13 +144,16 @@ interface StepTrailProps {
   actor: string;
   running: boolean;
   cwd?: string;
+  openFile?: OpenFileHandler;
   data: StepTrailPayload;
 }
 
-export function StepTrailCard({ agentId, actor, running, cwd, data }: StepTrailProps) {
-  const [expanded, setExpanded] = useState(false);
+export function StepTrailCard({ agentId, actor, running, cwd, openFile, data }: StepTrailProps) {
+  const disclosure = useCollapseMotion(false);
   const [view, setView] = useState<"steps" | "files">("steps");
+  const [tabAnimKey, setTabAnimKey] = useState(0);
   const summary = useRef<HTMLButtonElement>(null);
+  const initialIdsRef = useRef<Set<string>>(new Set());
   const { entries, isTail, endedAt, groupKey } = data;
   const summaries = useMemo(() => entries.map(summarizeTrailEntry), [entries]);
   const files = useMemo(() => groupFileEdits(summaries), [summaries]);
@@ -134,91 +165,192 @@ export function StepTrailCard({ agentId, actor, running, cwd, data }: StepTrailP
     isTail: isTail === true,
     seed: entries[0]?.sourceId ?? groupKey,
   });
+  const arrivalKey = `${agentId}:${groupKey}`;
+  const arrivedLiveRef = useRef<boolean | null>(null);
+  if (arrivedLiveRef.current === null) {
+    arrivedLiveRef.current = claimLiveArrival(arrivalKey, presentation.isActive);
+  }
   useTrailAnimation(summary, presentation.isActive);
   const duration = !presentation.isActive && formatStepTrailDuration(timing.durationMs);
-  const count = `${presentation.count} ${presentation.unit}` + (duration ? " · " + duration : "");
+  const count = `${presentation.count} 步` + (duration ? " · " + duration : "");
   const canSwitch = entries.length >= 2 && files.size > 0;
+  const showTrailCollapse =
+    canSwitch && view === "files" ? files.size >= 3 : entries.length >= 4;
+
+  const visibleItemCount = canSwitch && view === "files" ? files.size : entries.length;
 
   function toggle() {
-    if (!expanded) holdRowBeforeExpand(summary.current);
-    setExpanded(!expanded);
+    if (!disclosure.open) {
+      const anchorBottom = isTail === true && isElementAtChatBottom(summary.current, 64);
+      if (!anchorBottom) {
+        holdRowBeforeExpand(summary.current);
+      }
+      initialIdsRef.current = new Set(entries.map((entry) => entry.id));
+      setTabAnimKey(0);
+      disclosure.openNow({ anchorBottom, itemCount: visibleItemCount });
+    } else {
+      disclosure.closeAnimated(disclosure.bodyRef, summary, {
+        triggerEdge: "top",
+        itemCount: visibleItemCount,
+      });
+    }
+  }
+
+  function selectView(next: "steps" | "files") {
+    if (next === view) return;
+    if (next === "steps") {
+      initialIdsRef.current = new Set(entries.map((entry) => entry.id));
+    }
+    setView(next);
+    setTabAnimKey((n) => n + 1);
   }
 
   function collapse() {
-    setExpanded(false);
-    summary.current?.scrollIntoView({ block: "nearest" });
+    disclosure.closeAnimated(disclosure.bodyRef, summary, {
+      triggerEdge: "bottom",
+      itemCount: visibleItemCount,
+      onFallbackScroll: () => summary.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }),
+    });
   }
 
   return (
-    <div data-testid="lumen-step-trail" style={{ marginBlock: 2, minWidth: 0 }}>
-      <button
-        ref={summary}
-        type="button"
-        className="paseo-btn"
-        data-testid="lumen-step-trail-summary"
-        aria-expanded={expanded}
-        aria-label={`${presentation.headline} · ${count}`}
-        onClick={toggle}
-        style={{
-          display: "flex",
-          width: "100%",
-          gap: 8,
-          alignItems: "center",
-          paddingInline: 8,
-          height: "auto",
-          minHeight: 36,
-          fontSize: 13,
-          fontWeight: 500,
-          backgroundColor: presentation.isActive ? "var(--paseo-accent-tint)" : undefined,
-        }}
-      >
-        <TrailHeading presentation={presentation} count={count} />
-        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={14} />
-      </button>
-      {expanded && (
-        <div style={{ padding: "6px 4px 2px 10px", minWidth: 0 }}>
-          {canSwitch && (
-            <Tabs<"steps" | "files">
-              value={view}
-              onValueChange={setView}
-              options={[
-                { value: "steps", label: `Steps (${entries.length})` },
-                { value: "files", label: `Files (${files.size})` },
-              ]}
-            />
-          )}
-          {canSwitch && view === "files" ? (
-            <FileChangesView files={files} cwd={cwd} />
-          ) : (
-            <div>
-              {entries.map(({ id, kind, data }, index) => (
-                <div key={id} className="lumen-trail-step">
-                  <TrailNode entry={summaries[index]!} running={running} />
-                  {kind === "lumen-reasoning" ? (
-                    <ReasoningCard
-                      actor={actor}
-                      running={running}
-                      data={{
-                        text: typeof data.text === "string" ? data.text : "",
-                        phase: typeof data.phase === "string" ? data.phase : undefined,
-                      }}
-                    />
-                  ) : (
-                    <ToolCard
-                      agentId={agentId}
-                      running={running}
-                      cwd={cwd}
-                      data={toolPayload(data)}
-                      inTrail
-                    />
-                  )}
-                </div>
-              ))}
+    <div
+      className="lumen-trail"
+      data-testid="lumen-step-trail"
+      data-open={disclosure.mounted ? "true" : "false"}
+      data-closing={disclosure.closing ? "true" : undefined}
+      data-tail={isTail ? "true" : undefined}
+      data-active={presentation.isActive ? "true" : "false"}
+      data-arrive={arrivedLiveRef.current ? "true" : undefined}
+    >
+      <div className="lumen-trail-head" onPointerMove={trackPointerGlow}>
+        <button
+          ref={summary}
+          type="button"
+          className="lumen-summary"
+          data-testid="lumen-step-trail-summary"
+          data-active={presentation.isActive ? "true" : "false"}
+          aria-expanded={disclosure.open}
+          aria-label={`${presentation.headline} · ${count}`}
+          onClick={toggle}
+        >
+          <TrailHeading presentation={presentation} count={count} />
+        </button>
+        {canSwitch && disclosure.mounted && (
+          <div
+            className="lumen-trail-seg"
+            data-closing={disclosure.closing ? "true" : undefined}
+            role="tablist"
+            aria-label="Step trail view"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "steps"}
+              className="lumen-seg-btn"
+              onClick={() => selectView("steps")}
+            >
+              Steps <span className="lumen-seg-count">{entries.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "files"}
+              className="lumen-seg-btn"
+              onClick={() => selectView("files")}
+            >
+              Files <span className="lumen-seg-count">{files.size}</span>
+            </button>
+          </div>
+        )}
+        <TrailStatus statuses={presentation.statuses} />
+        <button
+          type="button"
+          className="lumen-trail-chevron"
+          tabIndex={-1}
+          aria-hidden
+          onClick={toggle}
+        >
+          <span className="lumen-chevron" data-open={disclosure.open ? "true" : undefined}>
+            <Icon name="ChevronRight" size={14} />
+          </span>
+        </button>
+      </div>
+      {disclosure.mounted && (
+        <div
+          ref={disclosure.bodyRef}
+          className="lumen-exit-wrap"
+          data-closing={disclosure.closing ?? undefined}
+          style={disclosure.exitStyle}
+        >
+          <div className="lumen-exit-inner">
+            <div
+              className="lumen-trail-body"
+              data-has-foot={showTrailCollapse ? "true" : undefined}
+            >
+              <div
+                key={tabAnimKey > 0 ? `${view}-${tabAnimKey}` : "initial"}
+                className={tabAnimKey > 0 ? "lumen-view-pane" : undefined}
+              >
+                {canSwitch && view === "files" ? (
+                  <FileChangesView files={files} cwd={cwd} openFile={openFile} />
+                ) : (
+                  <div>
+                    {entries.map(({ id, kind, data }, index) => (
+                      <div
+                        key={id}
+                        className="lumen-trail-step"
+                        data-cascade={initialIdsRef.current.has(id) ? undefined : "live"}
+                      >
+                        <TrailNode
+                          entry={summaries[index]!}
+                          running={running}
+                          index={index}
+                          total={entries.length}
+                        />
+                        {kind === "lumen-reasoning" ? (
+                          <ReasoningCard
+                            actor={actor}
+                            running={running}
+                            data={{
+                              text: typeof data.text === "string" ? data.text : "",
+                              phase: typeof data.phase === "string" ? data.phase : undefined,
+                            }}
+                          />
+                        ) : (
+                          <ToolCard
+                            agentId={agentId}
+                            running={running}
+                            cwd={cwd}
+                            openFile={openFile}
+                            data={toolPayload(data)}
+                            inTrail
+                          />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-          <Button variant="ghost" size="sm" icon="ChevronUp" onPress={collapse}>
-            Collapse {count}
-          </Button>
+            {showTrailCollapse && (
+              <button
+                type="button"
+                className="lumen-collapse-bar"
+                data-scope="trail"
+                onClick={collapse}
+              >
+                <span className="lumen-collapse-icon" aria-hidden>
+                  <Icon name="ChevronUp" size={12} />
+                </span>
+                <span>
+                  {canSwitch && view === "files"
+                    ? `收起文件变更 · ${files.size} 个`
+                    : `收起全部 · ${entries.length} 步`}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>

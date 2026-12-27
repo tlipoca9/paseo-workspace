@@ -1,20 +1,35 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useState, type CSSProperties } from "react";
 import { revealLocalPath } from "@getpaseo/plugin/client";
 import { Button, CodeText, CopyButton, Icon } from "@getpaseo/plugin/client/ui";
+import { colorizeDiffLines, colorizeLines, stripAnsi, type ColoredSpan } from "../code-color";
 import type { StructuredDiffLine } from "../diff";
 import { computeLineNumberGutterWidth, maxDiffLineNumber } from "../line-gutter";
+
+export type OpenFileHandler = (path: string, lineStart?: number) => Promise<boolean> | void;
 
 export function FileLink({
   path,
   cwd,
   compact,
+  lineStart,
+  revealOnly,
+  onOpenFile,
 }: {
   path: string;
   cwd?: string;
   compact?: boolean;
+  lineStart?: number;
+  revealOnly?: boolean;
+  onOpenFile?: OpenFileHandler;
 }) {
   const [unavailable, setUnavailable] = useState(false);
-  async function reveal() {
+  const openSide = !revealOnly && Boolean(onOpenFile);
+  async function activate() {
+    if (openSide && onOpenFile) {
+      const opened = await Promise.resolve(onOpenFile(path, lineStart)).catch(() => false);
+      setUnavailable(opened === false);
+      return;
+    }
     const revealed = await revealLocalPath(path, cwd).catch(() => false);
     setUnavailable(!revealed);
   }
@@ -22,20 +37,20 @@ export function FileLink({
     <span style={{ display: "inline-flex", alignItems: "center", minWidth: 0, gap: 4 }}>
       <button
         type="button"
-        className={compact ? "paseo-icon-btn" : "paseo-btn"}
-        title={path}
-        aria-label={`Reveal ${path}`}
-        onClick={reveal}
-        style={{ minWidth: 0, maxWidth: "100%", gap: 4 }}
+        className="lumen-inline-link"
+        data-compact={compact ? "true" : undefined}
+        title={openSide ? `Open in side pane: ${path}` : path}
+        aria-label={openSide ? `Open ${path} in side pane` : `Reveal ${path}`}
+        onClick={activate}
       >
-        <Icon name="FolderOpen" size={13} />
+        <Icon name={openSide ? "PanelRightOpen" : "FolderOpen"} size={13} />
         {!compact && (
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {path}
           </span>
         )}
       </button>
-      {unavailable && <span role="status">Reveal unavailable</span>}
+      {unavailable && <span role="status">{openSide ? "Open unavailable" : "Reveal unavailable"}</span>}
     </span>
   );
 }
@@ -47,10 +62,88 @@ interface CodeBlockProps {
   cwd?: string;
   startLine?: number;
   diffLines?: StructuredDiffLine[];
+  language?: string;
+  mode?: "code" | "output";
   tail?: boolean;
+  onOpenFile?: OpenFileHandler;
 }
 
-function Line({ row, width }: { row: StructuredDiffLine; width: number }) {
+function spanInlineStyle(span: ColoredSpan): CSSProperties | undefined {
+  if (!span.rgbFg && !span.rgbBg) return undefined;
+  return {
+    ...(span.rgbFg ? { color: span.rgbFg } : null),
+    ...(span.rgbBg ? { backgroundColor: span.rgbBg } : null),
+  };
+}
+
+function renderStyledSpan(span: ColoredSpan, key: number) {
+  const plain =
+    !span.token &&
+    !span.ansiFg &&
+    !span.ansiBg &&
+    !span.rgbFg &&
+    !span.rgbBg &&
+    !span.bold &&
+    !span.dim &&
+    !span.italic &&
+    !span.underline &&
+    !span.strike;
+  if (plain) return span.text;
+  return (
+    <span
+      key={key}
+      className="lumen-tok"
+      data-tok={span.token}
+      data-ansi-fg={span.ansiFg}
+      data-ansi-bg={span.ansiBg}
+      data-bold={span.bold ? "true" : undefined}
+      data-dim={span.dim ? "true" : undefined}
+      data-italic={span.italic ? "true" : undefined}
+      data-underline={span.underline ? "true" : undefined}
+      data-strike={span.strike ? "true" : undefined}
+      style={spanInlineStyle(span)}
+    >
+      {span.text}
+    </span>
+  );
+}
+
+function ColoredLineContent({ spans }: { spans: readonly ColoredSpan[] }) {
+  // Group contiguous `diffChanged` spans under one `.lumen-diff-hit` wrapper so multi-token
+  // word-diff highlights form one smooth continuous pill instead of bumpy per-token pills.
+  const nodes = [];
+  for (let i = 0; i < spans.length; ) {
+    if (spans[i]!.diffChanged) {
+      const start = i;
+      const run = [];
+      while (i < spans.length && spans[i]!.diffChanged) {
+        run.push(renderStyledSpan(spans[i]!, i));
+        i += 1;
+      }
+      nodes.push(
+        <span key={`d-${start}`} className="lumen-diff-hit">
+          {run}
+        </span>,
+      );
+    } else {
+      nodes.push(renderStyledSpan(spans[i]!, i));
+      i += 1;
+    }
+  }
+  return <span className="lumen-code-text">{nodes}</span>;
+}
+
+function Line({
+  row,
+  spans,
+  width,
+  diff,
+}: {
+  row: StructuredDiffLine;
+  spans?: readonly ColoredSpan[];
+  width: number;
+  diff: boolean;
+}) {
   const number = row.type === "remove" ? row.oldLine : row.newLine;
   const sign = row.type === "add" ? "+" : row.type === "remove" ? "-" : " ";
   const tone =
@@ -62,36 +155,28 @@ function Line({ row, width }: { row: StructuredDiffLine; width: number }) {
           ? "info"
           : "default";
   return (
-    <div style={{ display: "flex", lineHeight: "18px", minHeight: 18, whiteSpace: "pre" }}>
+    <div
+      className="lumen-code-line"
+      data-gutter={width > 0 ? "true" : undefined}
+      data-type={row.type !== "context" ? row.type : undefined}
+    >
       {width > 0 && (
-        <span
-          aria-hidden
-          style={{
-            width,
-            userSelect: "none",
-            textAlign: "right",
-            paddingRight: 8,
-            boxSizing: "border-box",
-            flexShrink: 0,
-            color: "var(--paseo-foreground-muted)",
-          }}
-        >
+        <span aria-hidden className="lumen-gutter" style={{ width }}>
           {number}
         </span>
       )}
-      <CodeText tone={tone} size="sm" selectable>
-        {sign}{" "}
-        {row.segments?.map(({ text, changed }, i) => (
-          <CodeText
-            key={i}
-            size="sm"
-            tone={tone}
-            style={changed ? { fontWeight: "700", textDecorationLine: "underline" } : undefined}
-          >
-            {text}
-          </CodeText>
-        )) ?? row.text}
-      </CodeText>
+      {diff && (
+        <span aria-hidden className="lumen-diff-sign">
+          {sign}
+        </span>
+      )}
+      {spans ? (
+        <ColoredLineContent spans={spans} />
+      ) : (
+        <CodeText tone={tone} size="sm" selectable>
+          {row.text}
+        </CodeText>
+      )}
     </div>
   );
 }
@@ -103,7 +188,10 @@ export const CodeBlock = memo(function CodeBlock({
   cwd,
   startLine,
   diffLines,
+  language,
+  mode = "code",
   tail,
+  onOpenFile,
 }: CodeBlockProps) {
   const [showAll, setShowAll] = useState(false);
   const rows = useMemo<StructuredDiffLine[]>(
@@ -120,6 +208,18 @@ export const CodeBlock = memo(function CodeBlock({
             })),
     [diffLines, text, startLine],
   );
+  const isDiff = Boolean(diffLines?.length);
+  const coloredRows = useMemo(
+    () =>
+      isDiff
+        ? colorizeDiffLines(rows, language)
+        : colorizeLines(
+            rows.map((row) => row.text),
+            { language, mode },
+          ),
+    [isDiff, rows, language, mode],
+  );
+  const copyText = useMemo(() => (mode === "output" ? stripAnsi(text) : text), [mode, text]);
   const highest = useMemo(() => maxDiffLineNumber(rows), [rows]);
   const width = highest ? computeLineNumberGutterWidth(highest, 12, 8) : 0;
   const limit = tail ? 80 : 100;
@@ -129,27 +229,28 @@ export const CodeBlock = memo(function CodeBlock({
   const hidden = rows.length - head - rest;
 
   return (
-    <div className="paseo-card" style={{ minWidth: 0, padding: 8 }}>
-      <div
-        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
-      >
-        {path && <FileLink path={path} cwd={cwd} />}
-        <CodeText size="xs" tone="muted">
-          {label}
-        </CodeText>
-        <CopyButton text={text} size="sm" accessibilityLabel={`Copy ${label}`} />
+    <div className="lumen-code-box">
+      <div className="lumen-code-head">
+        {path ? (
+          <FileLink path={path} cwd={cwd} lineStart={startLine} onOpenFile={onOpenFile} />
+        ) : (
+          <CodeText size="xs" tone="muted">
+            {label}
+          </CodeText>
+        )}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {path && (
+            <CodeText size="xs" tone="muted">
+              {label}
+            </CodeText>
+          )}
+          <CopyButton text={copyText} size="sm" accessibilityLabel={`Copy ${label}`} />
+        </div>
       </div>
-      <div
-        style={{
-          overflow: "auto",
-          maxHeight: 480,
-          fontFamily: "var(--paseo-mono-font)",
-          fontSize: 12,
-        }}
-      >
+      <div className="lumen-code-scroll">
         <div style={{ width: "max-content", minWidth: "100%" }}>
           {rows.slice(0, head).map((row, i) => (
-            <Line key={i} row={row} width={width} />
+            <Line key={i} row={row} spans={coloredRows?.[i]} width={width} diff={isDiff} />
           ))}
           {folded && (
             <Button size="sm" variant="ghost" onPress={() => setShowAll(true)}>
@@ -159,7 +260,18 @@ export const CodeBlock = memo(function CodeBlock({
           {rest > 0 &&
             rows
               .slice(-rest)
-              .map((row, i) => <Line key={rows.length - rest + i} row={row} width={width} />)}
+              .map((row, i) => {
+                const idx = rows.length - rest + i;
+                return (
+                  <Line
+                    key={idx}
+                    row={row}
+                    spans={coloredRows?.[idx]}
+                    width={width}
+                    diff={isDiff}
+                  />
+                );
+              })}
         </div>
       </div>
     </div>

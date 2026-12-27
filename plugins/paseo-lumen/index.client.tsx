@@ -1,5 +1,6 @@
+import { useCallback } from "react";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { useAgent } from "@getpaseo/plugin/client";
+import { openLocalPath, revealLocalPath, useAgent } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import lumenCss from "./client/lumen.css";
 import { disposeSharedLumenAnimationGate } from "./client/animation-gate";
@@ -38,7 +39,15 @@ const trail = z.object({
 });
 const group = { kind: "lumen-step-trail", key: "step-trail", version: 1 };
 
-function useTimelineContext(agentId: string) {
+function normalizeWorkspacePath(filePath: string, cwd?: string): string {
+  const clean = filePath.trim().replace(/\\/g, "/");
+  if (!cwd) return clean;
+  const root = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (root && clean.startsWith(root + "/")) return clean.slice(root.length + 1);
+  return clean;
+}
+
+function useTimelineContext(client: PluginClientContext, agentId: string) {
   const actor =
     useAgent(agentId, ({ provider, model }) => {
       const name = model?.toLowerCase() ?? "";
@@ -50,7 +59,32 @@ function useTimelineContext(agentId: string) {
     }) ?? "AI";
   const running = useAgent(agentId, (agent) => agent.status === "running") === true;
   const cwd = useAgent(agentId, (agent) => agent.cwd) ?? undefined;
-  return { actor, running, cwd, agentId };
+  const workspaceId = useAgent(agentId, (agent) => agent.workspaceId) ?? undefined;
+  const openFile = useCallback(
+    async (filePath: string, lineStart?: number): Promise<boolean> => {
+      if (workspaceId) {
+        try {
+          const targetPath = normalizeWorkspacePath(filePath, cwd);
+          const params: Record<string, string | number> = { path: targetPath };
+          if (typeof lineStart === "number" && Number.isFinite(lineStart) && lineStart > 0) {
+            params.lineStart = Math.floor(lineStart);
+          }
+          client.workspaceLayout(workspaceId).open(
+            { panelId: "paseo/file", params },
+            { placement: { type: "beside" } },
+          );
+          return true;
+        } catch {
+          // Fall back to local host opener if file/workspace layout is unavailable.
+        }
+      }
+      const opened = await openLocalPath(filePath, cwd).catch(() => false);
+      if (opened) return true;
+      return revealLocalPath(filePath, cwd).catch(() => false);
+    },
+    [client, workspaceId, cwd],
+  );
+  return { actor, running, cwd, agentId, openFile };
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -91,7 +125,7 @@ export default function contribute(client: PluginClientContext) {
       version: 1,
       schema: tool,
       Component({ agentId, item }) {
-        return <ToolCard {...useTimelineContext(agentId)} data={item.data} />;
+        return <ToolCard {...useTimelineContext(client, agentId)} data={item.data} />;
       },
     }),
     client.addTimelineRenderer({
@@ -99,7 +133,7 @@ export default function contribute(client: PluginClientContext) {
       version: 1,
       schema: reasoning,
       Component({ agentId, item }) {
-        return <ReasoningCard {...useTimelineContext(agentId)} data={item.data} />;
+        return <ReasoningCard {...useTimelineContext(client, agentId)} data={item.data} />;
       },
     }),
     client.addTimelineRenderer({
@@ -107,7 +141,7 @@ export default function contribute(client: PluginClientContext) {
       version: group.version,
       schema: trail,
       Component({ agentId, item }) {
-        return <StepTrailCard {...useTimelineContext(agentId)} data={item.data} />;
+        return <StepTrailCard {...useTimelineContext(client, agentId)} data={item.data} />;
       },
     }),
   ];

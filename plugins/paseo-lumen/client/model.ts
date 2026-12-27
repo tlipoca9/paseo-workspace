@@ -519,7 +519,7 @@ export function extractReasoningPreview(text: string) {
   const paragraphs = text.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
   const clean = (paragraphs[0] ?? "").replace(/^#+\s*/, "").replace(/\*\*(.+?)\*\*/g, "$1")
     .replace(/`([^`]+)`/g, "$1").replace(/\s+/g, " ").trim();
-  return { excerpt: clip(clean, 96), paragraphs };
+  return { excerpt: clip(clean, 240), paragraphs };
 }
 
 export function computeStepTrailTiming(entries: readonly StepTrailEntry[], endedAt?: number) {
@@ -546,3 +546,43 @@ export function formatDuration(ms?: number, trail = false) {
 }
 
 export const formatStepTrailDuration = (ms?: number) => formatDuration(ms, true);
+
+const RAIL_HALF_CYCLE_STEPS = 6;
+
+function pingPongWave(u: number): number {
+  const m = ((u % 2) + 2) % 2;
+  return m <= 1 ? m : 2 - m;
+}
+
+export function railSpectrumColor(t: number): string {
+  const clamped = Math.max(0, Math.min(1, t));
+  if (clamped <= 0.5) {
+    const pct = Math.round((clamped / 0.5) * 100);
+    return `color-mix(in srgb, var(--lumen-glow) ${pct}%, var(--paseo-status-info))`;
+  }
+  const pct = Math.round(((clamped - 0.5) / 0.5) * 100);
+  return `color-mix(in srgb, var(--lumen-lilac) ${pct}%, var(--lumen-glow))`;
+}
+
+/**
+ * Returns seamless spectrum positions for the connector leaving step `index`.
+ * Short trails (<= 7 steps) span blue->lavender->lilac once; longer trails
+ * ping-pong symmetrically every 6 steps so folding always lands on a node.
+ */
+export function computeRailSegmentStops(index: number, total: number) {
+  if (total < 2 || index < 0 || index >= total - 1) return undefined;
+  const halfSpan = Math.min(total - 1, RAIL_HALF_CYCLE_STEPS);
+  const u0 = index / halfSpan;
+  const u1 = (index + 1) / halfSpan;
+  const from = pingPongWave(u0);
+  const mid = pingPongWave((u0 + u1) / 2);
+  const to = pingPongWave(u1);
+  return {
+    from,
+    mid,
+    to,
+    fromColor: railSpectrumColor(from),
+    midColor: railSpectrumColor(mid),
+    toColor: railSpectrumColor(to),
+  };
+}
