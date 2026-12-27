@@ -4,12 +4,15 @@ import type { ModelCatalogProvider } from "../shared/contracts.ts";
 import {
   buildModelOptions,
   buildThinkingOptions,
+  defaultModelFilterScope,
   encodeModelValue,
+  filterModelCatalog,
   formatInheritedModelLabel,
   formatModelSummary,
   hasSubagentModels,
   parseModelValue,
-} from "./model-picker.tsx";
+  resolveModelDisplay,
+} from "./model-picker-model.ts";
 
 const CATALOG: ModelCatalogProvider[] = [
   {
@@ -167,5 +170,76 @@ describe("model-picker helpers", () => {
     assert.equal(parseModelValue("claude"), null);
     assert.equal(parseModelValue("/opus"), null);
     assert.equal(parseModelValue("claude/"), null);
+  });
+
+  it("defaults to shown scope in full mode when shownModels exist, and searches across all models regardless of scope", () => {
+    assert.equal(defaultModelFilterScope(CATALOG, "full", null), "shown");
+    assert.equal(
+      defaultModelFilterScope(CATALOG, "full", { provider: "claude", model: "sonnet" }),
+      "shown",
+    );
+    assert.equal(
+      defaultModelFilterScope(CATALOG, "full", { provider: "codex", model: "gpt-5.4" }),
+      "all",
+    );
+    assert.equal(defaultModelFilterScope(CATALOG, "subagent", null), "all");
+    assert.equal(defaultModelFilterScope([CATALOG[1]!], "full", null), "all");
+
+    const shownOnly = filterModelCatalog({
+      catalog: CATALOG,
+      kind: "full",
+      scope: "shown",
+      query: "",
+      inheritLabel: "跟随 Paseo 默认",
+    });
+    assert.deepEqual(
+      shownOnly.flat.map(item => item.value),
+      ["claude/sonnet"],
+    );
+    assert.equal(shownOnly.totalCount, 3);
+    assert.equal(shownOnly.shownCount, 1);
+
+    // Searching while in "shown" scope still finds non-shown models across providers.
+    const searched = filterModelCatalog({
+      catalog: CATALOG,
+      kind: "full",
+      scope: "shown",
+      query: "codex 5.4",
+      inheritLabel: "跟随 Paseo 默认",
+    });
+    assert.deepEqual(
+      searched.flat.map(item => item.value),
+      ["codex/gpt-5.4"],
+    );
+    assert.equal(searched.includeInherit, false);
+
+    // Provider chip scopes to a single provider and prioritizes shownModels first.
+    const byProvider = filterModelCatalog({
+      catalog: CATALOG,
+      kind: "full",
+      scope: "provider:claude",
+      query: "",
+      inheritLabel: "跟随 Paseo 默认",
+    });
+    assert.deepEqual(
+      byProvider.flat.map(item => item.value),
+      ["claude/sonnet", "claude/opus"],
+    );
+  });
+
+  it("resolves human-readable model display labels and flags unavailable saved models", () => {
+    assert.deepEqual(resolveModelDisplay(CATALOG, "full", null, "跟随 Paseo 默认"), {
+      label: "跟随 Paseo 默认",
+      provider: null,
+      stale: false,
+    });
+    assert.deepEqual(
+      resolveModelDisplay(CATALOG, "full", { provider: "claude", model: "opus" }, "跟随 Paseo 默认"),
+      { label: "Claude · Opus 4.6", provider: "claude", stale: false },
+    );
+    assert.deepEqual(
+      resolveModelDisplay(CATALOG, "subagent", { provider: "codex", model: "gpt-5.4" }, "继承"),
+      { label: "codex/gpt-5.4（不可用）", provider: "codex", stale: true },
+    );
   });
 });

@@ -12,8 +12,8 @@ import { isBotProject, type BoardCardView } from "./board-model.ts";
 import { SessionStatus, StageSelect, TitleInput, useTask } from "./controls.tsx";
 import { DatePickerPopover } from "./date-picker-popover.tsx";
 import {
-  buildModelOptions, buildThinkingOptions, encodeModelValue, formatInheritedModelLabel,
-  formatModelSummary, hasSubagentModels, parseModelValue, useModelCatalog,
+  ModelPicker, buildThinkingOptions, formatInheritedModelLabel,
+  formatModelSummary, hasSubagentModels, useModelCatalog,
 } from "./model-picker.tsx";
 import { SessionPickerList, SessionRow, type SessionContext } from "./session-picker-list.tsx";
 
@@ -151,16 +151,12 @@ export function TopicDetailModal(props: Props) {
   const title = useDraft(card.title, value => store.mutate({ type: "updateTopic", topicId, title: value }));
   const note = useDraft(card.note, value => store.mutate({ type: "updateTopic", topicId, note: value }));
   const effectiveWorkerModel = card.workerModel ?? globalSettings.defaultWorkerModel ?? null;
-  const workerModelOptions = buildModelOptions(
-    catalog, "full", formatInheritedModelLabel(globalSettings.defaultWorkerModel), card.workerModel,
-  );
+  const workerInheritLabel = formatInheritedModelLabel(globalSettings.defaultWorkerModel);
   const workerThinkingOptions = buildThinkingOptions(catalog, card.workerModel, "full");
   const showWorkerThinking = Boolean(
     card.workerModel && (workerThinkingOptions.length > 1 || card.workerModel.thinkingOptionId),
   );
-  const subagentModelOptions = buildModelOptions(
-    catalog, "subagent", formatInheritedModelLabel(globalSettings.defaultSubagentModel), card.subagentModel,
-  );
+  const subagentInheritLabel = formatInheritedModelLabel(globalSettings.defaultSubagentModel);
   const subagentThinkingOptions = buildThinkingOptions(catalog, card.subagentModel, "subagent");
   const showSubagentThinking = Boolean(
     card.subagentModel && (subagentThinkingOptions.length > 1 || card.subagentModel.thinkingOptionId),
@@ -271,14 +267,15 @@ export function TopicDetailModal(props: Props) {
                 </span>
               </div>
               <div className="pb-model-controls">
-                <Select
-                  icon="Cpu"
-                  title="Worker 模型"
-                  value={encodeModelValue(card.workerModel)}
-                  options={workerModelOptions}
+                <ModelPicker
+                  catalog={catalog}
+                  kind="full"
+                  value={card.workerModel}
+                  inheritLabel={workerInheritLabel}
+                  ariaLabel="Worker 模型"
+                  loading={catalogLoading}
                   disabled={busy}
-                  onValueChange={e => {
-                    const parsed = parseModelValue(e.value);
+                  onSelect={parsed => {
                     const next = parsed ? { ...parsed, thinkingOptionId: null } : null;
                     void store.mutate({ type: "updateTopic", topicId, workerModel: next })
                       .catch(error => toast.error(error instanceof Error ? error.message : String(error)));
@@ -314,14 +311,15 @@ export function TopicDetailModal(props: Props) {
                 </span>
               </div>
               <div className="pb-model-controls">
-                <Select
-                  icon="GitBranch"
-                  title="Subagent 模型"
-                  value={encodeModelValue(card.subagentModel)}
-                  options={subagentModelOptions}
+                <ModelPicker
+                  catalog={catalog}
+                  kind="subagent"
+                  value={card.subagentModel}
+                  inheritLabel={subagentInheritLabel}
+                  ariaLabel="Subagent 模型"
+                  loading={catalogLoading}
                   disabled={busy}
-                  onValueChange={e => {
-                    const parsed = parseModelValue(e.value);
+                  onSelect={parsed => {
                     const next = parsed
                       ? {
                           ...parsed,

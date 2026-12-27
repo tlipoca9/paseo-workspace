@@ -1,13 +1,17 @@
 import React from "react";
 import { useSettings } from "@getpaseo/plugin/client";
-import { Alert, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import {
+  Alert,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@getpaseo/plugin/client/ui";
 import { boardSettings, type BoardSettings } from "../shared/contracts.ts";
 import {
-  buildModelOptions,
+  ModelPicker,
   buildThinkingOptions,
-  encodeModelValue,
   hasSubagentModels,
-  parseModelValue,
   useModelCatalog,
 } from "./model-picker.tsx";
 
@@ -28,19 +32,16 @@ export function BoardSettingsScreen() {
     void state.save({ ...values, ...patch }, revision);
   };
 
-  const botOptions = buildModelOptions(catalog, "full", "跟随 Paseo 默认", values.botModel);
   const botThinkingOptions = buildThinkingOptions(catalog, values.botModel, "full");
   const showBotThinking = Boolean(
     values.botModel && (botThinkingOptions.length > 1 || values.botModel.thinkingOptionId),
   );
 
-  const workerOptions = buildModelOptions(catalog, "full", "跟随 Paseo 默认", values.defaultWorkerModel);
   const workerThinkingOptions = buildThinkingOptions(catalog, values.defaultWorkerModel, "full");
   const showWorkerThinking = Boolean(
     values.defaultWorkerModel && (workerThinkingOptions.length > 1 || values.defaultWorkerModel.thinkingOptionId),
   );
 
-  const subagentOptions = buildModelOptions(catalog, "subagent", "继承父会话模型", values.defaultSubagentModel);
   const subagentThinkingOptions = buildThinkingOptions(catalog, values.defaultSubagentModel, "subagent");
   const showSubagentThinking = Boolean(
     values.defaultSubagentModel && (subagentThinkingOptions.length > 1 || values.defaultSubagentModel.thinkingOptionId),
@@ -50,19 +51,22 @@ export function BoardSettingsScreen() {
   return <SettingsSection title="Board & Bot">
     {(saveError || catalogError) && <Alert tone="error" title={saveError || catalogError} />}
 
-    <SettingsSelect
-      label="Bot 模型"
-      hint="用于看板协调 Bot 会话的默认模型"
-      value={encodeModelValue(values.botModel)}
-      options={botOptions}
-      disabled={saving}
-      onValueChange={next => {
-        const parsed = parseModelValue(next);
-        savePatch({
-          botModel: parsed ? { ...parsed, thinkingOptionId: null } : null,
-        });
-      }}
-    />
+    <SettingsRow label="Bot 模型" hint="用于看板协调 Bot 会话的默认模型">
+      <ModelPicker
+        catalog={catalog}
+        kind="full"
+        value={values.botModel}
+        inheritLabel="跟随 Paseo 默认"
+        ariaLabel="Bot 模型"
+        loading={catalogLoading}
+        disabled={saving}
+        onSelect={parsed =>
+          savePatch({
+            botModel: parsed ? { ...parsed, thinkingOptionId: null } : null,
+          })
+        }
+      />
+    </SettingsRow>
     {showBotThinking && values.botModel && (
       <SettingsSelect
         label="Bot 思考强度"
@@ -78,19 +82,25 @@ export function BoardSettingsScreen() {
       />
     )}
 
-    <SettingsSelect
+    <SettingsRow
       label="默认 Worker 模型"
       hint="新建或由 Bot 派发 Worker 会话时的全局默认模型，可在单个主题中覆盖"
-      value={encodeModelValue(values.defaultWorkerModel)}
-      options={workerOptions}
-      disabled={saving}
-      onValueChange={next => {
-        const parsed = parseModelValue(next);
-        savePatch({
-          defaultWorkerModel: parsed ? { ...parsed, thinkingOptionId: null } : null,
-        });
-      }}
-    />
+    >
+      <ModelPicker
+        catalog={catalog}
+        kind="full"
+        value={values.defaultWorkerModel}
+        inheritLabel="跟随 Paseo 默认"
+        ariaLabel="默认 Worker 模型"
+        loading={catalogLoading}
+        disabled={saving}
+        onSelect={parsed =>
+          savePatch({
+            defaultWorkerModel: parsed ? { ...parsed, thinkingOptionId: null } : null,
+          })
+        }
+      />
+    </SettingsRow>
     {showWorkerThinking && values.defaultWorkerModel && (
       <SettingsSelect
         label="默认 Worker 思考强度"
@@ -112,25 +122,31 @@ export function BoardSettingsScreen() {
         description="Subagent 仅允许使用已配置 shownModels 白名单的 Provider 模型，请先在 Paseo Provider 设置中配置 shownModels。"
       />
     )}
-    <SettingsSelect
+    <SettingsRow
       label="默认 Subagent 模型"
       hint="仅列出已配置 shownModels 白名单的模型，可在单个主题中覆盖"
-      value={encodeModelValue(values.defaultSubagentModel)}
-      options={subagentOptions}
-      disabled={saving}
-      onValueChange={next => {
-        const parsed = parseModelValue(next);
-        savePatch({
-          defaultSubagentModel: parsed
-            ? {
-                ...parsed,
-                thinkingOptionId: null,
-                mode: values.defaultSubagentModel?.mode ?? "default",
-              }
-            : null,
-        });
-      }}
-    />
+    >
+      <ModelPicker
+        catalog={catalog}
+        kind="subagent"
+        value={values.defaultSubagentModel}
+        inheritLabel="继承父会话模型"
+        ariaLabel="默认 Subagent 模型"
+        loading={catalogLoading}
+        disabled={saving}
+        onSelect={parsed =>
+          savePatch({
+            defaultSubagentModel: parsed
+              ? {
+                  ...parsed,
+                  thinkingOptionId: null,
+                  mode: values.defaultSubagentModel?.mode ?? "default",
+                }
+              : null,
+          })
+        }
+      />
+    </SettingsRow>
     {showSubagentThinking && values.defaultSubagentModel && (
       <SettingsSelect
         label="默认 Subagent 思考强度"
