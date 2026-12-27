@@ -5,7 +5,9 @@ import {
   boardMutateRpc, boardSubscribe, boardSearchSessionsRpc, reorder,
   type BoardState, type BoardMutation, type Reorder, type SessionSearchHit,
 } from "../shared/contracts.ts";
-import type { BoardWorkspaceInput, BoardProjectInfo } from "./board-model.ts";
+import {
+  isBotProject, type BoardWorkspaceInput, type BoardProjectInfo, type BotExclusion,
+} from "./board-model.ts";
 
 interface SessionPage {
   items: SessionSearchHit[];
@@ -16,6 +18,8 @@ interface Snapshot {
   state: BoardState | null;
   workspaces: BoardWorkspaceInput[];
   projects: BoardProjectInfo[];
+  botWorkspaceId: string | null;
+  botProjectId: string | null;
   more: boolean;
   retryPage: boolean;
   error: string | null;
@@ -47,7 +51,8 @@ export function createBoardClientStore(client: PluginClientContext) {
   let loading = false;
 
   const store = createSubscriptionStore<Snapshot>({
-    state: null, workspaces: [], projects: [], more: false, retryPage: false, error: null,
+    state: null, workspaces: [], projects: [], botWorkspaceId: null, botProjectId: null,
+    more: false, retryPage: false, error: null,
   });
   const patch = (change: Partial<Snapshot>) => store.setSnapshot({ ...store.getSnapshot(), ...change });
   let watchError: string | null = null;
@@ -58,6 +63,13 @@ export function createBoardClientStore(client: PluginClientContext) {
     patch({ error: watchError });
   }
 
+  function currentBotExclusion(): BotExclusion & { botWorkspaceId: string | null; botProjectId: string | null } {
+    const botWorkspaceId = confirmed?.bot?.workspaceId ?? null;
+    const botProjectId = confirmed?.bot?.projectId
+      ?? (botWorkspaceId ? live.get(botWorkspaceId)?.projectId ?? null : null);
+    return { botWorkspaceId, botProjectId };
+  }
+
   function addProject(p: PaseoProject) {
     knownProjects.set(p.projectId, {
       projectId: p.projectId, displayName: p.projectDisplayName, rootPath: p.projectRootPath, kind: p.projectKind,
@@ -65,6 +77,7 @@ export function createBoardClientStore(client: PluginClientContext) {
   }
 
   function publishWorkspaces() {
+    const bot = currentBotExclusion();
     const merged = new Map(knownProjects);
     for (const ws of live.values()) {
       if (!merged.has(ws.projectId)) merged.set(ws.projectId, {
@@ -73,7 +86,11 @@ export function createBoardClientStore(client: PluginClientContext) {
     }
     patch({
       workspaces: [...live.values()], more: !!cursor,
-      projects: [...merged.values()].sort((a, b) => a.displayName.localeCompare(b.displayName)),
+      botWorkspaceId: bot.botWorkspaceId,
+      botProjectId: bot.botProjectId,
+      projects: [...merged.values()]
+        .filter(project => !isBotProject(project, bot))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName)),
     });
   }
 
@@ -209,8 +226,12 @@ export function createBoardClientStore(client: PluginClientContext) {
 
   function accept(state: BoardState) {
     if (!confirmed || state.updatedAt >= confirmed.updatedAt) {
+      const prevBot = confirmed?.bot;
       confirmed = state;
       fillMissing();
+      if (prevBot?.workspaceId !== state.bot?.workspaceId || prevBot?.projectId !== state.bot?.projectId) {
+        publishWorkspaces();
+      }
     }
   }
   const unwatch = client.subscribe(boardSubscribe, {}, ({ state }) => {
@@ -224,14 +245,18 @@ export function createBoardClientStore(client: PluginClientContext) {
   void unwatch.ready.catch(reportWatchError);
 
   function mutate(action: BoardMutation) {
-    const preview = action.type === "moveCard" || action.type === "reorderColumns" ? action : null;
+    const taggedAction: BoardMutation =
+      (action.type === "moveCard" || action.type === "updateTopic") && action.origin === undefined
+        ? { ...action, origin: "ui" }
+        : action;
+    const preview = taggedAction.type === "moveCard" || taggedAction.type === "reorderColumns" ? taggedAction : null;
     if (preview) {
       pending.add(preview);
       publishBoard();
     }
     const request = queue.then(async () => {
       try {
-        const response = await client.rpc(boardMutateRpc, action);
+        const response = await client.rpc(boardMutateRpc, taggedAction);
         if (!response.ok) throw new Error(response.error);
         accept(response.data.state);
         return response.data;

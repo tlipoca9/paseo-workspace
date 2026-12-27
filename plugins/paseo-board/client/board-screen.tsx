@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from "react";
 import { Platform, Text } from "react-native";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import {
   Alert, Badge, Button, Card, EmptyState, Icon, IconButton, Loading, Modal, Popover, ScrollView,
   SearchField, Select, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { isGlobalImeKeyEvent, useImeGuard } from "@paseo-ws/kit/client";
-import { columnAccentSchema, type BoardColumn, type BoardState, type ColumnAccent } from "../shared/contracts.ts";
+import {
+  boardTodoRetryRpc, columnAccentSchema,
+  type BoardColumn, type BoardState, type BoardTodo, type ColumnAccent,
+} from "../shared/contracts.ts";
 import {
   projectBoard, mergeColumnOrderKeys, formatRelativeActivity, indicatorStatusLabel,
   miniSessionLabel, cardSessionDisplayMeta, inlineSessionRepoLabel,
@@ -260,6 +263,59 @@ function TopicCard({ card, openWorkspace }: {
   </div>;
 }
 
+function projectBasename(projectPath?: string | null): string | null {
+  const trimmed = projectPath?.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || null;
+}
+
+function PendingTodoStrip({ todos, store }: { todos: readonly BoardTodo[]; store: BoardClientStore }) {
+  const retryTodo = useRpc(boardTodoRetryRpc);
+  const { busy, run } = useTask();
+  const toast = useToast();
+
+  if (todos.length === 0) return null;
+
+  const handleRetry = () => run(async () => {
+    const result = await retryTodo({});
+    if (!result.ok) throw new Error(result.error);
+    toast.show(result.data.queued > 0 ? `已通知 Bot 整理 ${result.data.queued} 条待办` : "暂无待整理的待办");
+  });
+
+  return <div className="pb-todo-strip" aria-label={`待 Bot 整理 (${todos.length})`}>
+    <div className="pb-todo-head">
+      <span className="pb-todo-title">
+        <Icon name="Sparkles" size={12} />
+        <span>待 Bot 整理 ({todos.length})</span>
+      </span>
+      <button type="button" className="pb-todo-retry" disabled={busy} onClick={handleRetry}>
+        重试整理
+      </button>
+    </div>
+    <div className="pb-todo-list">
+      {todos.map(todo => {
+        const repo = projectBasename(todo.sourceProjectPath);
+        return <div key={todo.id} className="pb-todo-item">
+          <div className="pb-todo-main">
+            <span className="pb-todo-text" title={todo.text}>{todo.text}</span>
+            {repo && <span className="pb-todo-project" title={todo.sourceProjectPath ?? undefined}>{repo}</span>}
+          </div>
+          <div className="pb-todo-delete">
+            <IconButton
+              size="sm"
+              icon="Trash2"
+              label="删除待办"
+              disabled={busy}
+              onPress={() => run(() => store.mutate({ type: "removeTodo", todoId: todo.id }))}
+            />
+          </div>
+        </div>;
+      })}
+    </div>
+  </div>;
+}
+
 interface CanvasProps extends BoardProps {
   board: BoardProjection;
   openTopic(id: string): void;
@@ -271,6 +327,10 @@ function Canvas({ board, store, state, openTopic, openWorkspace }: CanvasProps) 
   const drag = useBoardDrag({ store, state });
   const canvas = useRef<HTMLDivElement>(null);
   const previous = useRef(state.columns.length);
+  const pendingTodos = useMemo(
+    () => state.todos.filter(todo => todo.status === "pending"),
+    [state.todos],
+  );
   useEffect(() => {
     if (canvas.current && previous.current < state.columns.length) canvas.current.scrollLeft = canvas.current.scrollWidth;
     previous.current = state.columns.length;
@@ -307,6 +367,9 @@ function Canvas({ board, store, state, openTopic, openWorkspace }: CanvasProps) 
           </div>
         </div>
         <div className="pb-cards">
+          {id === "backlog" && pendingTodos.length > 0 && (
+            <PendingTodoStrip todos={pendingTodos} store={store} />
+          )}
           {cards.map(card => <article key={card.key} className="pb-card" data-card={card.key}
             data-drop={target?.targetCardKey === card.key ? target.zone : undefined}
             draggable onDragStart={e => drag.start(e, { kind: "topic", id: card.id, key: card.key })}

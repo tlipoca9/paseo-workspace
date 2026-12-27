@@ -10,6 +10,8 @@ import {
   groupByHistoryDateBucket,
   indicatorStatusLabel,
   inlineSessionRepoLabel,
+  isBotProject,
+  isBotWorkspace,
   mergeColumnOrderKeys,
   miniSessionLabel,
   projectBoard,
@@ -79,6 +81,10 @@ describe("board-model", () => {
       archived: false,
       createdAt: "2026-12-21T09:00:00.000Z",
       updatedAt: "2026-12-21T11:00:00.000Z",
+      workerModel: null,
+      subagentModel: null,
+      dispatch: null,
+      armedWorkspaceIds: [],
     });
 
     const workspaces: BoardWorkspaceInput[] = [
@@ -246,6 +252,7 @@ it("scopes both pickers before combining local and SDK matches, including archiv
     id: "current", title: "Current", note: "", order: 0, columnId: "done", dueDate: null,
     defaultProjectPath: null, archived: false, createdAt: state.updatedAt, updatedAt: state.updatedAt,
     workspaceIds: ["attached", "missing"],
+    workerModel: null, subagentModel: null, dispatch: null, armedWorkspaceIds: [],
   };
   state.topics = [topic, { ...topic, id: "old", archived: true, workspaceIds: ["archived"] }];
   const board = projectBoard({
@@ -282,11 +289,13 @@ it("keeps notePreview strictly from topic notes and avoids duplicating repo in m
       id: "t1", title: "No Note Topic", note: "", order: 0, columnId: "active", dueDate: null,
       defaultProjectPath: null, archived: false, createdAt: state.updatedAt, updatedAt: state.updatedAt,
       workspaceIds: ["w1"],
+      workerModel: null, subagentModel: null, dispatch: null, armedWorkspaceIds: [],
     },
     {
       id: "t2", title: "With Note Topic", note: "# Heading note\nSecond line", order: 1, columnId: "active", dueDate: null,
       defaultProjectPath: null, archived: false, createdAt: state.updatedAt, updatedAt: state.updatedAt,
       workspaceIds: ["w2"],
+      workerModel: null, subagentModel: null, dispatch: null, armedWorkspaceIds: [],
     },
   ];
   const board = projectBoard({
@@ -353,4 +362,47 @@ it("formats compact diff counts and deduplicates redundant session metadata", ()
     }))),
     ["dotfiles"],
   );
+});
+
+it("excludes Bot workspace and project from board sessions, temporary list, and pickers", () => {
+  const state = createInitialBoardState("2026-12-27T00:00:00.000Z");
+  state.bot = { workspaceId: "ws-bot", agentId: "ag-bot", projectId: "proj-bot" };
+
+  const botWs = fakeWorkspace({
+    id: "ws-bot", projectId: "proj-bot", projectDisplayName: "bot",
+    projectRootPath: "/Users/test/.paseo/plugins/paseo-board/bot", title: "Bot", status: "needs_input",
+  });
+  const dirMatchWs = fakeWorkspace({
+    id: "ws-bot-old", projectId: "proj-bot-old", projectDisplayName: "bot",
+    projectRootPath: "/Users/test/.paseo/plugins/paseo-board/bot/", title: "Old Bot",
+  });
+  const normalWs = fakeWorkspace({ id: "ws-user", projectId: "proj-1", title: "Feature" });
+
+  assert.equal(isBotWorkspace(botWs, { botWorkspaceId: "ws-bot" }), true);
+  assert.equal(isBotWorkspace(dirMatchWs, { botDir: "/Users/test/.paseo/plugins/paseo-board/bot" }), true);
+  assert.equal(isBotWorkspace(normalWs, { botWorkspaceId: "ws-bot", botProjectId: "proj-bot" }), false);
+
+  assert.equal(
+    isBotProject({ projectId: "proj-bot", rootPath: "/any" }, { botProjectId: "proj-bot" }),
+    true,
+  );
+  assert.equal(
+    isBotProject(
+      { projectId: "other", rootPath: "/Users/test/.paseo/plugins/paseo-board/bot/" },
+      { botDir: "/Users/test/.paseo/plugins/paseo-board/bot" },
+    ),
+    true,
+  );
+
+  const board = projectBoard({
+    state,
+    workspaces: [botWs, dirMatchWs, normalWs],
+    filter: "all",
+    searchQuery: "",
+    botDir: "/Users/test/.paseo/plugins/paseo-board/bot",
+  });
+  assert.deepEqual(board.sessions.map(w => w.id), ["ws-user"]);
+  assert.deepEqual(board.unassignedWorkspaces.map(w => w.id), ["ws-user"]);
+  assert.equal(board.counts.temporary, 1);
+  assert.equal(board.counts.temporaryNeedsAttention, 0);
 });

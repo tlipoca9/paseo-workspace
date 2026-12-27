@@ -3,8 +3,11 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { boardMutateRpc, cardOrderKey } from "../shared/contracts.ts";
-import { BoardStore } from "./board-store.ts";
+import {
+  BOARD_TODO_LIMIT, boardMutateRpc, boardSettingsSchema, boardTopicCardDataSchema,
+  cardOrderKey, formatProviderModel, modelProfileSchema, subagentModelProfileSchema,
+} from "../shared/contracts.ts";
+import { BoardStore, findTopicByWorkspaceId, resolveDefaultBotDir } from "./board-store.ts";
 
 function makeTempBoardPath(): { dir: string; filePath: string } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-board-test-"));
@@ -252,13 +255,40 @@ it("publishes the initial snapshot and committed mutations, then stops on abort"
   const { default: contribute } = await import("../index.server.ts");
   const { boardSubscribe, boardSearchSessionsRpc } = await import("../shared/contracts.ts");
   const handlers = new Map<string, (input: unknown, context?: unknown) => unknown>();
+  const hooks: string[] = [];
   const host = {
     handle({ name }: { name: string }, handler: (input: unknown, context?: unknown) => unknown) {
       handlers.set(name, handler);
     },
+    registerSettings() {
+      return {
+        async read() { return { status: "ready", values: undefined }; },
+        subscribe() { return () => {}; },
+      };
+    },
+    addHook(event: string) {
+      hooks.push(event);
+      return () => {};
+    },
   };
-  contribute(host as unknown as Parameters<typeof contribute>[0]);
-  assert.deepEqual([...handlers.keys()].sort(), ["board.mutate", "board.sessions.search", "board.watch"]);
+  const dispose = contribute(host as unknown as Parameters<typeof contribute>[0]);
+  t.after(() => dispose?.());
+  assert.deepEqual([...handlers.keys()].sort(), [
+    "board.bot.open",
+    "board.models.catalog",
+    "board.mutate",
+    "board.sessions.search",
+    "board.todo.add",
+    "board.todo.retry",
+    "board.watch",
+  ]);
+  assert.deepEqual(hooks.sort(), [
+    "agent.create.before",
+    "agent.open.before",
+    "agent.permission.before",
+    "agent.turn.after",
+    "workspace.archive.after",
+  ]);
   const controller = new AbortController();
   const events: string[] = [];
   handlers.get(boardSubscribe.name)!({}, {
@@ -267,7 +297,7 @@ it("publishes the initial snapshot and committed mutations, then stops on abort"
   });
   assert.equal(events.length, 1);
   const mutate = async (input: unknown) => boardMutateRpc.output.parse(
-    await handlers.get(boardMutateRpc.name)!(boardMutateRpc.input.parse(input)),
+    await handlers.get(boardMutateRpc.name)!(boardMutateRpc.input.parse(input), { paseo: {} }),
   );
   const created = await mutate({ type: "createTopic", title: "  中文  " });
   assert.ok(created.ok);
@@ -321,4 +351,288 @@ it("fails closed on corrupted, unknown-version, or duplicate-ID board files and 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("Board Bot contracts and BoardStore extensions", () => {
+  it("validates strict modelProfileSchema, subagentModelProfileSchema, settings, and topic card schemas", () => {
+    const profile = modelProfileSchema.parse({ provider: " claude ", model: " claude-sonnet-4-5 " });
+    assert.deepEqual(profile, { provider: "claude", model: "claude-sonnet-4-5", thinkingOptionId: null });
+    assert.equal(formatProviderModel(profile), "claude/claude-sonnet-4-5");
+
+    const subagent = subagentModelProfileSchema.parse({
+      provider: "codex", model: "gpt-5.4", thinkingOptionId: "medium",
+    });
+    assert.deepEqual(subagent, {
+      provider: "codex", model: "gpt-5.4", thinkingOptionId: "medium", mode: "default",
+    });
+
+    for (const invalid of [
+      { provider: "", model: "m" },
+      { provider: "claude/sonnet", model: "m" },
+      { provider: "claude", model: "" },
+      { provider: "claude", model: "   " },
+      { provider: "claude", model: null },
+      { provider: "claude", model: "m", thinkingOptionId: "  " },
+    ]) {
+      assert.throws(() => modelProfileSchema.parse(invalid));
+    }
+
+    assert.deepEqual(boardSettingsSchema.parse({}), {
+      botModel: null,
+      defaultWorkerModel: null,
+      defaultSubagentModel: null,
+      autoMoveOnWorkerTurn: true,
+    });
+
+    const card = boardTopicCardDataSchema.parse({
+      topicId: "topic_1", title: "Fix auth", columnId: "active", eventKind: "dispatch",
+    });
+    assert.equal(card.workspaceId, null);
+    assert.equal(card.eventKind, "dispatch");
+  });
+
+  it("loads legacy v1 board.json files without bot/todos/model/dispatch/armed fields losslessly", t => {
+    const { dir, filePath } = makeTempBoardPath();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const legacy = {
+      version: 1,
+      defaultColumnId: "active",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      columns: [
+        { id: "backlog", title: "待办", color: "neutral" },
+        { id: "active", title: "进行中", color: "blue" },
+      ],
+      topics: [
+        {
+          id: "topic_legacy",
+          title: "Legacy Topic",
+          columnId: "active",
+          order: 0,
+          note: "keep this note",
+          dueDate: "2026-12-31",
+          defaultProjectPath: "/repo/app",
+          workspaceIds: ["ws-legacy"],
+          archived: false,
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        },
+      ],
+      standalone: {},
+    };
+    writeFileSync(filePath, JSON.stringify(legacy));
+
+    const store = new BoardStore(filePath);
+    const state = store.getState();
+    assert.equal(state.bot, null);
+    assert.deepEqual(state.todos, []);
+    const topic = state.topics[0]!;
+    assert.equal(topic.title, "Legacy Topic");
+    assert.equal(topic.note, "keep this note");
+    assert.equal(topic.workerModel, null);
+    assert.equal(topic.subagentModel, null);
+    assert.equal(topic.dispatch, null);
+    assert.deepEqual(topic.armedWorkspaceIds, []);
+  });
+
+  it("supports setBotSession, findTopicByWorkspaceId, and resolveDefaultBotDir", t => {
+    const { dir, filePath } = makeTempBoardPath();
+    const prevHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    t.after(() => {
+      if (prevHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    assert.equal(resolveDefaultBotDir(), path.join(dir, "plugins", "paseo-board", "bot"));
+    const store = new BoardStore(filePath);
+    store.mutate({
+      type: "setBotSession",
+      bot: { workspaceId: "ws-bot", agentId: "ag-bot", projectId: "proj-bot" },
+    });
+    assert.deepEqual(store.getState().bot, {
+      workspaceId: "ws-bot", agentId: "ag-bot", projectId: "proj-bot",
+    });
+
+    const { topicId } = store.mutate({
+      type: "createTopic",
+      title: "Worker Topic",
+      columnId: "active",
+      workspaceIds: ["ws-1"],
+      workerModel: { provider: "claude", model: "claude-sonnet-4-5", thinkingOptionId: "high" },
+      subagentModel: { provider: "codex", model: "gpt-5.4", thinkingOptionId: null, mode: "force" },
+    });
+    assert.equal(store.findTopicByWorkspaceId("ws-1")?.id, topicId);
+    assert.equal(findTopicByWorkspaceId(store.getState(), "ws-1")?.workerModel?.model, "claude-sonnet-4-5");
+    assert.equal(findTopicByWorkspaceId(store.getState(), "ws-1")?.subagentModel?.mode, "force");
+
+    store.mutate({ type: "updateTopic", topicId: topicId!, archived: true });
+    assert.equal(store.findTopicByWorkspaceId("ws-1"), undefined);
+    assert.equal(store.findTopicByWorkspaceId("ws-1", { includeArchived: true })?.id, topicId);
+  });
+
+  it("deduplicates addTodo by idempotencyKey and enforces bounded 200-item todo pruning", t => {
+    const { dir, filePath } = makeTempBoardPath();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new BoardStore(filePath);
+
+    let notifications = 0;
+    store.subscribe(() => { notifications++; });
+
+    const first = store.mutate({
+      type: "addTodo",
+      text: "  修复登录超时  ",
+      sourceWorkspaceId: "ws-src",
+      sourceWorkspaceTitle: "auth",
+      sourceProjectPath: "/repo/auth",
+      idempotencyKey: "key-1",
+    });
+    assert.ok(first.todoId);
+    assert.equal(notifications, 1);
+
+    const duplicate = store.mutate({
+      type: "addTodo",
+      text: "修复登录超时",
+      idempotencyKey: "key-1",
+    });
+    assert.equal(duplicate.todoId, first.todoId);
+    assert.equal(notifications, 1);
+    assert.equal(store.getState().todos.length, 1);
+
+    // Dismiss the first todo so it becomes the oldest prunable entry.
+    store.mutate({ type: "triageTodo", todoIds: [first.todoId!], action: "dismiss" });
+
+    // Fill up to BOARD_TODO_LIMIT with pending todos.
+    for (let i = 1; i < BOARD_TODO_LIMIT; i++) {
+      store.mutate({ type: "addTodo", text: `pending-${i}` });
+    }
+    assert.equal(store.getState().todos.length, BOARD_TODO_LIMIT);
+
+    // Next addTodo prunes the dismissed entry and succeeds.
+    const added = store.mutate({ type: "addTodo", text: "after-prune" });
+    assert.ok(added.todoId);
+    assert.equal(store.getState().todos.length, BOARD_TODO_LIMIT);
+    assert.equal(store.getState().todos.some(todo => todo.id === first.todoId), false);
+
+    // Now all 200 are pending; adding another fails closed.
+    assert.throws(() => store.mutate({ type: "addTodo", text: "overflow" }), /200/);
+  });
+
+  it("applies triageTodo atomically for create_topic, append_topic, and dismiss, and supports removeTodo", t => {
+    const { dir, filePath } = makeTempBoardPath();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new BoardStore(filePath);
+
+    const t1 = store.mutate({ type: "addTodo", text: "重构缓存", sourceProjectPath: "/repo/cache" });
+    const t2 = store.mutate({ type: "addTodo", text: "补单测" });
+    const t3 = store.mutate({ type: "addTodo", text: "误操作记录" });
+
+    // Atomic failure when any todoId is missing leaves state untouched.
+    assert.throws(() => store.mutate({
+      type: "triageTodo",
+      todoIds: [t1.todoId!, "todo_missing"],
+      action: "create_topic",
+      title: "Should Fail",
+    }), /todo_missing/);
+    assert.equal(store.getState().topics.length, 0);
+    assert.equal(store.getState().todos.find(todo => todo.id === t1.todoId)?.status, "pending");
+
+    // create_topic defaults to backlog and inherits sourceProjectPath.
+    const created = store.mutate({
+      type: "triageTodo",
+      todoIds: [t1.todoId!],
+      action: "create_topic",
+      title: "缓存重构",
+    });
+    assert.ok(created.topicId);
+    const createdTopic = store.getState().topics.find(topic => topic.id === created.topicId)!;
+    assert.equal(createdTopic.columnId, "backlog");
+    assert.equal(createdTopic.note, "重构缓存");
+    assert.equal(createdTopic.defaultProjectPath, "/repo/cache");
+    assert.equal(store.getState().todos.find(todo => todo.id === t1.todoId)?.status, "triaged");
+    assert.equal(store.getState().todos.find(todo => todo.id === t1.todoId)?.topicId, created.topicId);
+
+    // append_topic appends to note and marks triaged.
+    store.mutate({
+      type: "triageTodo",
+      todoIds: [t2.todoId!],
+      action: "append_topic",
+      topicId: created.topicId!,
+    });
+    assert.equal(
+      store.getState().topics.find(topic => topic.id === created.topicId)?.note,
+      "重构缓存\n\n补单测",
+    );
+    assert.equal(store.getState().todos.find(todo => todo.id === t2.todoId)?.status, "triaged");
+
+    // dismiss + removeTodo
+    store.mutate({ type: "triageTodo", todoIds: [t3.todoId!], action: "dismiss" });
+    assert.equal(store.getState().todos.find(todo => todo.id === t3.todoId)?.status, "dismissed");
+    store.mutate({ type: "removeTodo", todoId: t3.todoId! });
+    assert.equal(store.getState().todos.some(todo => todo.id === t3.todoId), false);
+  });
+
+  it("manages armWorker/disarmWorker, detachWorkspace cleanup, and dispatch clearing on leave/archive", t => {
+    const { dir, filePath } = makeTempBoardPath();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new BoardStore(filePath);
+
+    const { topicId } = store.mutate({
+      type: "createTopic",
+      title: "Dispatch Topic",
+      columnId: "active",
+      workspaceIds: ["ws-1"],
+    });
+    store.mutate({
+      type: "updateTopic",
+      topicId: topicId!,
+      dispatch: { status: "dispatched", token: null, updatedAt: "2026-12-27T00:00:00.000Z" },
+      origin: "bot",
+    });
+    store.mutate({ type: "armWorker", topicId: topicId!, workspaceId: "ws-1" });
+    assert.deepEqual(store.getState().topics[0]?.armedWorkspaceIds, ["ws-1"]);
+
+    // Arming an unattached workspace fails closed.
+    assert.throws(() => store.mutate({ type: "armWorker", topicId: topicId!, workspaceId: "ws-other" }));
+
+    // detachWorkspace disarms and resets dispatch when last workspace detaches.
+    store.mutate({ type: "detachWorkspace", topicId: topicId!, workspaceId: "ws-1" });
+    assert.deepEqual(store.getState().topics[0]?.armedWorkspaceIds, []);
+    assert.equal(store.getState().topics[0]?.dispatch, null);
+
+    // Moving out of active via moveCard clears queued / needs_clarification dispatch.
+    store.mutate({
+      type: "updateTopic",
+      topicId: topicId!,
+      dispatch: { status: "queued", token: "tok-1", updatedAt: "2026-12-27T00:01:00.000Z" },
+    });
+    store.mutate({
+      type: "moveCard",
+      cardKind: "topic",
+      id: topicId!,
+      targetColumnId: "backlog",
+      origin: "ui",
+    });
+    assert.equal(store.getState().topics[0]?.dispatch, null);
+
+    // Moving back to active, setting needs_clarification, then moving out via updateTopic clears it.
+    store.mutate({ type: "updateTopic", topicId: topicId!, columnId: "active" });
+    store.mutate({
+      type: "updateTopic",
+      topicId: topicId!,
+      dispatch: { status: "needs_clarification", token: null, updatedAt: "2026-12-27T00:02:00.000Z" },
+    });
+    store.mutate({ type: "updateTopic", topicId: topicId!, columnId: "waiting" });
+    assert.equal(store.getState().topics[0]?.dispatch, null);
+
+    // Archiving while in active clears queued dispatch.
+    store.mutate({ type: "updateTopic", topicId: topicId!, columnId: "active" });
+    store.mutate({
+      type: "updateTopic",
+      topicId: topicId!,
+      dispatch: { status: "queued", token: "tok-2", updatedAt: "2026-12-27T00:03:00.000Z" },
+    });
+    store.mutate({ type: "updateTopic", topicId: topicId!, archived: true });
+    assert.equal(store.getState().topics[0]?.dispatch, null);
+  });
 });

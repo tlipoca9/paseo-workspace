@@ -33,6 +33,38 @@ export interface BoardProjectInfo {
   kind: BoardWorkspaceInput["projectKind"];
 }
 
+export interface BotExclusion {
+  botWorkspaceId?: string | null;
+  botProjectId?: string | null;
+  botDir?: string | null;
+}
+
+function normalizePath(value?: string | null): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed.replace(/[\\/]+$/, "") : null;
+}
+
+export function isBotWorkspace(
+  ws: Pick<BoardWorkspaceInput, "id" | "projectId" | "projectRootPath">,
+  bot?: BotExclusion | null,
+): boolean {
+  if (!bot) return false;
+  if (bot.botWorkspaceId && ws.id === bot.botWorkspaceId) return true;
+  if (bot.botProjectId && ws.projectId === bot.botProjectId) return true;
+  const botDir = normalizePath(bot.botDir);
+  return !!botDir && normalizePath(ws.projectRootPath) === botDir;
+}
+
+export function isBotProject(
+  project: Pick<BoardProjectInfo, "projectId" | "rootPath">,
+  bot?: BotExclusion | null,
+): boolean {
+  if (!bot) return false;
+  if (bot.botProjectId && project.projectId === bot.botProjectId) return true;
+  const botDir = normalizePath(bot.botDir);
+  return !!botDir && normalizePath(project.rootPath) === botDir;
+}
+
 const priority = { needs_input: 5, failed: 4, running: 3, attention: 2, done: 1, empty: 0 };
 const labels = {
   needs_input: "等你确认", failed: "出错", running: "运行中", attention: "有新结果", done: "空闲", empty: "",
@@ -164,11 +196,20 @@ const searchable = (ws: WorkspaceCardItem) => [ws.title, ws.projectDisplayName, 
 const matches = (text: (string | null | undefined)[], q: string) =>
   text.some(value => value?.toLowerCase().includes(q));
 
-export function projectBoard({ state, workspaces, filter, searchQuery, now }: {
+export function projectBoard({ state, workspaces, filter, searchQuery, now, botWorkspaceId, botProjectId, botDir }: {
   state: BoardState; workspaces: readonly BoardWorkspaceInput[]; filter: BoardFilterMode;
   searchQuery: string; now?: Date;
+  botWorkspaceId?: string | null; botProjectId?: string | null; botDir?: string | null;
 }) {
-  const sessions = workspaces.filter(visible).map(toWorkspaceCardItem).sort(recent);
+  const bot: BotExclusion = {
+    botWorkspaceId: botWorkspaceId ?? state.bot?.workspaceId ?? null,
+    botProjectId: botProjectId ?? state.bot?.projectId ?? null,
+    botDir: botDir ?? null,
+  };
+  const sessions = workspaces
+    .filter(ws => visible(ws) && !isBotWorkspace(ws, bot))
+    .map(toWorkspaceCardItem)
+    .sort(recent);
   const live = new Map(sessions.map(ws => [ws.id, ws]));
   const owners = new Map<string, string>();
   const cards = state.topics.map(topic => {

@@ -1,23 +1,56 @@
-import React from "react";
+import React, { useSyncExternalStore } from "react";
 import {
   useWorkspaces, type PluginButtonMenuEntry, type PluginButtonRegistration,
   type PluginClientContext, type PluginSidebarItemProps, type PluginText,
 } from "@getpaseo/plugin/client";
 import { Badge, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { BOARD_SCREEN_ID as screenId, type BoardTopic } from "./shared/contracts.ts";
-import { displayName, isAttentionIndicator, visible } from "./client/board-model.ts";
+import {
+  BOARD_SCREEN_ID as screenId,
+  BOARD_SETTINGS_ID,
+  BOARD_TOPIC_CARD_KIND,
+  BOT_SIDEBAR_ITEM_ID,
+  boardBotOpenRpc,
+  boardTopicCardDataSchema,
+  type BoardTopic,
+} from "./shared/contracts.ts";
+import {
+  displayName,
+  isAttentionIndicator,
+  isBotWorkspace,
+  visible,
+  type BoardWorkspaceInput,
+} from "./client/board-model.ts";
 import { BoardScreen } from "./client/board-screen.tsx";
-import { createBoardClientStore } from "./client/board-store.ts";
+import { BoardSettingsScreen } from "./client/board-settings.tsx";
+import { createBoardClientStore, type BoardClientStore } from "./client/board-store.ts";
+import { createBotHeaderButton, createBotSidebarEntry, openBotWorkspaceAndFocus } from "./client/bot-entry.tsx";
+import { createBotTopicCardRenderer } from "./client/bot-topic-card.tsx";
+import { createTodoSlashCommand } from "./client/todo-command.ts";
 import boardCss from "./client/board.css";
+import botCardCss from "./client/bot-card.css";
 
-function BoardSidebarEntry({ currentScreen, openScreen, closeScreen }: PluginSidebarItemProps) {
-  const count = useWorkspaces({
-    where: ws => !ws.background && !ws.archivingAt && isAttentionIndicator(ws.indicator),
-  }).length;
-  const active = currentScreen?.screenId === screenId;
-  return <SidebarRow icon="Kanban" label="看板" active={active}
-    trailing={count ? <Badge label={String(count)} tone="warning" /> : undefined}
-    onPress={() => active && closeScreen ? closeScreen() : openScreen({ screenId })} />;
+function createBoardSidebarEntry(store: Pick<BoardClientStore, "subscribe" | "getSnapshot">) {
+  return function BoardSidebarEntry({ currentScreen, openScreen, closeScreen }: PluginSidebarItemProps) {
+    const { state, botWorkspaceId, botProjectId } = useSyncExternalStore(
+      store.subscribe,
+      store.getSnapshot,
+      store.getSnapshot,
+    );
+    const resolvedBotWorkspaceId = botWorkspaceId ?? state?.bot?.workspaceId ?? null;
+    const resolvedBotProjectId = botProjectId ?? state?.bot?.projectId ?? null;
+    const count = useWorkspaces({
+      where: ws =>
+        !ws.background &&
+        !ws.archivingAt &&
+        (!resolvedBotWorkspaceId || ws.id !== resolvedBotWorkspaceId) &&
+        (!resolvedBotProjectId || ws.projectId !== resolvedBotProjectId) &&
+        isAttentionIndicator(ws.indicator),
+    }).length;
+    const active = currentScreen?.screenId === screenId;
+    return <SidebarRow icon="Kanban" label="看板" active={active}
+      trailing={count ? <Badge label={String(count)} tone="warning" /> : undefined}
+      onPress={() => active && closeScreen ? closeScreen() : openScreen({ screenId })} />;
+  };
 }
 
 type Entry = PluginButtonMenuEntry<PluginText>;
@@ -31,26 +64,96 @@ const shorten = (s: string, n = 18) => s.length > n ? s.slice(0, n - 1) + "…" 
 
 export default function contribute(client: PluginClientContext) {
   client.addStylesheet("board", boardCss);
+  client.addStylesheet("board-bot-card", botCardCss);
   const store = createBoardClientStore(client);
   const screen = client.addScreen({
     id: screenId, title: "看板", Component: props => <BoardScreen {...props} store={store} />,
   });
-  const sidebar = client.addSidebarHeaderItem({ id: screenId, title: "看板", Component: BoardSidebarEntry });
+  const botSidebar = client.addSidebarHeaderItem({
+    id: BOT_SIDEBAR_ITEM_ID,
+    title: "Bot",
+    Component: createBotSidebarEntry({ client, store }),
+  });
+  const boardSidebar = client.addSidebarHeaderItem({
+    id: screenId,
+    title: "看板",
+    Component: createBoardSidebarEntry(store),
+  });
+  const slashCommand = client.addSlashCommand(createTodoSlashCommand());
+  const settingsScreen = client.addSettingsScreen({
+    id: BOARD_SETTINGS_ID,
+    title: "Board & Bot",
+    icon: "Bot",
+    Component: BoardSettingsScreen,
+  });
   const command = client.addCommandCenterItem({
     id: "open-board", context: "global", title: "打开看板", icon: "Kanban",
     keywords: ["board", "kanban", "trello", "topic", "看板", "主题"],
     onSelect: ({ openScreen }) => openScreen({ screenId }),
   });
+  const botCommand = client.addCommandCenterItem({
+    id: "open-bot", context: "global", title: "打开 Bot", icon: "Bot",
+    keywords: ["bot", "todo", "assistant", "board", "看板", "待办"],
+    onSelect: async () => {
+      const response = await client.rpc(boardBotOpenRpc, {});
+      if (!response.ok) throw new Error(response.error);
+      openBotWorkspaceAndFocus(client, response.data);
+    },
+  });
 
   const registrations = new Map<string, PluginButtonRegistration<PluginText>>();
+  const botRegistrations = new Map<string, PluginButtonRegistration<PluginText>>();
   function jump(workspaceId: string) {
     if (client.openWorkspace) client.openWorkspace({ workspaceId });
     else client.openScreen({ screenId, params: { jumpWorkspaceId: workspaceId } });
   }
 
+  const timelineRenderer = client.addTimelineRenderer({
+    kind: BOARD_TOPIC_CARD_KIND,
+    version: 1,
+    schema: boardTopicCardDataSchema,
+    Component: createBotTopicCardRenderer({
+      store,
+      openBoardTopic: topicId => client.openScreen({ screenId, params: { topicId } }),
+      openWorkspace: jump,
+    }),
+  });
+
   function sync() {
-    const { state, workspaces } = store.getSnapshot();
-    const live = new Map(workspaces.filter(visible).map(ws => [ws.id, ws]));
+    const { state, workspaces, botWorkspaceId, botProjectId } = store.getSnapshot();
+    const botExclusion = {
+      botWorkspaceId: botWorkspaceId ?? state?.bot?.workspaceId ?? null,
+      botProjectId: botProjectId ?? state?.bot?.projectId ?? null,
+    };
+    const botIds = new Set<string>();
+    const live = new Map<string, BoardWorkspaceInput>();
+    for (const ws of workspaces) {
+      if (!visible(ws)) continue;
+      if (isBotWorkspace(ws, botExclusion)) botIds.add(ws.id);
+      else live.set(ws.id, ws);
+    }
+
+    for (const workspaceId of botIds) {
+      const staleTopicNav = registrations.get(workspaceId);
+      if (staleTopicNav) {
+        staleTopicNav.remove();
+        registrations.delete(workspaceId);
+      }
+      const botButton = createBotHeaderButton({
+        client,
+        openBoard: () => client.openScreen({ screenId }),
+        onError: error => console.warn("Bot header action failed", error),
+      });
+      const current = botRegistrations.get(workspaceId);
+      if (current) current.update(botButton);
+      else botRegistrations.set(workspaceId, client.addHeaderButton({ id: "board-bot-nav", workspaceId, button: botButton }));
+    }
+    for (const [id, reg] of botRegistrations) {
+      if (botIds.has(id)) continue;
+      reg.remove();
+      botRegistrations.delete(id);
+    }
+
     const topics = state?.topics.filter(t => !t.archived).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [];
     const owners = new Map<string, BoardTopic>();
     for (const topic of topics) for (const id of topic.workspaceIds) owners.set(id, topic);
@@ -106,8 +209,14 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     unsubscribe();
     for (const reg of registrations.values()) reg.remove();
+    for (const reg of botRegistrations.values()) reg.remove();
+    timelineRenderer();
+    botCommand();
     command();
-    sidebar();
+    settingsScreen();
+    slashCommand();
+    boardSidebar();
+    botSidebar();
     screen();
     store.dispose();
   };

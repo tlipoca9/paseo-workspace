@@ -1,7 +1,7 @@
 {
   "id": "paseo-board",
   "name": "Paseo Board",
-  "description": "Trello-style topic Kanban board grouping Paseo workspaces by topic with custom workflow columns, minimalist cards, detail modals, and quick session creation.",
+  "description": "Topic Kanban board with a pinned Bot coordinator, global /todo capture, column-driven Worker dispatch, and global/topic Worker & Subagent model routing.",
   "requirements": {
     "paseo": ">=0.19.1"
   }

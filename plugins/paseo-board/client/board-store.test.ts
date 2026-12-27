@@ -47,6 +47,7 @@ function setup(rpc: (...args: unknown[]) => unknown, refresh?: () => Promise<Wor
   initial.topics.push({
     id: "a", columnId: "active", title: "Topic", note: "", workspaceIds: [], dueDate: null, order: 0,
     defaultProjectPath: null, archived: false, updatedAt: initial.updatedAt, createdAt: initial.updatedAt,
+    workerModel: null, subagentModel: null, dispatch: null, armedWorkspaceIds: [],
   });
   watch({ state: initial });
   return { store, watch, initial, change, pending, released, releases: () => releases, lists: () => lists };
@@ -80,7 +81,7 @@ it("previews moves immediately and rolls back only the rejected action", async (
   next.resolve({ ok: true, error: null, data: { state: confirmed } });
   await sort;
   assert.deepEqual(calls, [
-    { type: "moveCard", cardKind: "topic", id: "a", targetColumnId: "done" },
+    { type: "moveCard", cardKind: "topic", id: "a", targetColumnId: "done", origin: "ui" },
     { type: "reorderColumns", columnIds: ["review", "active"] },
   ]);
   assert.equal(store.getSnapshot().state?.columns[0]?.title, "Renamed on server");
@@ -230,5 +231,44 @@ it("optimistically removes an archived workspace and restores it if archiving fa
   failArchive = true;
   await assert.rejects(store.archiveWorkspace("w2"), /worktree busy/);
   assert.deepEqual(store.getSnapshot().workspaces.map(w => w.id), ["w2"]);
+  store.dispose();
+});
+
+it("filters Bot project out of projects snapshot and auto-tags UI mutations with origin", async () => {
+  const calls: unknown[] = [];
+  const { store, watch, initial, pending } = setup((_, action) => {
+    calls.push(action);
+    const next = structuredClone(initial);
+    next.updatedAt = "2026-12-26T12:05:00.000Z";
+    return Promise.resolve({ ok: true, error: null, data: { state: next } });
+  });
+
+  const loaded = deferred<void>();
+  store.subscribe(() => { if (store.getSnapshot().workspaces.length === 2) loaded.resolve(); });
+  pending.resolve({
+    entries: [
+      { id: "ws-bot", title: "Bot", projectId: "proj-bot", projectDisplayName: "bot" },
+      { id: "ws-app", title: "App", projectId: "proj-app", projectDisplayName: "app" },
+    ],
+    pageInfo: { hasMore: false, nextCursor: null },
+  });
+  await loaded.promise;
+  assert.deepEqual(store.getSnapshot().projects.map(p => p.projectId), ["proj-app", "proj-bot"]);
+
+  // Once state.bot arrives, Bot project is filtered out of snapshot.projects.
+  const withBot = structuredClone(initial);
+  withBot.updatedAt = "2026-12-26T12:01:00.000Z";
+  withBot.bot = { workspaceId: "ws-bot", agentId: "ag-bot", projectId: "proj-bot" };
+  watch({ state: withBot });
+  assert.equal(store.getSnapshot().botWorkspaceId, "ws-bot");
+  assert.equal(store.getSnapshot().botProjectId, "proj-bot");
+  assert.deepEqual(store.getSnapshot().projects.map(p => p.projectId), ["proj-app"]);
+
+  await store.mutate({ type: "updateTopic", topicId: "a", columnId: "review" });
+  await store.mutate({ type: "updateTopic", topicId: "a", columnId: "done", origin: "bot" });
+  assert.deepEqual(calls, [
+    { type: "updateTopic", topicId: "a", columnId: "review", origin: "ui" },
+    { type: "updateTopic", topicId: "a", columnId: "done", origin: "bot" },
+  ]);
   store.dispose();
 });

@@ -1276,6 +1276,176 @@
   padding: 10px 12px;
 }
 
+/* ── Topic model routing section inside TopicDetailModal ───────────────── */
+.pb-model-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pb-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  box-shadow: inset 0 1px var(--paseo-top-edge);
+}
+.pb-model-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.pb-model-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--paseo-fg);
+  flex-shrink: 0;
+}
+.pb-model-summary {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.pb-model-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* ── Pending /todo strip at the top of the backlog column ──────────────── */
+.pb-todo-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--paseo-surface-0);
+  border: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.pb-todo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pb-todo-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--paseo-fg-muted);
+}
+.pb-todo-retry {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--paseo-border);
+  background: var(--paseo-surface-1);
+  color: var(--paseo-fg-muted);
+  font: 500 11px / 1 var(--paseo-ui-font);
+  cursor: pointer;
+  white-space: nowrap;
+  transition-property: background-color, border-color, color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+.pb-todo-retry:disabled {
+  background: var(--paseo-surface-disabled);
+  border-color: var(--paseo-border-disabled);
+  color: var(--paseo-fg-disabled);
+  cursor: not-allowed;
+}
+.pb-todo-retry:focus-visible {
+  outline: 2px solid var(--paseo-ring);
+  outline-offset: 1px;
+}
+@media (hover: hover) {
+  .pb-todo-retry:hover:not(:disabled) {
+    background: var(--paseo-surface-hover);
+    border-color: var(--paseo-border-strong);
+    color: var(--paseo-fg);
+  }
+}
+.pb-todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pb-todo-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 5px 4px 7px;
+  border-radius: 6px;
+  background: transparent;
+  transition-property: background-color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+@media (hover: hover) {
+  .pb-todo-item:hover {
+    background: color-mix(in srgb, var(--paseo-fg) 4%, transparent);
+  }
+}
+.pb-todo-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pb-todo-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--paseo-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pb-todo-project {
+  flex-shrink: 0;
+  max-width: 96px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  font-family: var(--paseo-mono-font);
+  font-size: 10px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pb-todo-delete {
+  flex-shrink: 0;
+  opacity: 0.45;
+  transition-property: opacity;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+.pb-todo-item:hover .pb-todo-delete,
+.pb-todo-item:focus-within .pb-todo-delete {
+  opacity: 1;
+}
+
 /* ── Drag drop indicators ──────────────────────────────────────────────── */
 .pb-card[data-drop]::after,
 .pb-column[data-drop]::after {
