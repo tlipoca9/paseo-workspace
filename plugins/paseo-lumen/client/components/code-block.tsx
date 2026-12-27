@@ -1,6 +1,6 @@
 import { memo, useMemo, useState, type CSSProperties } from "react";
 import { revealLocalPath } from "@getpaseo/plugin/client";
-import { Button, CodeText, CopyButton, Icon } from "@getpaseo/plugin/client/ui";
+import { CodeText, CopyButton, Icon } from "@getpaseo/plugin/client/ui";
 import { colorizeDiffLines, colorizeLines, stripAnsi, type ColoredSpan } from "../code-color";
 import type { StructuredDiffLine } from "../diff";
 import { computeLineNumberGutterWidth, maxDiffLineNumber } from "../line-gutter";
@@ -223,7 +223,8 @@ export const CodeBlock = memo(function CodeBlock({
   const highest = useMemo(() => maxDiffLineNumber(rows), [rows]);
   const width = highest ? computeLineNumberGutterWidth(highest, 12, 8) : 0;
   const limit = tail ? 80 : 100;
-  const folded = !showAll && rows.length > limit;
+  const foldable = rows.length > limit;
+  const folded = !showAll && foldable;
   const head = folded ? (tail ? 14 : limit) : rows.length;
   const rest = folded && tail ? 60 : 0;
   const hidden = rows.length - head - rest;
@@ -248,14 +249,28 @@ export const CodeBlock = memo(function CodeBlock({
         </div>
       </div>
       <div className="lumen-code-scroll">
-        <div style={{ width: "max-content", minWidth: "100%" }}>
+        <div className="lumen-code-lines">
           {rows.slice(0, head).map((row, i) => (
             <Line key={i} row={row} spans={coloredRows?.[i]} width={width} diff={isDiff} />
           ))}
-          {folded && (
-            <Button size="sm" variant="ghost" onPress={() => setShowAll(true)}>
-              {`Show ${hidden} more lines`}
-            </Button>
+          {folded && rest > 0 && (
+            <button
+              type="button"
+              className="lumen-code-fold"
+              onClick={() => setShowAll(true)}
+              aria-label={`展开中间省略的 ${hidden} 行（共 ${rows.length} 行）`}
+            >
+              <span className="lumen-code-fold-inner">
+                <span className="lumen-code-fold-icon" aria-hidden>
+                  <Icon name="UnfoldVertical" size={13} />
+                </span>
+                <span>{`已省略中间 ${hidden} 行`}</span>
+                <span className="lumen-code-fold-sep" aria-hidden>
+                  ·
+                </span>
+                <span className="lumen-code-fold-action">{`展开全部（${rows.length} 行）`}</span>
+              </span>
+            </button>
           )}
           {rest > 0 &&
             rows
@@ -274,6 +289,41 @@ export const CodeBlock = memo(function CodeBlock({
               })}
         </div>
       </div>
+      {folded && rest === 0 && (
+        <button
+          type="button"
+          className="lumen-code-foot"
+          onClick={() => setShowAll(true)}
+          aria-label={`展开剩余 ${hidden} 行（共 ${rows.length} 行）`}
+        >
+          <span className="lumen-code-fold-icon" aria-hidden>
+            <Icon name="ChevronsDown" size={12} />
+          </span>
+          <span>{`展开剩余 ${hidden} 行`}</span>
+          <span className="lumen-code-fold-sep" aria-hidden>
+            ·
+          </span>
+          <span className="lumen-code-foot-meta">{`共 ${rows.length} 行`}</span>
+        </button>
+      )}
+      {!folded && foldable && (
+        <button
+          type="button"
+          className="lumen-code-foot"
+          data-expanded="true"
+          onClick={() => setShowAll(false)}
+          aria-label={`收起多余行（共 ${rows.length} 行）`}
+        >
+          <span className="lumen-code-foot-icon" aria-hidden>
+            <Icon name="ChevronUp" size={12} />
+          </span>
+          <span>收起多余行</span>
+          <span className="lumen-code-fold-sep" aria-hidden>
+            ·
+          </span>
+          <span className="lumen-code-foot-meta">{`共 ${rows.length} 行`}</span>
+        </button>
+      )}
     </div>
   );
 });
