@@ -1,0 +1,8 @@
+{
+  "id": "paseo-later",
+  "name": "Paseo Later",
+  "description": "In-session parking lot for deferring follow-up ideas without interrupting the active agent turn.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

@@ -1,19 +1,22 @@
 {
-  "name": "paseo-callback-badge",
+  "name": "paseo-later",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Emit quiet workspace activity indicators while agents wait on delegated subagent finish callbacks",
+  "description": "In-session parking lot for Paseo agents",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
     "tsconfig.json",
+    "index.server.ts",
     "index.client.tsx",
+    "shared/",
+    "server/",
     "client/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test client/*.test.ts"
+    "test": "node --import tsx --test server/*.test.ts client/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/client": "file:../../../../github.com/tlipoca9/paseo/packages/client",
@@ -22,8 +25,10 @@
     "@types/node": "^22.15.3",
     "@types/react": "~19.2.0",
     "react": "19.1.0",
+    "react-native": "0.81.5",
     "tsx": "^4.23.16",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "zod": "4.4.3"
   },
   "dependencies": {
     "@paseo-ws/kit": "file:../../packages/plugin-kit"

@@ -1,8 +1,0 @@
-{
-  "id": "callback-badge",
-  "name": "Callback Badge",
-  "description": "Emit quiet workspace activity indicators while agents wait on delegated subagent finish callbacks.",
-  "requirements": {
-    "paseo": ">=0.19.1"
-  }
-}

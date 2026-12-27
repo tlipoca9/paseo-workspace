@@ -1,0 +1,8 @@
+{
+  "id": "paseo-snippets",
+  "name": "Paseo Snippets",
+  "description": "Reusable prompt snippets modal with multi-line preview, inline CRUD, auto-distilled recent snippets, and 1-click rewrite.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
