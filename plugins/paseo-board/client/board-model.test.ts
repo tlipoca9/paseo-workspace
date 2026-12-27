@@ -4,6 +4,7 @@ import { createInitialBoardState } from "../server/board-store.ts";
 import {
   aggregateIndicator,
   cardSessionDisplayMeta,
+  countBoardSidebarAttention,
   formatCompactDiffCount,
   formatDueDate,
   formatRelativeActivity,
@@ -405,4 +406,58 @@ it("excludes Bot workspace and project from board sessions, temporary list, and 
   assert.deepEqual(board.unassignedWorkspaces.map(w => w.id), ["ws-user"]);
   assert.equal(board.counts.temporary, 1);
   assert.equal(board.counts.temporaryNeedsAttention, 0);
+});
+
+it("countBoardSidebarAttention only counts non-archived topic root workspaces while keeping finished-unread attention", () => {
+  const state = createInitialBoardState("2026-12-27T00:00:00.000Z");
+  state.bot = { workspaceId: "ws-bot", agentId: "ag-bot", projectId: "proj-bot" };
+  state.topics.push(
+    {
+      id: "t-active",
+      title: "Active Topic",
+      columnId: "active",
+      order: 0,
+      note: "",
+      dueDate: null,
+      defaultProjectPath: null,
+      workspaceIds: ["ws-topic-attention", "ws-topic-needs", "ws-topic-done", "ws-topic-child", "ws-bot"],
+      archived: false,
+      createdAt: "2026-12-27T00:00:00.000Z",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      workerModel: null,
+      subagentModel: null,
+      dispatch: null,
+      armedWorkspaceIds: [],
+    },
+    {
+      id: "t-archived",
+      title: "Archived Topic",
+      columnId: "done",
+      order: 10,
+      note: "",
+      dueDate: null,
+      defaultProjectPath: null,
+      workspaceIds: ["ws-archived-topic"],
+      archived: true,
+      createdAt: "2026-12-27T00:00:00.000Z",
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      workerModel: null,
+      subagentModel: null,
+      dispatch: null,
+      armedWorkspaceIds: [],
+    },
+  );
+
+  const workspaces = [
+    { id: "ws-topic-attention", projectId: "p1", indicator: "attention" as const },
+    { id: "ws-topic-needs", projectId: "p1", indicator: "needs_input" as const },
+    { id: "ws-topic-done", projectId: "p1", indicator: "done" as const },
+    { id: "ws-topic-child", projectId: "p1", parentWorkspace: { id: "ws-topic-done" }, indicator: "attention" as const },
+    { id: "ws-bot", projectId: "proj-bot", indicator: "needs_input" as const },
+    { id: "ws-archived-topic", projectId: "p1", indicator: "failed" as const },
+    { id: "ws-unassigned-cron", projectId: "p1", indicator: "attention" as const },
+  ];
+
+  assert.equal(countBoardSidebarAttention({ state: null, workspaces }), 0);
+  assert.equal(countBoardSidebarAttention({ state, workspaces }), 2);
 });

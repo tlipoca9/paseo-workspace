@@ -73,6 +73,68 @@ export const indicatorStatusLabel = (status: CardIndicator) => labels[status];
 export const isAttentionIndicator = (status: CardIndicator) =>
   status === "needs_input" || status === "failed" || status === "attention";
 
+export interface BoardSidebarWorkspaceSnapshot {
+  id: string;
+  projectId: string;
+  projectRootPath?: string | null;
+  background?: boolean;
+  archivingAt?: string | null;
+  parentWorkspace?: unknown | null;
+  parentWorkspaceId?: string | null;
+  indicator: WorkspaceIndicator;
+}
+
+export function getAssignedTopicWorkspaceIds(state: BoardState | null): Set<string> {
+  const ids = new Set<string>();
+  if (!state) return ids;
+  for (const topic of state.topics) {
+    if (topic.archived) continue;
+    for (const workspaceId of topic.workspaceIds) {
+      ids.add(workspaceId);
+    }
+  }
+  return ids;
+}
+
+export function isBoardSidebarAttentionWorkspace(
+  ws: BoardSidebarWorkspaceSnapshot,
+  assignedWorkspaceIds: ReadonlySet<string>,
+  bot?: BotExclusion | null,
+): boolean {
+  if (!assignedWorkspaceIds.has(ws.id)) return false;
+  if (ws.background || ws.archivingAt || ws.parentWorkspace || ws.parentWorkspaceId) return false;
+  if (
+    isBotWorkspace(
+      { id: ws.id, projectId: ws.projectId, projectRootPath: ws.projectRootPath ?? "" },
+      bot,
+    )
+  ) {
+    return false;
+  }
+  return isAttentionIndicator(ws.indicator);
+}
+
+export function countBoardSidebarAttention(input: {
+  state: BoardState | null;
+  workspaces: readonly BoardSidebarWorkspaceSnapshot[];
+  bot?: BotExclusion | null;
+}): number {
+  const { state, workspaces } = input;
+  if (!state) return 0;
+  const assignedWorkspaceIds = getAssignedTopicWorkspaceIds(state);
+  if (assignedWorkspaceIds.size === 0) return 0;
+  const bot: BotExclusion = {
+    botWorkspaceId: input.bot?.botWorkspaceId ?? state.bot?.workspaceId ?? null,
+    botProjectId: input.bot?.botProjectId ?? state.bot?.projectId ?? null,
+    botDir: input.bot?.botDir ?? null,
+  };
+  let count = 0;
+  for (const ws of workspaces) {
+    if (isBoardSidebarAttentionWorkspace(ws, assignedWorkspaceIds, bot)) count += 1;
+  }
+  return count;
+}
+
 export function aggregateIndicator(items: readonly { indicator: WorkspaceIndicator }[]) {
   return items.reduce<CardIndicator>((best, item) =>
     priority[item.indicator] > priority[best] ? item.indicator : best, "empty");

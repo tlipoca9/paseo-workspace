@@ -15,7 +15,8 @@ import {
 } from "./shared/contracts.ts";
 import {
   displayName,
-  isAttentionIndicator,
+  getAssignedTopicWorkspaceIds,
+  isBoardSidebarAttentionWorkspace,
   isBotWorkspace,
   visible,
   type BoardWorkspaceInput,
@@ -38,13 +39,13 @@ function createBoardSidebarEntry(store: Pick<BoardClientStore, "subscribe" | "ge
     );
     const resolvedBotWorkspaceId = botWorkspaceId ?? state?.bot?.workspaceId ?? null;
     const resolvedBotProjectId = botProjectId ?? state?.bot?.projectId ?? null;
+    const assignedWorkspaceIds = getAssignedTopicWorkspaceIds(state);
+    const bot = {
+      botWorkspaceId: resolvedBotWorkspaceId,
+      botProjectId: resolvedBotProjectId,
+    };
     const count = useWorkspaces({
-      where: ws =>
-        !ws.background &&
-        !ws.archivingAt &&
-        (!resolvedBotWorkspaceId || ws.id !== resolvedBotWorkspaceId) &&
-        (!resolvedBotProjectId || ws.projectId !== resolvedBotProjectId) &&
-        isAttentionIndicator(ws.indicator),
+      where: ws => isBoardSidebarAttentionWorkspace(ws, assignedWorkspaceIds, bot),
     }).length;
     const active = currentScreen?.screenId === screenId;
     return <SidebarRow icon="Kanban" label="看板" active={active}
