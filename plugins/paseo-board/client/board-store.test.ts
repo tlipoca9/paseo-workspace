@@ -14,7 +14,8 @@ function deferred<T>() {
 type Workspace = { id: string; title: string; projectId: string; projectDisplayName: string };
 type PageRequest = { subscribe?: object; filter?: { projectId?: string }; page: { cursor?: string } };
 function setup(rpc: (...args: unknown[]) => unknown, refresh?: () => Promise<Workspace>,
-  list?: (input: PageRequest) => Promise<unknown>) {
+  list?: (input: PageRequest) => Promise<unknown>,
+  archive?: (id: string) => Promise<{ accepted?: boolean; error?: string }>) {
   const pending = deferred<{ entries: Workspace[]; pageInfo: { hasMore: boolean; nextCursor: string | null } }>();
   let watch!: (event: { state: BoardState }) => void;
   let change!: (event: { kind: "upsert"; workspace: Workspace } | { kind: "remove"; id: string }) => void;
@@ -31,6 +32,7 @@ function setup(rpc: (...args: unknown[]) => unknown, refresh?: () => Promise<Wor
       workspaces: {
         ref: () => ({ refresh }),
         subscribe(callback: typeof change) { change = callback; return () => {}; },
+        async archive(id: string) { return archive ? archive(id) : { accepted: true }; },
         async list(input: PageRequest) {
           lists++;
           if (list) return list(input);
@@ -199,5 +201,34 @@ it("reports the initial live subscription failure and retries with a live reques
   assert.equal(store.getSnapshot().retryPage, false);
   assert.equal(store.getSnapshot().error, null);
   assert.deepEqual(attempts.map(request => request.subscribe), [{}, {}]);
+  store.dispose();
+});
+
+it("optimistically removes an archived workspace and restores it if archiving fails", async () => {
+  let failArchive = false;
+  const archived: string[] = [];
+  const { store, pending } = setup(() => assert.fail(), undefined, undefined, async id => {
+    archived.push(id);
+    if (failArchive) return { accepted: false, error: "worktree busy" };
+    return { accepted: true };
+  });
+  const loaded = deferred<void>();
+  store.subscribe(() => { if (store.getSnapshot().workspaces.length === 2) loaded.resolve(); });
+  pending.resolve({
+    entries: [
+      { id: "w1", title: "Cron 1", projectId: "p1", projectDisplayName: "dotfiles" },
+      { id: "w2", title: "Cron 2", projectId: "p1", projectDisplayName: "dotfiles" },
+    ],
+    pageInfo: { hasMore: false, nextCursor: null },
+  });
+  await loaded.promise;
+
+  await store.archiveWorkspace("w1");
+  assert.deepEqual(archived, ["w1"]);
+  assert.deepEqual(store.getSnapshot().workspaces.map(w => w.id), ["w2"]);
+
+  failArchive = true;
+  await assert.rejects(store.archiveWorkspace("w2"), /worktree busy/);
+  assert.deepEqual(store.getSnapshot().workspaces.map(w => w.id), ["w2"]);
   store.dispose();
 });

@@ -161,6 +161,7 @@ export class BackgroundTaskManager {
   private readonly dir: string;
   private readonly tasks = new Map<string, Task>();
   private readonly listeners = new Set<(tasks: BgTaskSnapshot[]) => void>();
+  private readonly terminalSettledListeners = new Set<(task: BgTaskSnapshot) => void>();
   private notifier?: TerminalNotifier;
   private stopWatching?: () => void;
   private disposed = false;
@@ -299,7 +300,7 @@ export class BackgroundTaskManager {
     if (!changed.length) return this.watchRunning();
     const finished = changed.filter(t => t.data.status !== "running");
     this.emit(finished.map(t => t.data.id));
-    for (const task of finished) void this.notify(task);
+    for (const task of finished) this.finishTask(task);
   }
 
   setTerminalNotifier(notifier: TerminalNotifier) {
@@ -307,11 +308,41 @@ export class BackgroundTaskManager {
     this.flushPendingNotifications();
   }
 
+  private canNotify(task: Task) {
+    const { data } = task;
+    return Boolean(
+      (task.onTerminal ?? this.notifier) &&
+      !this.disposed &&
+      !task.sending &&
+      task.attempts < 3 &&
+      data.status !== "running" &&
+      data.notifyOnCompletion &&
+      !data.notificationDelivered,
+    );
+  }
+
+  private emitTerminalSettled(task: BgTaskSnapshot) {
+    if (this.disposed) return;
+    for (const listener of this.terminalSettledListeners) {
+      try { listener(task); } catch { /* Isolate subscribers. */ }
+    }
+  }
+
+  private finishTask(task: Task) {
+    if (!this.canNotify(task)) {
+      this.emitTerminalSettled(snapshot(task));
+      return;
+    }
+    const terminal = snapshot(task);
+    void this.notify(task).finally(() => {
+      this.emitTerminalSettled(terminal);
+    });
+  }
+
   private async notify(task: Task) {
     const { data } = task;
     const send = task.onTerminal ?? this.notifier;
-    if (!send || this.disposed || task.sending || task.attempts >= 3 || data.status === "running" ||
-        !data.notifyOnCompletion || data.notificationDelivered) return;
+    if (!send || !this.canNotify(task)) return;
     task.sending = true;
     task.attempts++;
     try {
@@ -329,6 +360,11 @@ export class BackgroundTaskManager {
   subscribe(listener: (tasks: BgTaskSnapshot[]) => void) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  onTerminalSettled(listener: (task: BgTaskSnapshot) => void) {
+    this.terminalSettledListeners.add(listener);
+    return () => { this.terminalSettledListeners.delete(listener); };
   }
 
   listAll() {
@@ -394,7 +430,7 @@ export class BackgroundTaskManager {
       data.endedAt = new Date().toISOString();
       data.durationMs = Date.now() - started;
       this.emit([id]);
-      void this.notify(task);
+      this.finishTask(task);
     };
     try {
       const runner = spawn(process.execPath, [runnerPath, specPath], {
@@ -486,5 +522,6 @@ export class BackgroundTaskManager {
     if (!terminateRunning) this.persist();
     this.tasks.clear();
     this.listeners.clear();
+    this.terminalSettledListeners.clear();
   }
 }

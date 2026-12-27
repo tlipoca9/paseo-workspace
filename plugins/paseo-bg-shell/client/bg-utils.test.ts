@@ -2,6 +2,7 @@ import { formatBytes, formatDuration } from "@paseo-ws/kit/shared";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  collectWorkspaceActivityIndicators,
   filterLogLines,
   formatCommandPreview,
   isSplitLayoutWidth,
@@ -64,7 +65,7 @@ test("filterLogLines preserves 1-based line numbers and strips ANSI before match
   assert.deepEqual(filtered.lines, [{ lineNo: 2, text: "FAIL beta" }]);
 });
 
-test("resolveWorkspaceActivityIndicator emits running, recent attention, or null when clean", () => {
+test("resolveWorkspaceActivityIndicator omits running tasks and emits only 30m recent failed hints", () => {
   const nowMs = Date.parse("2026-12-21T01:00:00.000Z");
   const recentEndedAt = new Date(nowMs - 5 * 60 * 1000).toISOString();
   const staleEndedAt = new Date(nowMs - RECENT_ATTENTION_WINDOW_MS - 60_000).toISOString();
@@ -80,16 +81,27 @@ test("resolveWorkspaceActivityIndicator emits running, recent attention, or null
     ),
     null,
   );
-  assert.deepEqual(
+  // Running tasks are owned by server.activities and must NOT emit client activity indicators.
+  assert.equal(
     resolveWorkspaceActivityIndicator(
       [
-        { status: "failed", exitCode: 1, startedAt: recentEndedAt, endedAt: recentEndedAt },
         { status: "running", exitCode: null, startedAt: recentEndedAt, endedAt: null },
         { status: "running", exitCode: null, startedAt: recentEndedAt, endedAt: null },
       ],
       nowMs,
     ),
-    { tone: "running", count: 2 },
+    null,
+  );
+  // When both running and recent failed tasks exist, only the recent failed hint is emitted.
+  assert.deepEqual(
+    resolveWorkspaceActivityIndicator(
+      [
+        { status: "failed", exitCode: 1, startedAt: recentEndedAt, endedAt: recentEndedAt },
+        { status: "running", exitCode: null, startedAt: recentEndedAt, endedAt: null },
+      ],
+      nowMs,
+    ),
+    { tone: "attention", count: 1 },
   );
   assert.deepEqual(
     resolveWorkspaceActivityIndicator(
@@ -116,6 +128,67 @@ test("resolveWorkspaceActivityIndicator emits running, recent attention, or null
     ),
     null,
   );
+});
+
+test("collectWorkspaceActivityIndicators skips running tasks and decays failed hints after 30m", () => {
+  const nowMs = Date.parse("2026-12-21T01:00:00.000Z");
+  const recentEndedAt = new Date(nowMs - 5 * 60 * 1000).toISOString();
+
+  // Running tasks produce an empty desired map (zero client addActivityIndicator registrations).
+  const runningDesired = collectWorkspaceActivityIndicators(
+    [
+      {
+        workspaceId: "ws-1",
+        status: "running",
+        exitCode: null,
+        startedAt: recentEndedAt,
+        endedAt: null,
+      },
+      {
+        workspaceId: null,
+        status: "failed",
+        exitCode: 1,
+        startedAt: recentEndedAt,
+        endedAt: recentEndedAt,
+      },
+    ],
+    nowMs,
+  );
+  assert.equal(runningDesired.size, 0);
+
+  // Recent failed tasks produce an attention entry only for workspaces with recent failures.
+  const mixedTasks = [
+    {
+      workspaceId: "ws-1",
+      status: "failed" as const,
+      exitCode: 1,
+      startedAt: recentEndedAt,
+      endedAt: recentEndedAt,
+    },
+    {
+      workspaceId: "ws-1",
+      status: "running" as const,
+      exitCode: null,
+      startedAt: recentEndedAt,
+      endedAt: null,
+    },
+    {
+      workspaceId: "ws-2",
+      status: "running" as const,
+      exitCode: null,
+      startedAt: recentEndedAt,
+      endedAt: null,
+    },
+  ];
+  const mixedDesired = collectWorkspaceActivityIndicators(mixedTasks, nowMs);
+  assert.deepEqual([...mixedDesired.entries()], [["ws-1", { tone: "attention", count: 1 }]]);
+
+  // Once 30 minutes elapse, the failed hint expires and disappears from the desired map.
+  const expiredDesired = collectWorkspaceActivityIndicators(
+    mixedTasks,
+    nowMs + RECENT_ATTENTION_WINDOW_MS,
+  );
+  assert.equal(expiredDesired.size, 0);
 });
 
 test("isSplitLayoutWidth switches at the 620px container threshold", () => {

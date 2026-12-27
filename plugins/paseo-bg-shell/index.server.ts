@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import { BackgroundTaskManager, TaskError, deliverTerminalNotification } from "./server/manager.ts";
+import { bindServerActivities } from "./server/activity-sync.ts";
 import { createBgShellTools } from "./server/tools.ts";
 import {
   bgTaskDismissRpc,
@@ -12,6 +13,8 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const manager = new BackgroundTaskManager();
+  const activities: PluginServerContext["activities"] | undefined = server.activities;
+  const stopActivitySync = bindServerActivities(manager, activities);
   const bindPaseo = (paseo: PaseoApi) => {
     manager.setTerminalNotifier(async task => { await deliverTerminalNotification(paseo, task); });
   };
@@ -75,6 +78,7 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     removeTurnAfterHook();
     removeOpenHook();
+    stopActivitySync();
     manager.dispose();
   };
 }

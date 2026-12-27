@@ -3,14 +3,20 @@ import { describe, it } from "node:test";
 import { createInitialBoardState } from "../server/board-store.ts";
 import {
   aggregateIndicator,
+  cardSessionDisplayMeta,
+  formatCompactDiffCount,
   formatDueDate,
   formatRelativeActivity,
   groupByHistoryDateBucket,
   indicatorStatusLabel,
+  inlineSessionRepoLabel,
   mergeColumnOrderKeys,
+  miniSessionLabel,
   projectBoard,
   pickerCandidates,
   matchSessions,
+  sessionMetaParts,
+  toWorkspaceCardItem,
   type BoardWorkspaceInput,
 } from "./board-model.ts";
 
@@ -91,6 +97,12 @@ describe("board-model", () => {
         projectDisplayName: "sandstorm",
       }),
       fakeWorkspace({ id: "ws-bg", title: "background helper", background: true }),
+      fakeWorkspace({
+        id: "ws-sub",
+        title: "subagent worktree",
+        status: "running",
+        parentWorkspaceId: "ws-3",
+      }),
       fakeWorkspace({
         id: "ws-arch",
         title: "archiving",
@@ -256,4 +268,89 @@ it("scopes both pickers before combining local and SDK matches, including archiv
   assert.deepEqual(matchSessions(temporary, "review", hits).map(r => r.ws.id), ["title", "other", "content"]);
   assert.equal(matchSessions(temporary, "", hits).length, 3);
   assert.deepEqual(matchSessions(temporary, "sandstorm review", []).map(r => r.ws.id), ["other", "title"]);
+});
+
+it("keeps notePreview strictly from topic notes and avoids duplicating repo in miniSessionLabel", () => {
+  const named = toWorkspaceCardItem(fakeWorkspace({ id: "w1", title: "调研 RFC", projectDisplayName: "sandstorm", branch: "feat/rfc" }));
+  const repoNamed = toWorkspaceCardItem(fakeWorkspace({ id: "w2", title: null, name: "", projectDisplayName: "coding-storm-workspace", branch: "master" }));
+  assert.equal(miniSessionLabel(named), "调研 RFC");
+  assert.equal(miniSessionLabel(repoNamed), "master");
+
+  const state = createInitialBoardState();
+  state.topics = [
+    {
+      id: "t1", title: "No Note Topic", note: "", order: 0, columnId: "active", dueDate: null,
+      defaultProjectPath: null, archived: false, createdAt: state.updatedAt, updatedAt: state.updatedAt,
+      workspaceIds: ["w1"],
+    },
+    {
+      id: "t2", title: "With Note Topic", note: "# Heading note\nSecond line", order: 1, columnId: "active", dueDate: null,
+      defaultProjectPath: null, archived: false, createdAt: state.updatedAt, updatedAt: state.updatedAt,
+      workspaceIds: ["w2"],
+    },
+  ];
+  const board = projectBoard({
+    state, filter: "all", searchQuery: "",
+    workspaces: [
+      fakeWorkspace({ id: "w1", title: "调研 RFC" }),
+      fakeWorkspace({ id: "w2", title: null, name: "", projectDisplayName: "coding-storm-workspace", branch: "master" }),
+    ],
+  });
+  assert.equal(board.byId.get("t1")?.notePreview, undefined);
+  assert.equal(board.byId.get("t2")?.notePreview, "Heading note");
+});
+
+it("deduplicates shared repo labels to the card footer and only shows distinct inline repos on multi-repo cards", () => {
+  const s1 = toWorkspaceCardItem(fakeWorkspace({ id: "s1", title: "#215", projectDisplayName: "sandstorm" }));
+  const s2 = toWorkspaceCardItem(fakeWorkspace({ id: "s2", title: "#216", projectDisplayName: "sandstorm" }));
+  const s3 = toWorkspaceCardItem(fakeWorkspace({ id: "s3", title: "#217", projectDisplayName: "sandstorm" }));
+  const s4 = toWorkspaceCardItem(fakeWorkspace({ id: "s4", title: "#218", projectDisplayName: "sandstorm" }));
+  const singleRepo = cardSessionDisplayMeta([s1, s2, s3, s4], 3);
+  assert.equal(singleRepo.sharedRepo, "sandstorm");
+  assert.equal(singleRepo.isMultiRepo, false);
+  assert.equal(singleRepo.overflowCount, 1);
+  assert.equal(inlineSessionRepoLabel(s1, singleRepo.isMultiRepo), undefined);
+
+  const dup = toWorkspaceCardItem(fakeWorkspace({
+    id: "dup", title: "coding-storm-workspace", projectDisplayName: "coding-storm-workspace", branch: null,
+  }));
+  const dupMeta = cardSessionDisplayMeta([dup], 3);
+  assert.equal(dupMeta.sharedRepo, undefined);
+
+  const other = toWorkspaceCardItem(fakeWorkspace({ id: "o1", title: "dotfiles", projectDisplayName: "dotfiles", branch: null }));
+  const mainWs = toWorkspaceCardItem(fakeWorkspace({ id: "o2", title: "main", projectDisplayName: "paseo-workspace" }));
+  const multi = cardSessionDisplayMeta([other, mainWs], 3);
+  assert.equal(multi.isMultiRepo, true);
+  assert.equal(multi.sharedRepo, undefined);
+  assert.equal(inlineSessionRepoLabel(other, true), undefined);
+  assert.equal(inlineSessionRepoLabel(mainWs, true), "paseo-workspace");
+});
+
+it("formats compact diff counts and deduplicates redundant session metadata", () => {
+  assert.equal(formatCompactDiffCount(0), "0");
+  assert.equal(formatCompactDiffCount(42), "42");
+  assert.equal(formatCompactDiffCount(999), "999");
+  assert.equal(formatCompactDiffCount(1000), "1k");
+  assert.equal(formatCompactDiffCount(2622), "2.6k");
+  assert.equal(formatCompactDiffCount(125400), "125k");
+  assert.equal(formatCompactDiffCount(3270739), "3.3M");
+
+  assert.deepEqual(
+    sessionMetaParts(toWorkspaceCardItem(fakeWorkspace({
+      id: "m1", title: "Investigate ags-bj", projectDisplayName: "paseo-workspace", branch: "main",
+    }))),
+    ["paseo-workspace", "main"],
+  );
+  assert.deepEqual(
+    sessionMetaParts(toWorkspaceCardItem(fakeWorkspace({
+      id: "m2", title: "main", projectDisplayName: "paseo-workspace", branch: "main",
+    }))),
+    ["paseo-workspace"],
+  );
+  assert.deepEqual(
+    sessionMetaParts(toWorkspaceCardItem(fakeWorkspace({
+      id: "m3", title: "Run daily unattended", projectDisplayName: "dotfiles", branch: null,
+    }))),
+    ["dotfiles"],
+  );
 });

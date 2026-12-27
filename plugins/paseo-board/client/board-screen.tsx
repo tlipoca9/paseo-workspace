@@ -2,17 +2,18 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore, type
 import { Platform, Text } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import {
-  Alert, Badge, Button, Card, EmptyState, IconButton, Loading, Modal, Popover, ScrollView,
+  Alert, Badge, Button, Card, EmptyState, Icon, IconButton, Loading, Modal, Popover, ScrollView,
   SearchField, Select, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { isGlobalImeKeyEvent, useImeGuard } from "@paseo-ws/kit/client";
 import { columnAccentSchema, type BoardColumn, type BoardState, type ColumnAccent } from "../shared/contracts.ts";
 import {
-  projectBoard, mergeColumnOrderKeys, formatRelativeActivity,
+  projectBoard, mergeColumnOrderKeys, formatRelativeActivity, indicatorStatusLabel,
+  miniSessionLabel, cardSessionDisplayMeta, inlineSessionRepoLabel,
   type BoardCardView, type BoardFilterMode, type BoardProjection,
 } from "./board-model.ts";
 import type { BoardClientStore } from "./board-store.ts";
-import { SessionStatus, StageSelect, StatusFilter, TitleInput, useTask } from "./controls.tsx";
+import { SessionStatus, StageSelect, StatusFilter, TitleInput, trackPointerGlow, useRetainedOpen, useTask } from "./controls.tsx";
 import { TopicDetailModal } from "./topic-detail-modal.tsx";
 import { TempSessionsDrawer } from "./temp-sessions-drawer.tsx";
 
@@ -198,27 +199,65 @@ function useBoardDrag({ store, state }: BoardProps) {
 function TopicCard({ card, openWorkspace }: {
   card: BoardCardView; openWorkspace?: (id: string) => void;
 }) {
-  const primary = card.workspaces[0];
   const due = card.dueMeta;
-  return <Card>
-    <div className="pb-stack">
-      <div className="pb-row">
-        <strong className="pb-grow">{card.title}</strong>
-        {card.indicator !== "done" && <SessionStatus indicator={card.indicator} />}
-      </div>
-      {card.subtitle && <div className="pb-preview">{card.subtitle}</div>}
-      <div className="pb-row">
-        <span className="pb-meta">{card.workspaceIds.length ? `${card.workspaceIds.length} 个会话` : "暂无会话"}</span>
-        {due && <Badge label={due.label}
-          tone={due.state === "overdue" ? "danger" : due.state === "soon" ? "warning" : "neutral"} />}
-        <span className="pb-meta pb-end">{formatRelativeActivity(card.lastActivityMs)}</span>
-        {primary && openWorkspace && <div onClick={event => event.stopPropagation()}>
-          <IconButton icon="ArrowUpRight" label={`直接进入会话「${primary.title}」`} size="sm"
-            onPress={() => openWorkspace(primary.id)} />
-        </div>}
-      </div>
+  const { visible: visibleSessions, overflowCount, sharedRepo, isMultiRepo } =
+    cardSessionDisplayMeta(card.workspaces, 3);
+  const showStatus = card.indicator !== "done" && card.indicator !== "empty";
+  const statusText =
+    card.indicator === "running" && card.runningCount > 1
+      ? `${card.runningCount} 运行中`
+      : indicatorStatusLabel(card.indicator);
+
+  return <div className="pb-topic-card" data-status={card.indicator} onPointerMove={trackPointerGlow}>
+    <div className="pb-card-top">
+      <div className="pb-card-title">{card.title}</div>
+      {showStatus && (
+        <span className="pb-card-status" data-status={card.indicator}>
+          <span className="pb-card-dot" data-status={card.indicator} aria-hidden />
+          <span>{statusText}</span>
+        </span>
+      )}
     </div>
-  </Card>;
+    {card.notePreview && <div className="pb-preview">{card.notePreview}</div>}
+    {visibleSessions.length > 0 && (
+      <div className="pb-card-sessions">
+        {visibleSessions.map(ws => {
+          const label = miniSessionLabel(ws);
+          const inlineRepo = inlineSessionRepoLabel(ws, isMultiRepo);
+          const isIdle = ws.indicator === "done";
+          return <button
+            key={ws.id}
+            type="button"
+            className="pb-mini-session"
+            data-active={!isIdle ? "true" : undefined}
+            title={`进入会话「${ws.title}」 (${ws.projectDisplayName})`}
+            onClick={event => {
+              event.stopPropagation();
+              openWorkspace?.(ws.id);
+            }}
+          >
+            <span className="pb-mini-slot" aria-hidden>
+              <span className="pb-mini-dot" data-status={ws.indicator} />
+            </span>
+            <span className="pb-mini-title">{label}</span>
+            {inlineRepo && <span className="pb-mini-repo">{inlineRepo}</span>}
+            <span className="pb-mini-arrow" aria-hidden>
+              <Icon name="ArrowUpRight" size={11} />
+            </span>
+          </button>;
+        })}
+      </div>
+    )}
+    <div className="pb-card-footer">
+      <div className="pb-card-meta-left">
+        {card.workspaces.length === 0 && <span className="pb-card-empty">暂无会话</span>}
+        {sharedRepo && <span className="pb-card-repo">{sharedRepo}</span>}
+        {overflowCount > 0 && <span className="pb-card-more">+{overflowCount}</span>}
+        {due && <span className="pb-due-tag" data-state={due.state}>{due.label}</span>}
+      </div>
+      <span className="pb-card-time">{formatRelativeActivity(card.lastActivityMs)}</span>
+    </div>
+  </div>;
 }
 
 interface CanvasProps extends BoardProps {
@@ -250,16 +289,22 @@ function Canvas({ board, store, state, openTopic, openWorkspace }: CanvasProps) 
       const { id } = column;
       const target = drag.target?.columnId === id ? drag.target : null;
       const begin = () => setAdding(id);
-      return <section key={id} className="pb-column paseo-card" aria-label={column.title}
+      return <section key={id} className="pb-column" data-color={column.color} aria-label={column.title}
         data-drop={target?.kind === "column" ? target.zone : undefined}
         onDragOver={e => drag.over(e, id)} onDrop={e => drag.drop(e, view)}>
-        <div className="pb-row">
-          <strong draggable className="pb-grip pb-grow" data-color={column.color} title="拖动以调整列顺序"
-            onDragStart={e => drag.start(e, { kind: "column", id })}>{column.title}</strong>
-          <Badge label={cards.length === unfilteredCardKeys.length ? String(cards.length)
-            : `${cards.length}/${unfilteredCardKeys.length}`} />
-          <IconButton size="sm" label="在此列添加主题" icon="Plus" onPress={begin} />
-          <ColumnMenu column={column} store={store} state={state} />
+        <div className="pb-col-header">
+          <div className="pb-col-title-wrap">
+            <strong draggable className="pb-grip" data-color={column.color} title="拖动以调整列顺序"
+              onDragStart={e => drag.start(e, { kind: "column", id })}>{column.title}</strong>
+            <span className="pb-col-count">
+              {cards.length === unfilteredCardKeys.length ? String(cards.length)
+                : `${cards.length}/${unfilteredCardKeys.length}`}
+            </span>
+          </div>
+          <div className="pb-col-actions">
+            <IconButton size="sm" label="在此列添加主题" icon="Plus" onPress={begin} />
+            <ColumnMenu column={column} store={store} state={state} />
+          </div>
         </div>
         <div className="pb-cards">
           {cards.map(card => <article key={card.key} className="pb-card" data-card={card.key}
@@ -271,12 +316,16 @@ function Canvas({ board, store, state, openTopic, openWorkspace }: CanvasProps) 
             }}>
             <TopicCard card={card} openWorkspace={openWorkspace} />
           </article>)}
-          <div className="pb-card" data-drop={target?.kind === "topic" && !target.targetCardKey ? "before" : undefined}>
-            {adding === id
-              ? <TopicForm inline={id} store={store} state={state} close={() => setAdding(undefined)}
-                  openTopic={id => { setAdding(undefined); openTopic(id); }} />
-              : <Button variant="ghost" size="sm" icon="Plus" onPress={begin}>添加主题</Button>}
-          </div>
+          <div className="pb-card" data-drop={target?.kind === "topic" && !target.targetCardKey ? "before" : undefined} />
+        </div>
+        <div className="pb-col-footer">
+          {adding === id
+            ? <TopicForm inline={id} store={store} state={state} close={() => setAdding(undefined)}
+                openTopic={id => { setAdding(undefined); openTopic(id); }} />
+            : <button type="button" className="pb-add-btn" onClick={begin}>
+                <Icon name="Plus" size={14} />
+                <span>添加主题</span>
+              </button>}
         </div>
       </section>;
     })}
@@ -289,6 +338,10 @@ export function BoardScreen({ store, navigation, theme, params }: PluginScreenPr
   const [query, setQuery] = useState("");
   const [overlay, setOverlay] = useState<Overlay>(null);
   const search = useRef<HTMLDivElement>(null);
+  const retainedCard = useRef<BoardCardView | null>(null);
+  const createMounted = useRetainedOpen(overlay === "create");
+  const columnMounted = useRetainedOpen(overlay === "column");
+  const archiveMounted = useRetainedOpen(overlay === "archive");
   const board = useMemo(() => state && projectBoard({ state, workspaces, filter, searchQuery: query }),
     [state, workspaces, filter, query]);
   const { run, busy } = useTask();
@@ -331,44 +384,54 @@ export function BoardScreen({ store, navigation, theme, params }: PluginScreenPr
 
   const { counts } = board;
   const context = { board, state, store, projects, more, openWorkspace, close };
-  const selected = overlay && typeof overlay === "object" && board.byId.get(overlay.topicId);
+  const selected = overlay && typeof overlay === "object" ? board.byId.get(overlay.topicId) ?? null : null;
+  if (selected) retainedCard.current = selected;
+  const activeDetailCard = selected ?? retainedCard.current;
   const dismiss = (open: boolean) => { if (!open) close(); };
   return <div className="pb-board">
     {error && <Alert tone="error" title="看板同步失败" description={error}>
       {retryPage && <Button variant="outline" onPress={store.loadPage}>重试加载工作区</Button>}
     </Alert>}
-    <div className="pb-row">
-      <StatusFilter value={filter} onChange={setFilter} total={counts.total}
-        attention={counts.needsAttention} running={counts.running} />
-      <div className="pb-search" ref={search}>
-        <SearchField fullWidth value={query} onChangeText={setQuery} clearOnEscape
-          accessibilityLabel="筛选主题" placeholder="筛选主题、会话或仓库 (/)" />
+    <header className="pb-toolbar">
+      <div className="pb-toolbar-group">
+        <StatusFilter value={filter} onChange={setFilter} total={counts.total}
+          attention={counts.needsAttention} running={counts.running} />
+        <div className="pb-search" ref={search}>
+          <SearchField fullWidth value={query} onChangeText={setQuery} clearOnEscape
+            accessibilityLabel="筛选主题" placeholder="筛选主题、会话或仓库 (/)" />
+        </div>
       </div>
-      <Button variant="secondary" icon="Inbox" size="sm" onPress={() => setOverlay("temporary")}
-        trailing={counts.temporaryNeedsAttention ? <Badge tone="warning" label={String(counts.temporaryNeedsAttention)} /> : null}>
-        临时会话 {counts.temporary}{more ? "+" : ""}
-      </Button>
-      {!!counts.archived && <Button variant="ghost" size="sm" icon="Archive"
-        onPress={() => setOverlay("archive")}>已归档 {counts.archived}</Button>}
-      <Button variant="ghost" size="sm" onPress={() => setOverlay("column")}>新建列</Button>
-      <Button icon="Plus" size="sm" onPress={() => setOverlay("create")}>新建主题</Button>
-    </div>
+      <div className="pb-toolbar-group">
+        <Button variant="secondary" icon="Inbox" size="sm" onPress={() => setOverlay("temporary")}
+          trailing={counts.temporaryNeedsAttention ? <Badge size="xs" tone="warning" label={String(counts.temporaryNeedsAttention)} /> : null}>
+          临时会话 {counts.temporary}{more ? "+" : ""}
+        </Button>
+        {!!counts.archived && <Button variant="ghost" size="sm" icon="Archive"
+          onPress={() => setOverlay("archive")}>已归档 {counts.archived}</Button>}
+        <Button variant="ghost" size="sm" onPress={() => setOverlay("column")}>新建列</Button>
+        <Button variant="primary" icon="Plus" size="sm" onPress={() => setOverlay("create")}>新建主题</Button>
+      </div>
+    </header>
     {(query.trim() || filter !== "all") && !board.columns.some(c => c.cards.length) &&
       <EmptyState title="没有匹配的主题" action={<Button variant="outline" onPress={() => {
         setFilter("all");
         setQuery("");
       }}>清除筛选</Button>} />}
     <Canvas {...context} openTopic={openTopic} />
-    {overlay === "create" && <Modal open title="新建主题" onOpenChange={dismiss}>
-      <Modal.Content><TopicForm {...context} openTopic={openTopic} /></Modal.Content>
-    </Modal>}
-    {overlay === "column" && <Modal open title="新建列" onOpenChange={dismiss}>
-      <Modal.Content><ColumnEditor {...context} /></Modal.Content>
-    </Modal>}
-    {overlay === "temporary" && <TempSessionsDrawer {...context} openTopic={openTopic} />}
-    {overlay === "archive" && <Modal open title="已归档主题" onOpenChange={dismiss}>
+    <Modal open={overlay === "create"} title="新建主题" onOpenChange={dismiss}>
       <Modal.Content>
-        {board.archivedTopics.map(card => <div className="pb-row" key={card.id}>
+        {createMounted && <TopicForm {...context} openTopic={openTopic} />}
+      </Modal.Content>
+    </Modal>
+    <Modal open={overlay === "column"} title="新建列" onOpenChange={dismiss}>
+      <Modal.Content>
+        {columnMounted && <ColumnEditor {...context} />}
+      </Modal.Content>
+    </Modal>
+    <TempSessionsDrawer open={overlay === "temporary"} {...context} openTopic={openTopic} />
+    <Modal open={overlay === "archive"} title="已归档主题" onOpenChange={dismiss}>
+      <Modal.Content>
+        {archiveMounted && board.archivedTopics.map(card => <div className="pb-row" key={card.id}>
           <Button variant="ghost" onPress={() => openTopic(card.id)}>{card.title}</Button>
           <Button size="sm" variant="outline" disabled={busy} onPress={() => run(async () => {
             await store.mutate({ type: "updateTopic", topicId: card.id, archived: false });
@@ -376,7 +439,14 @@ export function BoardScreen({ store, navigation, theme, params }: PluginScreenPr
           })}>恢复</Button>
         </div>)}
       </Modal.Content>
-    </Modal>}
-    {selected && <TopicDetailModal key={selected.id} card={selected} {...context} />}
+    </Modal>
+    {activeDetailCard && (
+      <TopicDetailModal
+        key={activeDetailCard.id}
+        open={Boolean(selected)}
+        card={activeDetailCard}
+        {...context}
+      />
+    )}
   </div>;
 }

@@ -66,13 +66,15 @@ export function isSplitLayoutWidth(width: number): boolean {
 
 export const RECENT_ATTENTION_WINDOW_MS = 30 * 60 * 1000;
 
-export type WorkspaceActivityIndicatorState =
-  | { readonly tone: "running"; readonly count: number }
-  | { readonly tone: "attention"; readonly count: number };
+export type WorkspaceActivityIndicatorState = {
+  readonly tone: "attention";
+  readonly count: number;
+};
 
 type ActivityTaskInput = Pick<BgTaskSnapshot, "status" | "exitCode" | "startedAt" | "endedAt">;
 
 function isFailedOrNonZero(task: ActivityTaskInput): boolean {
+  if (task.status === "running") return false;
   return isIssueStatus(task.status) || (task.exitCode !== null && task.exitCode !== 0);
 }
 
@@ -83,20 +85,15 @@ function isRecentTask(task: ActivityTaskInput, nowMs: number): boolean {
 }
 
 /**
- * Quiet workspace activity indicator derivation:
- * - "running" while any task in the workspace is actively running
- * - "attention" when a recent task failed or exited non-zero
- * - null when clean/idle so the indicator is removed
+ * Client-only workspace drawer hint derivation:
+ * - Live `"running"` tasks are published server-side via `server.activities`.
+ * - Client indicators surface only recency-decayed (30m) failed/non-zero tasks.
  */
 export function resolveWorkspaceActivityIndicator(
   tasks: readonly ActivityTaskInput[],
   nowMs: number = Date.now(),
 ): WorkspaceActivityIndicatorState | null {
   if (tasks.length === 0) return null;
-  const runningCount = tasks.filter((task) => task.status === "running").length;
-  if (runningCount > 0) {
-    return { tone: "running", count: runningCount };
-  }
   const recentIssueCount = tasks.filter(
     (task) => isFailedOrNonZero(task) && isRecentTask(task, nowMs),
   ).length;
@@ -104,4 +101,23 @@ export function resolveWorkspaceActivityIndicator(
     return { tone: "attention", count: recentIssueCount };
   }
   return null;
+}
+
+export function collectWorkspaceActivityIndicators(
+  tasks: readonly Pick<BgTaskSnapshot, "workspaceId" | "status" | "exitCode" | "startedAt" | "endedAt">[],
+  nowMs: number = Date.now(),
+): Map<string, WorkspaceActivityIndicatorState> {
+  const groups = new Map<string, ActivityTaskInput[]>();
+  for (const task of tasks) {
+    if (!task.workspaceId) continue;
+    const group = groups.get(task.workspaceId) ?? [];
+    group.push(task);
+    groups.set(task.workspaceId, group);
+  }
+  const desired = new Map<string, WorkspaceActivityIndicatorState>();
+  for (const [id, group] of groups) {
+    const state = resolveWorkspaceActivityIndicator(group, nowMs);
+    if (state) desired.set(id, state);
+  }
+  return desired;
 }

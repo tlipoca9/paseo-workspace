@@ -17,6 +17,7 @@ export function SharedLinks({ theme: { colors }, host, openSettings }: PluginSur
   const remove = useRpc(deleteShare);
   const toast = useToast();
   const [selected, select] = useState<Summary>();
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [query, setQuery] = useState("");
   const shares = useInfiniteQuery({
     queryKey: ["conversation-share", host.id, "shares"], initialPageParam: 0,
@@ -26,7 +27,7 @@ export function SharedLinks({ theme: { colors }, host, openSettings }: PluginSur
   const deletion = useMutation({
     mutationFn: (id: string) => remove({ id }).then(unwrap),
     onSuccess: async () => {
-      select(undefined);
+      setConfirmOpen(false);
       await shares.refetch();
     },
   });
@@ -66,24 +67,26 @@ export function SharedLinks({ theme: { colors }, host, openSettings }: PluginSur
                 <Text style={{ color: colors.accentText, padding: 8 }}>打开</Text>
               </ExternalLink>
               <Button icon="Trash2" variant="ghost" disabled={deletion.isPending}
-                onPress={() => { deletion.reset(); select(item); }}>删除</Button>
+                onPress={() => { deletion.reset(); select(item); setConfirmOpen(true); }}>删除</Button>
             </View>
           </Card>
         )} />
-      {selected && <Modal title="删除分享链接" open onOpenChange={open => {
-        if (!open && !deletion.isPending) select(undefined);
+      <Modal title="删除分享链接" open={confirmOpen} onOpenChange={open => {
+        if (!open && !deletion.isPending) setConfirmOpen(false);
       }}>
         <Modal.Content>
-          <Alert tone="warning" title={selected.title} description="删除后，此链接将无法访问。" />
-          <CodeText selectable>{selected.url}</CodeText>
-          {deletion.error && <Alert tone="error" description={deletion.error.message} />}
-          <View style={row}>
-            <Button variant="ghost" disabled={deletion.isPending} onPress={() => select(undefined)}>取消</Button>
-            <Button variant="destructive" loading={deletion.isPending} disabled={deletion.isPending}
-              onPress={() => deletion.mutate(selected.id)}>确认删除</Button>
-          </View>
+          {selected && <>
+            <Alert tone="warning" title={selected.title} description="删除后，此链接将无法访问。" />
+            <CodeText selectable>{selected.url}</CodeText>
+            {deletion.error && <Alert tone="error" description={deletion.error.message} />}
+            <View style={row}>
+              <Button variant="ghost" disabled={deletion.isPending} onPress={() => setConfirmOpen(false)}>取消</Button>
+              <Button variant="destructive" loading={deletion.isPending} disabled={deletion.isPending}
+                onPress={() => deletion.mutate(selected.id)}>确认删除</Button>
+            </View>
+          </>}
         </Modal.Content>
-      </Modal>}
+      </Modal>
     </View>
   );
 }

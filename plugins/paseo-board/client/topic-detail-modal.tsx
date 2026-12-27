@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { usePaseo } from "@getpaseo/plugin/client";
 import {
-  Badge, Button, Combobox, EmptyState, IconButton, Modal, SegmentedControl, useToast,
+  Button, Combobox, EmptyState, Icon, IconButton, Modal, SegmentedControl, useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useImeGuard } from "@paseo-ws/kit/client";
 import type { BoardCardView } from "./board-model.ts";
@@ -10,6 +10,7 @@ import { DatePickerPopover } from "./date-picker-popover.tsx";
 import { SessionPickerList, SessionRow, type SessionContext } from "./session-picker-list.tsx";
 
 interface Props extends SessionContext {
+  open: boolean;
   card: BoardCardView;
 }
 
@@ -54,9 +55,9 @@ function CreateSession({ projects, card, store, openWorkspace, close }: Props) {
         [o.label, o.description].some(s => s.toLowerCase().includes(query.trim().toLowerCase())))}
       onSelect={({ item }) => setSelected(item.id)} />
     <span className="pb-meta">{rootPath}</span>
-    {kind === "git" && <SegmentedControl<"worktree" | "directory"> size="sm" value={mode} onValueChange={setMode} options={[
+    {kind === "git" && <div className="pb-row"><SegmentedControl<"worktree" | "directory"> size="sm" value={mode} onValueChange={setMode} options={[
       { value: "directory", label: "当前目录" }, { value: "worktree", label: "新建 Worktree" },
-    ]} />}
+    ]} /></div>}
     <TitleInput value={title} onChange={setTitle} label="会话标题，留空自动命名" onEnter={create} />
     <Button icon="Plus" loading={busy} onPress={create}>创建并打开会话</Button>
   </div>;
@@ -101,7 +102,7 @@ function useDraft(original: string, save: (value: string) => Promise<unknown>) {
 }
 
 export function TopicDetailModal(props: Props) {
-  const { card, store, state, close, openWorkspace } = props;
+  const { open, card, store, state, close, openWorkspace } = props;
   const topicId = card.id;
   const toast = useToast();
   const { busy, run } = useTask();
@@ -133,80 +134,108 @@ export function TopicDetailModal(props: Props) {
   }
   const navigate = openWorkspace && ((id: string) => { void leave(() => openWorkspace(id)); });
 
-  return <Modal open title={card.archived ? "已归档主题" : "主题详情"}
-    onOpenChange={open => { if (!open) void leave(close); }}>
+  return <Modal open={open} title={card.archived ? "已归档主题" : "主题详情"}
+    onOpenChange={next => { if (!next) void leave(close); }}>
     <Modal.Content>
-      <div className="pb-stack">
-        <TitleInput value={title.value} label="主题标题" onChange={title.edit} onBlur={saveTitle} onEnter={saveTitle}
-          onCancel={title.discard} />
-        <div className="pb-row">
-          <StageSelect columns={state.columns} value={card.columnId}
-            onChange={columnId => store.mutate({ type: "updateTopic", topicId, columnId }).catch(error => toast.error(error.message))} />
-          <DatePickerPopover value={card.dueDate}
-            onChange={dueDate => store.mutate({ type: "updateTopic", topicId, dueDate }).catch(error => toast.error(error.message))} />
-          <SessionStatus indicator={card.indicator} />
+      <div className="pb-detail-body">
+        <div className="pb-detail-hero">
+          <TitleInput heading value={title.value} label="主题标题" onChange={title.edit} onBlur={saveTitle} onEnter={saveTitle}
+            onCancel={title.discard} />
+          <div className="pb-prop-bar">
+            <StageSelect columns={state.columns} value={card.columnId}
+              onChange={columnId => store.mutate({ type: "updateTopic", topicId, columnId }).catch(error => toast.error(error.message))} />
+            <DatePickerPopover
+              value={card.dueDate}
+              label={card.dueMeta?.label}
+              tone={card.dueMeta?.state}
+              onChange={dueDate => store.mutate({ type: "updateTopic", topicId, dueDate }).catch(error => toast.error(error.message))}
+            />
+            {card.indicator !== "done" && card.indicator !== "empty" && (
+              <span className="pb-status-pill" data-status={card.indicator}>
+                <SessionStatus indicator={card.indicator} />
+              </span>
+            )}
+          </div>
         </div>
-      </div>
-      <div className="pb-stack">
-        <div className="pb-row">
-          <strong>会话</strong>
-          <Badge label={String(card.workspaceIds.length)} />
-          <Button size="sm" variant="secondary" icon="Plus"
-            onPress={() => setPanel(panel === "create" ? "list" : "create")}>
-            {panel === "create" ? "取消新增" : "新增会话"}
-          </Button>
-          <Button size="sm" variant="outline" icon="Link"
-            onPress={() => setPanel(panel === "link" ? "list" : "link")}>
-            {panel === "link" ? "收起搜索" : "关联已有会话"}
-          </Button>
+
+        <div className="pb-section">
+          <div className="pb-section-head">
+            <div className="pb-section-title">
+              <span>关联会话</span>
+              <span className="pb-col-count">{card.workspaceIds.length}</span>
+            </div>
+            <div className="pb-action-group">
+              <button type="button" className="pb-action-pill" data-active={panel === "link" ? "true" : undefined}
+                onClick={() => setPanel(panel === "link" ? "list" : "link")}>
+                <Icon name="Link2" size={13} />
+                <span>{panel === "link" ? "收起" : "关联已有"}</span>
+              </button>
+              <button type="button" className="pb-action-pill" data-tone="accent" data-active={panel === "create" ? "true" : undefined}
+                onClick={() => setPanel(panel === "create" ? "list" : "create")}>
+                <Icon name="Plus" size={13} />
+                <span>{panel === "create" ? "取消" : "新增会话"}</span>
+              </button>
+            </div>
+          </div>
+          {panel === "create" && <CreateSession {...props} openWorkspace={navigate} />}
+          {panel === "link" && <SessionPickerList {...props} topicId={topicId} openWorkspace={navigate}
+            actions={ws => <Button size="sm" variant="secondary" disabled={busy}
+              onPress={() => run(() => store.mutate({
+                type: "attachWorkspace", topicId, workspaceId: ws.id, defaultProjectPath: ws.projectRootPath,
+              }))}>{props.board.owners.has(ws.id) ? "移入" : "关联"}</Button>} />}
+          {panel === "list" && !card.workspaceIds.length &&
+            <EmptyState title="暂无会话" description="新增会话或关联历史会话后，点击卡片即可直接进入。" />}
+          <div className="pb-session-list">
+            {card.workspaces.map(ws => <SessionRow key={ws.id} ws={ws} openWorkspace={navigate}>
+              <div className="pb-session-detach">
+                <IconButton size="sm" icon="Unlink" label={`将「${ws.title}」移回临时会话`} disabled={busy}
+                  onPress={() => run(() => store.mutate({ type: "detachWorkspace", topicId, workspaceId: ws.id }))} />
+              </div>
+            </SessionRow>)}
+          </div>
+          {!!card.missingWorkspaceCount && <span className="pb-meta">
+            {card.missingWorkspaceCount} 个会话未加载或已归档
+          </span>}
         </div>
-        {panel === "create" && <CreateSession {...props} openWorkspace={navigate} />}
-        {panel === "link" && <SessionPickerList {...props} topicId={topicId} openWorkspace={navigate}
-          actions={ws => <Button size="sm" variant="outline" disabled={busy}
-            onPress={() => run(() => store.mutate({
-              type: "attachWorkspace", topicId, workspaceId: ws.id, defaultProjectPath: ws.projectRootPath,
-            }))}>{props.board.owners.has(ws.id) ? "移入此主题" : "关联"}</Button>} />}
-        {panel === "list" && !card.workspaceIds.length &&
-          <EmptyState title="暂无会话" description="新增会话或关联历史会话后，可从主题卡片直接打开。" />}
-        {card.workspaces.map(ws => <SessionRow key={ws.id} ws={ws} openWorkspace={navigate}>
-          <IconButton icon="Unlink" label={`将「${ws.title}」移回临时会话`} disabled={busy}
-            onPress={() => run(() => store.mutate({ type: "detachWorkspace", topicId, workspaceId: ws.id }))} />
-        </SessionRow>)}
-        {!!card.missingWorkspaceCount && <span className="pb-meta">
-          {card.missingWorkspaceCount} 个会话未加载或已归档
-        </span>}
-      </div>
-      <div className="pb-stack">
-        <div className="pb-row">
-          <strong>备注</strong>
-          <span className="pb-meta" role="status">
-            {note.saving ? "正在保存…" : note.dirty() ? "未保存" : "已保存"}
-          </span>
+
+        <div className="pb-section">
+          <div className="pb-section-head">
+            <span className="pb-section-title">备注</span>
+            <span className="pb-save-hint" role="status">
+              {note.saving ? "正在保存…" : note.dirty() ? "未保存" : "已保存"}
+            </span>
+          </div>
+          <textarea className="pb-note-input" aria-label="备注" rows={4} maxLength={10000}
+            placeholder="补充背景、MR 链接或交付检查项…" value={note.value}
+            {...noteIme.compositionProps}
+            onCompositionStart={() => { clearTimeout(timer.current); noteIme.compositionProps.onCompositionStart(); }}
+            onCompositionEnd={e => { noteIme.compositionProps.onCompositionEnd(e); scheduleNote(); }}
+            onChange={e => {
+              note.edit(e.currentTarget.value);
+              if (!noteIme.isComposing()) scheduleNote();
+            }}
+            onBlur={() => { noteIme.reset(); void saveNote(); }} />
         </div>
-        <textarea className="paseo-input" aria-label="备注" rows={4} maxLength={10000}
-          placeholder="补充背景、MR 链接或交付检查项…" value={note.value}
-          {...noteIme.compositionProps}
-          onCompositionStart={() => { clearTimeout(timer.current); noteIme.compositionProps.onCompositionStart(); }}
-          onCompositionEnd={e => { noteIme.compositionProps.onCompositionEnd(e); scheduleNote(); }}
-          onChange={e => {
-            note.edit(e.currentTarget.value);
-            if (!noteIme.isComposing()) scheduleNote();
-          }}
-          onBlur={() => { noteIme.reset(); void saveNote(); }} />
-      </div>
-      <div className="pb-row">
-        <Button variant="ghost" disabled={busy} icon="Archive" onPress={() => run(async () => {
-          await store.mutate({ type: "updateTopic", topicId, archived: !card.archived });
-          await leave(close);
-        })}>{card.archived ? "恢复主题" : "归档主题"}</Button>
-        {deleting ? <>
-          <span>删除后会话将退回临时会话。</span>
-          <Button variant="ghost" onPress={() => setDeleting(false)}>取消</Button>
-          <Button variant="destructive" disabled={busy} onPress={() => run(async () => {
-            await store.mutate({ type: "deleteTopic", topicId });
-            close();
-          })}>确认删除</Button>
-        </> : <Button variant="danger-subtle" onPress={() => setDeleting(true)}>删除主题</Button>}
+
+        <div className="pb-modal-foot">
+          <button type="button" className="pb-foot-btn" disabled={busy} onClick={() => void run(async () => {
+            await store.mutate({ type: "updateTopic", topicId, archived: !card.archived });
+            await leave(close);
+          })}>
+            <Icon name="Archive" size={13} />
+            <span>{card.archived ? "恢复主题" : "归档主题"}</span>
+          </button>
+          {deleting ? <div className="pb-row">
+            <span className="pb-meta">会话将退回临时会话</span>
+            <Button size="sm" variant="ghost" onPress={() => setDeleting(false)}>取消</Button>
+            <Button size="sm" variant="destructive" disabled={busy} onPress={() => run(async () => {
+              await store.mutate({ type: "deleteTopic", topicId });
+              close();
+            })}>确认删除</Button>
+          </div> : <button type="button" className="pb-danger-link" onClick={() => setDeleting(true)}>
+            删除主题
+          </button>}
+        </div>
       </div>
     </Modal.Content>
   </Modal>;

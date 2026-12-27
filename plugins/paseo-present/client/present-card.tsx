@@ -27,7 +27,7 @@ function Table({ table, title }: { table: ParsedTable; title: string }) {
         <thead><tr>{columns.map((label, index) => {
           const active = sort?.index === index;
           return <th key={index} scope="col" aria-sort={active ? sort.desc ? "descending" : "ascending" : undefined}>
-            <button type="button" className="paseo-btn" onClick={() => setSort({ index, desc: active && !sort.desc })}>
+            <button type="button" className="present-sort-btn" onClick={() => setSort({ index, desc: active && !sort.desc })}>
               {label} <Icon size={14} name={active ? sort.desc ? "ArrowDown" : "ArrowUp" : "ArrowUpDown"} />
             </button>
           </th>;
@@ -48,7 +48,7 @@ function Preview({ data, payload }: { data: PresentCardData; payload: Artifact }
   if (kind === "image") return <img alt={title} src={payload.dataUrl ?? undefined} />;
   if (kind === "html") return <iframe title={title} sandbox="allow-scripts" referrerPolicy="no-referrer"
     srcDoc={payload.text ?? ""} />;
-  if (kind === "markdown") return <Markdown>{payload.text ?? ""}</Markdown>;
+  if (kind === "markdown") return <div className="present-md"><Markdown>{payload.text ?? ""}</Markdown></div>;
   if (kind === "link") return <span>{data.url}</span>;
   return payload.text ? <pre>{payload.text}</pre> : null;
 }
@@ -98,25 +98,31 @@ function Content({ data, cwd }: { data: PresentCardData; cwd?: string }) {
     } catch (reason) { setError(String(reason)); }
   }
 
-  if (!payload) return <span role="status">Loading preview…</span>;
+  if (!payload) return <div className="present-body"><span role="status" className="present-muted">Loading preview…</span></div>;
   const copy = payload.text || local || url;
   const preview = <Preview data={data} payload={payload} />;
   return <>
-    <div className="present-preview">{preview}</div>
-    {payload.truncated && <Alert tone="warning" title="Showing a partial preview" />}
-    {local && <small>{local} · {formatBytes(payload.sizeBytes ?? 0)}</small>}
-    <div className="present-row">
-      {payload.ok && kind !== "link" && <Button size="sm" variant="secondary" icon="Expand"
-        onPress={() => setExpanded(true)}>Expand</Button>}
-      {(local || kind === "link") && <Button size="sm" variant="ghost" icon="ExternalLink"
-        onPress={() => void open()}>Open</Button>}
-      {local && <Button size="sm" variant="ghost" icon="FolderOpen" onPress={() => void open(true)}>Reveal</Button>}
-      {copy && <CopyButton text={copy} size="sm" label={copy === local ? "Copy path" : "Copy"} />}
+    <div className="present-body">
+      <div className="present-preview">{preview}</div>
+      {payload.truncated && <Alert tone="warning" title="Showing a partial preview" />}
+      {error && <Alert tone="error" title={error} />}
     </div>
-    {error && <Alert tone="error" title={error} />}
-    {expanded && <Modal title={title} open onOpenChange={setExpanded}>
+    <footer className="present-foot">
+      <div className="present-foot-meta">
+        {local && <span className="present-path" title={local}>{local} · {formatBytes(payload.sizeBytes ?? 0)}</span>}
+      </div>
+      <div className="present-foot-actions">
+        {(local || kind === "link") && <Button size="sm" variant="ghost" icon="ExternalLink"
+          onPress={() => void open()}>Open</Button>}
+        {local && <Button size="sm" variant="ghost" icon="FolderOpen" onPress={() => void open(true)}>Reveal</Button>}
+        {copy && <CopyButton text={copy} size="sm" label={copy === local ? "Copy path" : "Copy"} />}
+        {payload.ok && kind !== "link" && <Button size="sm" variant="secondary" icon="Expand"
+          onPress={() => setExpanded(true)}>Expand</Button>}
+      </div>
+    </footer>
+    <Modal title={title} open={expanded} onOpenChange={setExpanded}>
       <Modal.Content><div className="present-preview present-expanded">{preview}</div></Modal.Content>
-    </Modal>}
+    </Modal>
   </>;
 }
 
@@ -124,10 +130,19 @@ export function PresentCard({ item: { data }, agentId }: PluginTimelineItemProps
   const cwd = useAgent(agentId, agent => agent.cwd);
   if (typeof document === "undefined") return <Markdown>{data.error ?? data.inlineContent ?? data.path ?? data.url ?? data.title}</Markdown>;
   return <section className="paseo-card present-card">
-    <div className="present-row"><strong>{data.title}</strong><Badge label={data.kind} /></div>
-    {data.caption && <small>{data.caption}</small>}
-    {data.error ? <Alert tone="error" title={data.error} /> : data.status === "completed"
-      ? <Content key={data.artifactId ?? data.path ?? data.url ?? data.inlineContent} data={data} cwd={cwd ?? undefined} />
-      : <Badge label={data.status} />}
+    <header className="present-head">
+      <div className="present-head-title">
+        <strong>{data.title}</strong>
+        {data.caption && <span className="present-muted">{data.caption}</span>}
+      </div>
+      <Badge label={data.kind} size="xs" />
+    </header>
+    {data.error ? (
+      <div className="present-body"><Alert tone="error" title={data.error} /></div>
+    ) : data.status === "completed" ? (
+      <Content key={data.artifactId ?? data.path ?? data.url ?? data.inlineContent} data={data} cwd={cwd ?? undefined} />
+    ) : (
+      <div className="present-body"><Badge label={data.status} /></div>
+    )}
   </section>;
 }

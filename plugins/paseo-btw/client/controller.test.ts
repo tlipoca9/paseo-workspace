@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
-import { dispatchBtwRequest } from "@paseo-ws/kit/client";
-import { activeAgentId, createController, readSelection, slashArgs } from "./controller.ts";
+import { dispatchAssistRequest, dispatchBtwRequest } from "@paseo-ws/kit/client";
+import { activeAgentId, createController, readSelection, resolveDraftBaseline, slashArgs } from "./controller.ts";
 import { SelectionBar } from "./selection-bar.tsx";
 
 function setup(t: TestContext) {
@@ -124,4 +124,67 @@ test("resolves agent composer even across distinct host wrapper objects and <spa
   assert.equal(controller.agentFor(visibleAnchor, {} as never), undefined);
   assert.equal(controller.agentFor(hiddenPaneAnchor, { context: "agent" } as never), undefined);
   controller.dispose();
+});
+
+test("dispatchAssistRequest opens assist panel and runs optimize RPC for explicit agentId and non-empty draft", t => {
+  const { controller, calls } = setup(t);
+  dispatchAssistRequest({ agentId: "main", draft: "make this clearer" });
+  const view = controller.panel.getSnapshot();
+  assert.equal(view?.channel, "assist");
+  assert.equal(view?.agentId, "main");
+  assert.equal(view?.draft, "make this clearer");
+  assert.deepEqual(calls, [{ kind: "optimize", agentId: "main", draft: "make this clearer", tone: "balanced" }]);
+  controller.dispose();
+});
+
+test("dispatchAssistRequest falls back to activeAgentId when agentId is omitted", t => {
+  const { controller, calls } = setup(t);
+  dispatchAssistRequest({ draft: "polish this prompt" });
+  const view = controller.panel.getSnapshot();
+  assert.equal(view?.channel, "assist");
+  assert.equal(view?.agentId, "main");
+  assert.equal(view?.draft, "polish this prompt");
+  assert.deepEqual(calls, [{ kind: "optimize", agentId: "main", draft: "polish this prompt", tone: "balanced" }]);
+  controller.dispose();
+});
+
+test("dispatchAssistRequest opens assist panel and runs suggest RPC when draft is blank", t => {
+  const { controller, calls } = setup(t);
+  dispatchAssistRequest({ agentId: "main", draft: "   " });
+  const view = controller.panel.getSnapshot();
+  assert.equal(view?.channel, "assist");
+  assert.equal(view?.agentId, "main");
+  assert.equal(view?.draft, "   ");
+  assert.deepEqual(calls, [{ kind: "suggest", agentId: "main", tone: "balanced" }]);
+  controller.dispose();
+});
+
+test("dispatchAssistRequest ignores cross-host agentId not present in client.composers", t => {
+  const { controller, calls } = setup(t);
+  dispatchAssistRequest({ agentId: "remote", draft: "wrong host draft" });
+  assert.equal(controller.panel.getSnapshot(), undefined);
+  assert.equal(calls.length, 0);
+  controller.dispose();
+});
+
+test("dispatchAssistRequest is ignored after controller.dispose()", t => {
+  const { controller, calls } = setup(t);
+  controller.dispose();
+  dispatchAssistRequest({ agentId: "main", draft: "late assist" });
+  assert.equal(controller.panel.getSnapshot(), undefined);
+  assert.equal(calls.length, 0);
+});
+
+test("resolveDraftBaseline adopts incoming assist draft once composer commits, without masking later edits", () => {
+  const draft = "/tlipoca9-do to-tickets\n\n第一性原理";
+  // Before composer commits setPrompt(draft): baseline stays "" so no false warning on mount
+  assert.equal(resolveDraftBaseline("", "", draft), "");
+  // Once composer commits setPrompt(draft): baseline advances to draft so Use draft stays enabled
+  assert.equal(resolveDraftBaseline("", draft, draft), draft);
+  // Once baseline equals draft, manual edits diverge from baseline and trigger warning
+  assert.equal(resolveDraftBaseline(draft, `${draft} + manual`, draft), draft);
+  // /prompt slash command where composer remains empty keeps "" baseline
+  assert.equal(resolveDraftBaseline("", "", "from slash"), "");
+  // Unrelated edit while composer started empty keeps "" baseline
+  assert.equal(resolveDraftBaseline("", "unrelated", draft), "");
 });

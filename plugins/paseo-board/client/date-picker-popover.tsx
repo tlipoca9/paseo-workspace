@@ -1,8 +1,16 @@
 import React, { useState } from "react";
-import { Button, Popover } from "@getpaseo/plugin/client/ui";
+import { Button, Icon, Popover } from "@getpaseo/plugin/client/ui";
 
-export function DatePickerPopover({ value, onChange }: {
-  value: string | null; onChange(date: string | null): void;
+export function DatePickerPopover({
+  value,
+  label,
+  tone,
+  onChange,
+}: {
+  value: string | null;
+  label?: string;
+  tone?: string;
+  onChange(date: string | null): void;
 }) {
   const [open, setOpen] = useState(false);
   function choose(date: string | null) {
@@ -16,16 +24,44 @@ export function DatePickerPopover({ value, onChange }: {
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   }
-  return <Popover open={open} onOpenChange={setOpen}
-    trigger={<Button icon="Calendar" variant="outline" onPress={() => setOpen(true)}>{value || "截止日期"}</Button>}>
-    <div className="pb-stack">
-      <input className="paseo-input" type="date" aria-label="截止日期" defaultValue={value ?? ""}
-        onChange={event => choose(event.currentTarget.value || null)} />
-      <div className="pb-row">
-        {Object.entries(presets).map(([label, days]) =>
-          <Button key={label} size="sm" variant="secondary" onPress={() => choose(dateAfter(days))}>{label}</Button>)}
-        {value && <Button size="sm" variant="ghost" onPress={() => choose(null)}>清除</Button>}
+  return (
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      trigger={
+        <button
+          type="button"
+          className="pb-prop-pill"
+          data-empty={!value ? "true" : undefined}
+          data-tone={tone && tone !== "normal" ? tone : undefined}
+          onClick={() => setOpen(true)}
+        >
+          <Icon name="Calendar" size={13} />
+          <span>{label || value || "添加截止日期"}</span>
+        </button>
+      }
+    >
+      <div className="pb-stack">
+        <input
+          className="paseo-input"
+          type="date"
+          aria-label="截止日期"
+          defaultValue={value ?? ""}
+          onChange={event => choose(event.currentTarget.value || null)}
+        />
+        <div className="pb-row">
+          {Object.entries(presets).map(([name, days]) => (
+            <Button key={name} size="sm" variant="secondary" onPress={() => choose(dateAfter(days))}>
+              {name}
+            </Button>
+          ))}
+          {value && (
+            <Button size="sm" variant="ghost" onPress={() => choose(null)}>
+              清除
+            </Button>
+          )}
+        </div>
       </div>
-    </div>
-  </Popover>;
+    </Popover>
+  );
 }

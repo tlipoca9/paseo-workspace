@@ -29,7 +29,7 @@ function workspace(ws: PaseoWorkspace): BoardWorkspaceInput {
     projectId: ws.projectId, projectDisplayName: ws.projectDisplayName,
     projectKind: ws.projectKind, projectRootPath: ws.projectRootPath,
     branch: ws.gitRuntime?.currentBranch, diffStat: ws.diffStat, pinnedAt: ws.pinnedAt,
-    background: ws.background, archivingAt: ws.archivingAt, createdAt: ws.createdAt,
+    background: ws.background, parentWorkspaceId: ws.parentWorkspaceId, archivingAt: ws.archivingAt, createdAt: ws.createdAt,
     activityAt: ws.activityAt, lastUserMessageAt: ws.lastUserMessageAt, statusEnteredAt: ws.statusEnteredAt,
   };
 }
@@ -256,9 +256,29 @@ export function createBoardClientStore(client: PluginClientContext) {
     return { items, next: () => searchSessions(query, rest) };
   }
 
+  async function archiveWorkspace(workspaceId: string): Promise<void> {
+    const previous = live.get(workspaceId);
+    if (previous) {
+      live.delete(workspaceId);
+      publishWorkspaces();
+    }
+    try {
+      const result = await workspaces.archive(workspaceId);
+      if (result && "accepted" in result && result.accepted === false) {
+        throw new Error(result.error ?? "归档会话失败");
+      }
+    } catch (error) {
+      if (previous && !disposed && !live.has(workspaceId)) {
+        live.set(workspaceId, previous);
+        publishWorkspaces();
+      }
+      throw error;
+    }
+  }
+
   return {
     subscribe: store.subscribe, getSnapshot: store.getSnapshot, mutate, upsertWorkspace, loadPage,
-    searchSessions,
+    searchSessions, archiveWorkspace,
     async loadProject(projectId: string, cursor?: string) {
       const result = await readPage(() => workspaces.list({ filter: { projectId }, page: { limit: 200, cursor } }));
       publishWorkspaces();

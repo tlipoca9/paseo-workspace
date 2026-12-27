@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { wrapRpc } from "@paseo-ws/kit/server";
 import { metricsRpc } from "../shared/metrics.ts";
-import { cpuPercent, createSampler, processOverview } from "./metrics.ts";
+import { cpuPercent, createMetricsMonitor, createSampler, parseMacVmStatUsedBytes, processOverview } from "./metrics.ts";
 
 test("CPU uses deltas and skips zero or inconsistent samples", () => {
   const start = { cores: 2, idle: 90, total: 200 };
@@ -79,4 +79,52 @@ test("the sampling process is excluded by PID without hiding managed ps commands
   assert.deepEqual(overview.services, [
     { pid: 42, name: "plugin-host", cpu: 2.5, rss: 64 * 1024, uptimeMs: 2403000, count: 2 },
   ]);
+});
+
+test("parseMacVmStatUsedBytes computes active + wired + compressed pages", () => {
+  const vmStat = [
+    "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+    "Pages free:                               10000.",
+    "Pages active:                            400000.",
+    "Pages inactive:                          300000.",
+    "Pages wired down:                        150000.",
+    "Pages occupied by compressor:            250000.",
+  ].join("\n");
+  assert.equal(parseMacVmStatUsedBytes(vmStat), (400000 + 150000 + 250000) * 16384);
+  assert.equal(parseMacVmStatUsedBytes("no metrics here"), null);
+});
+
+test("createMetricsMonitor keeps a bounded global CPU history and shares updates across subscribers", async () => {
+  const cpuValues = [12, 34, 56, 78];
+  let index = 0;
+  const monitor = createMetricsMonitor({
+    intervalMs: 60_000,
+    maxHistory: 3,
+    sample: async () => ({
+      cores: 8,
+      cpu: cpuValues[Math.min(index++, cpuValues.length - 1)]!,
+      cpuHistory: [],
+      load: 1.5,
+      used: 1024,
+      total: 4096,
+      disk: null,
+      processes: { unavailable: "test" },
+    }),
+  });
+  try {
+    await monitor.refresh();
+    await monitor.refresh();
+    await monitor.refresh();
+    await monitor.refresh();
+
+    const received: number[][] = [];
+    const unsubscribe = monitor.subscribe((snapshot) => received.push([...snapshot.cpuHistory]));
+    assert.deepEqual(received, [[34, 56, 78]]);
+
+    await monitor.refresh();
+    assert.deepEqual(received.at(-1), [56, 78, 78]);
+    unsubscribe();
+  } finally {
+    monitor.dispose();
+  }
 });

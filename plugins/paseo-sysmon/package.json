@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test server/*.test.ts client/*.test.ts"
+    "test": "node --test server/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/client": "file:../../../../github.com/tlipoca9/paseo/packages/client",

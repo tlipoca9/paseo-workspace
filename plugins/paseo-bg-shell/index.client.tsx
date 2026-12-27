@@ -5,11 +5,16 @@ import type {
 } from "@getpaseo/plugin/client";
 import { bgTasksSubscribe, BG_TASKS_PANEL_ID, type BgTaskSnapshot } from "./shared/contracts.ts";
 import { bgMessages } from "./client/bg-i18n.ts";
+import bgCss from "./client/bg-panel.css";
 import { BgPanel } from "./client/bg-panel.tsx";
 import { createActivityIndicatorReconciler, createSubscriptionStore } from "@paseo-ws/kit/client";
-import { resolveWorkspaceActivityIndicator, type WorkspaceActivityIndicatorState } from "./client/bg-utils.ts";
+import {
+  collectWorkspaceActivityIndicators,
+  type WorkspaceActivityIndicatorState,
+} from "./client/bg-utils.ts";
 
 export default function contribute(client: PluginClientContext) {
+  client.addStylesheet("bg-shell", bgCss);
   const store = createSubscriptionStore<BgTaskSnapshot[]>([], publish =>
     client.subscribe(bgTasksSubscribe, {}, event => publish(event.tasks)));
   const selection = createSubscriptionStore(new Map<string, string>());
@@ -19,7 +24,7 @@ export default function contribute(client: PluginClientContext) {
   const removePanel = client.addAgentPanel({
     id: BG_TASKS_PANEL_ID,
     title: bgMessages.message("panelTitle"),
-    icon: "Terminal",
+    icon: "Layers",
     locations: ["drawer"],
     Component: PanelComponent,
   });
@@ -28,7 +33,7 @@ export default function contribute(client: PluginClientContext) {
     id: "open-bg-tasks",
     context: "agent",
     title: bgMessages.message("commandOpen"),
-    icon: "Terminal",
+    icon: "Layers",
     keywords: ["bg", "background", "shell", "tasks", "logs", "后台", "任务"],
     onSelect({ agent, workspaceLayout }) {
       workspaceLayout.open({
@@ -43,25 +48,13 @@ export default function contribute(client: PluginClientContext) {
     addActivityIndicator: input => client.addActivityIndicator(input),
     describe: ({ tone, count }) => ({
       tone, panelId: BG_TASKS_PANEL_ID,
-      label: bgMessages.message(tone === "running" ? "activityRunning" : "activityAttention", { count }),
+      label: bgMessages.message("activityAttention", { count }),
     }),
     equal: (a, b) => a.tone === b.tone && a.count === b.count,
   });
 
   function sync() {
-    const groups = new Map<string, BgTaskSnapshot[]>();
-    for (const task of store.getSnapshot()) {
-      if (!task.workspaceId) continue;
-      const group = groups.get(task.workspaceId) ?? [];
-      group.push(task);
-      groups.set(task.workspaceId, group);
-    }
-    const desired = new Map<string, WorkspaceActivityIndicatorState>();
-    for (const [id, tasks] of groups) {
-      const state = resolveWorkspaceActivityIndicator(tasks);
-      if (state) desired.set(id, state);
-    }
-    indicators.sync(desired);
+    indicators.sync(collectWorkspaceActivityIndicators(store.getSnapshot()));
   }
 
   sync();

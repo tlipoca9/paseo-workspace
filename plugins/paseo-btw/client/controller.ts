@@ -1,6 +1,6 @@
 import type { PluginClientContext, PluginComposer } from "@getpaseo/plugin/client";
 import {
-  createSubscriptionStore, isGlobalImeKeyEvent, setBtwAvailable, subscribeBtwRequest,
+  createSubscriptionStore, isGlobalImeKeyEvent, setBtwAvailable, subscribeAssistRequest, subscribeBtwRequest,
 } from "@paseo-ws/kit/client";
 import { controlRpc, runRpc, type SidePrompt } from "../shared/contracts.ts";
 
@@ -170,6 +170,11 @@ export function createController(client: PluginClientContext) {
     }
     ask(id, quote, mode);
   });
+  const unsubscribeAssist = subscribeAssistRequest(({ agentId, draft }) => {
+    const id = agentId || activeAgentId();
+    if (!id || !client.composers({ agentId: id }).length) return;
+    assist(id, draft);
+  });
   const unannounce = announce();
   let disposed = false;
   const shortcut = (event: KeyboardEvent) => {
@@ -195,6 +200,7 @@ export function createController(client: PluginClientContext) {
       disposed = true;
       globalThis.window?.removeEventListener("keydown", shortcut);
       unsubscribe();
+      unsubscribeAssist();
       unannounce();
       selection.dispose();
       panel.dispose();
@@ -204,6 +210,10 @@ export function createController(client: PluginClientContext) {
 
 export function quoted(text: string) {
   return text.split("\n").map(line => "> " + line).join("\n");
+}
+
+export function resolveDraftBaseline(original: string, prompt: string, draft?: string): string {
+  return draft !== undefined && original !== draft && prompt === draft ? draft : original;
 }
 
 export type Controller = ReturnType<typeof createController>;

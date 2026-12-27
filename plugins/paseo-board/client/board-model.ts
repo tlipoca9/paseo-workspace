@@ -17,6 +17,7 @@ export interface BoardWorkspaceInput {
   status: WorkspaceIndicator;
   pinnedAt?: string | null;
   background?: boolean;
+  parentWorkspaceId?: string | null;
   archivingAt?: string | null;
   createdAt?: string | null;
   activityAt?: string | null;
@@ -49,9 +50,68 @@ function latest(times: (number | null)[]) {
   return times.reduce<number | null>((best, ms) =>
     ms !== null && Number.isFinite(ms) && (best === null || ms > best) ? ms : best, null);
 }
-export const visible = (ws: BoardWorkspaceInput) => !ws.background && !ws.archivingAt;
+export const visible = (ws: BoardWorkspaceInput) => !ws.background && !ws.parentWorkspaceId && !ws.archivingAt;
 export const displayName = (ws: BoardWorkspaceInput) =>
   ws.title?.trim() || ws.name?.trim() || ws.projectDisplayName || ws.id;
+
+export function miniSessionLabel(ws: WorkspaceCardItem): string {
+  const title = ws.title.trim();
+  const repo = ws.projectDisplayName.trim();
+  if (title && title.toLowerCase() !== repo.toLowerCase()) return title;
+  return ws.branch?.trim() || title || repo || ws.id;
+}
+
+export function cardSessionDisplayMeta(workspaces: readonly WorkspaceCardItem[], visibleLimit = 3) {
+  const repos = new Set(workspaces.map(ws => ws.projectDisplayName.trim()).filter(Boolean));
+  const sharedRepo = repos.size === 1 ? [...repos][0] : undefined;
+  const isMultiRepo = repos.size > 1;
+  const visible = workspaces.slice(0, visibleLimit);
+  const allLabelsMatchSharedRepo = Boolean(
+    sharedRepo &&
+      visible.length > 0 &&
+      visible.every(ws => miniSessionLabel(ws).toLowerCase() === sharedRepo.toLowerCase()),
+  );
+  return {
+    visible,
+    overflowCount: Math.max(0, workspaces.length - visible.length),
+    sharedRepo: allLabelsMatchSharedRepo ? undefined : sharedRepo,
+    isMultiRepo,
+  };
+}
+
+export function formatCompactDiffCount(count: number): string {
+  const n = Math.max(0, Math.round(count));
+  if (n < 1_000) return String(n);
+  if (n < 1_000_000) {
+    const k = n / 1_000;
+    return `${(k >= 100 ? k.toFixed(0) : k.toFixed(1)).replace(/\.0$/, "")}k`;
+  }
+  const m = n / 1_000_000;
+  return `${(m >= 100 ? m.toFixed(0) : m.toFixed(1)).replace(/\.0$/, "")}M`;
+}
+
+export function sessionMetaParts(ws: WorkspaceCardItem): string[] {
+  const parts: string[] = [];
+  const project = ws.projectDisplayName.trim();
+  const branch = ws.branch?.trim();
+  if (project) parts.push(project);
+  if (
+    branch &&
+    branch.toLowerCase() !== project.toLowerCase() &&
+    branch.toLowerCase() !== ws.title.trim().toLowerCase()
+  ) {
+    parts.push(branch);
+  }
+  return parts;
+}
+
+export function inlineSessionRepoLabel(ws: WorkspaceCardItem, isMultiRepo: boolean): string | undefined {
+  if (!isMultiRepo) return undefined;
+  const repo = ws.projectDisplayName.trim();
+  if (!repo) return undefined;
+  if (miniSessionLabel(ws).toLowerCase() === repo.toLowerCase()) return undefined;
+  return repo;
+}
 
 export function toWorkspaceCardItem(ws: BoardWorkspaceInput) {
   const timestamps = [ws.lastUserMessageAt, ws.activityAt, ws.statusEnteredAt, ws.createdAt];
@@ -120,7 +180,8 @@ export function projectBoard({ state, workspaces, filter, searchQuery, now }: {
     const subtitle = note ?? (primary?.title.toLowerCase() === topic.title.toLowerCase()
       ? [primary.projectDisplayName, primary.branch].filter(Boolean).join(" · ") : primary?.title);
     return {
-      ...topic, key: cardOrderKey("topic", topic.id), workspaces, subtitle, rawWorkspaceIds: topic.workspaceIds,
+      ...topic, key: cardOrderKey("topic", topic.id), workspaces, subtitle, notePreview: note,
+      rawWorkspaceIds: topic.workspaceIds,
       missingWorkspaceCount: topic.workspaceIds.length - workspaces.length,
       dueMeta: formatDueDate(topic.dueDate, now), indicator: aggregateIndicator(workspaces),
       needsAttentionCount: workspaces.filter(ws => isAttentionIndicator(ws.indicator)).length,
