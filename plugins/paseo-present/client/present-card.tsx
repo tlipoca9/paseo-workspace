@@ -7,22 +7,32 @@ import { Alert, Badge, Button, CopyButton, Icon, Markdown, Modal } from "@getpas
 import { formatBytes } from "@paseo-ws/kit/shared";
 import { loadArtifactRpc, type Artifact, type ParsedTable, type PresentCardData } from "../shared/contracts.ts";
 import { parseTableContent, tableToCsv, tableToMarkdown, visibleRows } from "../shared/present-csv.ts";
+import { presentModalLayout } from "./present-modal.ts";
 
-function Table({ table, title }: { table: ParsedTable; title: string }) {
+const MODAL_CONTENT_STYLE = { padding: 0, gap: 0, flex: 1 } as const;
+
+function Table({ table, title, expanded = false }: { table: ParsedTable; title: string; expanded?: boolean }) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ index: number; desc: boolean }>();
   const rows = useMemo(() => visibleRows(table.rows, query, sort), [table, query, sort]);
   const { columns } = table;
-  if (!columns.length) return <Alert title="Empty table" />;
-  return <>
-    <div className="present-row">
+  if (!columns.length) {
+    return <div className={expanded ? "present-modal-pad" : undefined}><Alert title="Empty table" /></div>;
+  }
+  return <div className={expanded ? "present-table-expanded" : "present-table-inline"}>
+    <div className={expanded ? "present-row present-row-expanded" : "present-row"}>
       <input className="paseo-input" type="search" aria-label="Filter rows" placeholder="Filter rows"
         value={query} onChange={event => setQuery(event.target.value)} />
       <span role="status">{rows.length} / {table.totalRows}</span>
       <CopyButton size="sm" label="CSV" text={tableToCsv({ columns, rows })} />
       <CopyButton size="sm" label="Markdown" text={tableToMarkdown({ columns, rows })} />
     </div>
-    <div className="present-grid" tabIndex={0} role="region" aria-label={title}>
+    <div
+      className={expanded ? "present-grid present-grid-expanded" : "present-grid present-grid-inline"}
+      tabIndex={0}
+      role="region"
+      aria-label={title}
+    >
       <table aria-label={title}>
         <thead><tr>{columns.map((label, index) => {
           const active = sort?.index === index;
@@ -36,21 +46,29 @@ function Table({ table, title }: { table: ParsedTable; title: string }) {
           <td key={j} className={cell && Number.isFinite(+cell) ? "present-number" : undefined}>{cell}</td>
         )}</tr>)}</tbody>
       </table>
-      {!rows.length && <p>{query ? "No matching rows" : "No data rows"}</p>}
+      {!rows.length && <p className="present-empty-rows">{query ? "No matching rows" : "No data rows"}</p>}
     </div>
-  </>;
+  </div>;
 }
 
-function Preview({ data, payload }: { data: PresentCardData; payload: Artifact }) {
+function Preview({ data, payload, expanded = false }: { data: PresentCardData; payload: Artifact; expanded?: boolean }) {
   const { title, kind } = data;
-  if (payload.error) return <Alert tone="error" title="Preview unavailable" description={payload.error} />;
-  if (payload.table) return <Table table={payload.table} title={title} />;
+  if (payload.error) {
+    return <div className={expanded ? "present-modal-pad" : undefined}>
+      <Alert tone="error" title="Preview unavailable" description={payload.error} />
+    </div>;
+  }
+  if (payload.table) return <Table table={payload.table} title={title} expanded={expanded} />;
   if (kind === "image") return <img alt={title} src={payload.dataUrl ?? undefined} />;
   if (kind === "html") return <iframe title={title} sandbox="allow-scripts" referrerPolicy="no-referrer"
     srcDoc={payload.text ?? ""} />;
-  if (kind === "markdown") return <div className="present-md"><Markdown>{payload.text ?? ""}</Markdown></div>;
+  if (kind === "markdown") {
+    return <div className={expanded ? "present-md-expanded" : "present-md"}>
+      <Markdown>{payload.text ?? ""}</Markdown>
+    </div>;
+  }
   if (kind === "link") return <span>{data.url}</span>;
-  return payload.text ? <pre>{payload.text}</pre> : null;
+  return payload.text ? <pre className={expanded ? "present-code-expanded" : undefined}>{payload.text}</pre> : null;
 }
 
 function inlinePreview(data: PresentCardData): Artifact {
@@ -100,10 +118,17 @@ function Content({ data, cwd }: { data: PresentCardData; cwd?: string }) {
 
   if (!payload) return <div className="present-body"><span role="status" className="present-muted">Loading preview…</span></div>;
   const copy = payload.text || local || url;
-  const preview = <Preview data={data} payload={payload} />;
+  const modalLayout = presentModalLayout(kind, Boolean(payload.table));
+  const actionButtons = <>
+    {(local || kind === "link") && <Button size="sm" variant="ghost" icon="ExternalLink"
+      onPress={() => void open()}>Open</Button>}
+    {local && <Button size="sm" variant="ghost" icon="FolderOpen" onPress={() => void open(true)}>Reveal</Button>}
+    {copy && <CopyButton text={copy} size="sm" label={copy === local ? "Copy path" : "Copy"} />}
+  </>;
+
   return <>
     <div className="present-body">
-      <div className="present-preview">{preview}</div>
+      <div className="present-preview"><Preview data={data} payload={payload} /></div>
       {payload.truncated && <Alert tone="warning" title="Showing a partial preview" />}
       {error && <Alert tone="error" title={error} />}
     </div>
@@ -112,16 +137,47 @@ function Content({ data, cwd }: { data: PresentCardData; cwd?: string }) {
         {local && <span className="present-path" title={local}>{local} · {formatBytes(payload.sizeBytes ?? 0)}</span>}
       </div>
       <div className="present-foot-actions">
-        {(local || kind === "link") && <Button size="sm" variant="ghost" icon="ExternalLink"
-          onPress={() => void open()}>Open</Button>}
-        {local && <Button size="sm" variant="ghost" icon="FolderOpen" onPress={() => void open(true)}>Reveal</Button>}
-        {copy && <CopyButton text={copy} size="sm" label={copy === local ? "Copy path" : "Copy"} />}
+        {actionButtons}
         {payload.ok && kind !== "link" && <Button size="sm" variant="secondary" icon="Expand"
           onPress={() => setExpanded(true)}>Expand</Button>}
       </div>
     </footer>
-    <Modal title={title} open={expanded} onOpenChange={setExpanded}>
-      <Modal.Content><div className="present-preview present-expanded">{preview}</div></Modal.Content>
+    <Modal
+      title={title}
+      icon={<Icon name={modalLayout.icon} size={16} />}
+      open={expanded}
+      onOpenChange={setExpanded}
+    >
+      <Modal.Content scrollable={false} contentContainerStyle={MODAL_CONTENT_STYLE}>
+        <div
+          className="present-modal-sheet"
+          data-kind={modalLayout.bodyKind}
+          data-wide={modalLayout.wide ? "true" : undefined}
+        >
+          {(payload.truncated || error) && (
+            <div className="present-modal-notice">
+              {payload.truncated && <Alert tone="warning" title="Showing a partial preview" />}
+              {error && <Alert tone="error" title={error} />}
+            </div>
+          )}
+          <div className="present-modal-body" data-kind={modalLayout.bodyKind}>
+            <Preview data={data} payload={payload} expanded />
+          </div>
+          <footer className="present-modal-foot">
+            <div className="present-modal-foot-meta">
+              <Badge label={kind} size="xs" />
+              {local ? (
+                <span className="present-path" title={local}>{local} · {formatBytes(payload.sizeBytes ?? 0)}</span>
+              ) : data.caption ? (
+                <span className="present-muted present-foot-caption" title={data.caption}>{data.caption}</span>
+              ) : null}
+            </div>
+            <div className="present-foot-actions">
+              {actionButtons}
+            </div>
+          </footer>
+        </div>
+      </Modal.Content>
     </Modal>
   </>;
 }

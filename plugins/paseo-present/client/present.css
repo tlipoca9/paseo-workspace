@@ -52,6 +52,15 @@
   padding-inline-start: 22px;
   margin-inline-start: 0;
 }
+/* Prevent inherited overflow-wrap: anywhere from collapsing Markdown table column min-content widths. */
+.present-md table,
+.present-md-expanded table {
+  overflow-wrap: break-word;
+}
+.present-md th,
+.present-md-expanded th {
+  white-space: nowrap;
+}
 .present-foot {
   display: flex;
   align-items: center;
@@ -84,7 +93,12 @@
   flex-shrink: 0;
 }
 .present-preview { gap: 8px; max-height: 48vh; overflow: auto; }
-.present-expanded { max-height: 76vh; }
+.present-table-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
 .present-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .present-row span { color: var(--paseo-fg-muted); }
 .present-row input { min-width: 0; flex: 1 1 12rem; }
@@ -94,6 +108,15 @@
   border: 1px solid var(--paseo-border);
   border-radius: var(--paseo-radius-control);
   background: var(--paseo-surface-0);
+}
+.present-grid-inline {
+  max-height: 40vh;
+}
+.present-empty-rows {
+  margin: 0;
+  padding: 16px;
+  color: var(--paseo-fg-muted);
+  font-size: var(--paseo-font-size-sm);
 }
 .present-grid table { border-spacing: 0; min-width: 100%; font-variant-numeric: tabular-nums; }
 .present-grid th {
@@ -138,9 +161,17 @@
 @media (hover: hover) {
   .present-grid tbody tr:hover { background: color-mix(in srgb, var(--paseo-fg) 4%, transparent); }
 }
-.present-preview > img { object-fit: contain; width: 100%; max-height: 70vh; border-radius: var(--paseo-radius-control); }
+.present-preview > img {
+  display: block;
+  object-fit: contain;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  max-height: 44vh;
+  align-self: center;
+  border-radius: var(--paseo-radius-control);
+}
 .present-preview > iframe { width: 100%; height: 44vh; flex-shrink: 0; border: 1px solid var(--paseo-border); border-radius: var(--paseo-radius-control); }
-.present-expanded > iframe { height: 72vh; }
 .present-preview > pre {
   margin: 0;
   padding: 10px 12px;
@@ -150,4 +181,164 @@
   white-space: pre-wrap;
   font-family: var(--paseo-mono-font);
   font-size: var(--paseo-font-size-code);
+}
+
+/* Host <Modal> clamps desktop cards to 520px; expand artifact reader dialogs so reports, tables, images, and HTML have room. */
+[role="dialog"]:has(.present-modal-sheet) {
+  width: 100% !important;
+  max-width: min(1120px, calc(100vw - 48px)) !important;
+  height: min(88vh, calc(100vh - 48px)) !important;
+  max-height: calc(100vh - 48px) !important;
+}
+[role="dialog"]:has(.present-modal-sheet[data-wide="true"]) {
+  max-width: min(1360px, calc(100vw - 48px)) !important;
+}
+
+.present-modal-sheet {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--paseo-fg);
+}
+.present-modal-sheet *,
+.present-modal-sheet *::before,
+.present-modal-sheet *::after {
+  box-sizing: border-box;
+}
+.present-modal-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 18px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.present-modal-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--paseo-surface-0);
+}
+.present-modal-body[data-kind="table"],
+.present-modal-body[data-kind="html"] {
+  overflow: hidden;
+}
+.present-modal-body[data-kind="image"] {
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--paseo-surface-sidebar);
+}
+.present-modal-body[data-kind="image"] > img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--paseo-radius-control);
+}
+.present-modal-body[data-kind="html"] > iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+.present-modal-body[data-kind="file"] {
+  background: var(--paseo-surface-code);
+}
+.present-modal-pad {
+  padding: 20px 24px;
+}
+.present-md-expanded {
+  min-width: 0;
+  padding: 24px 32px 32px;
+  overflow-wrap: anywhere;
+}
+.present-md-expanded ol,
+.present-md-expanded ul {
+  padding-inline-start: 22px;
+  margin-inline-start: 0;
+}
+.present-code-expanded {
+  margin: 0;
+  padding: 20px 24px;
+  min-height: 100%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--paseo-mono-font);
+  font-size: var(--paseo-font-size-code);
+  line-height: 1.5;
+}
+.present-table-expanded {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.present-row-expanded {
+  flex-shrink: 0;
+  padding: 10px 18px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+}
+.present-grid-expanded {
+  flex: 1 1 auto;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  overscroll-behavior: contain;
+}
+.present-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  background: var(--paseo-surface-1);
+  border-top: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.present-modal-foot-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.present-foot-caption {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .present-md-expanded {
+    padding: 16px 18px 24px;
+  }
+  .present-code-expanded {
+    padding: 14px 16px;
+  }
+  .present-row-expanded,
+  .present-modal-foot,
+  .present-modal-notice {
+    padding-inline: 14px;
+  }
 }
