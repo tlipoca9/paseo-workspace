@@ -3,8 +3,8 @@ import { after, afterEach, beforeEach, test } from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement as h } from "react";
 import {
-  dispatchBtwRequest, FloatingComposerPopover, isGlobalImeKeyEvent, setBtwAvailable,
-  subscribeBtwRequest, useBtwAvailable, useImeGuard,
+  dispatchAssistRequest, dispatchBtwRequest, FloatingComposerPopover, isGlobalImeKeyEvent, setBtwAvailable,
+  subscribeAssistRequest, subscribeBtwRequest, useBtwAvailable, useImeGuard,
 } from "@paseo-ws/kit/client";
 
 const { window } = new JSDOM("<main></main>", { pretendToBeVisual: true });
@@ -48,6 +48,23 @@ test("BTW delivers typed quotes, ignores invalid events and unsubscribes", () =>
   stop();
   dispatchBtwRequest(quote);
   assert.deepEqual(received, [quote]);
+});
+
+test("BTW assist bridge delivers valid drafts, ignores invalid payloads and unsubscribes", () => {
+  const received: unknown[] = [];
+  const stop = subscribeAssistRequest(data => received.push(data));
+  const withAgent = { agentId: "a", draft: "refine this prompt" };
+  const withoutAgent = { agentId: null, draft: "general draft" };
+  const omittedAgent = { draft: "" };
+  dispatchAssistRequest(withAgent);
+  dispatchAssistRequest(withoutAgent);
+  dispatchAssistRequest(omittedAgent);
+  document.dispatchEvent(new CustomEvent("paseo:btw:assist", { detail: null }));
+  document.dispatchEvent(new CustomEvent("paseo:btw:assist", { detail: { draft: 42 } }));
+  document.dispatchEvent(new CustomEvent("paseo:btw:assist", { detail: { agentId: 123, draft: "bad agent" } }));
+  stop();
+  dispatchAssistRequest(withAgent);
+  assert.deepEqual(received, [withAgent, withoutAgent, omittedAgent]);
 });
 
 test("IME protects Safari 229, Process, composition, blur and only 35ms of commit keys", (t) => {

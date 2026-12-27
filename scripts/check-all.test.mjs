@@ -85,3 +85,40 @@ test("gates catch hardcoded hex colors, JSX disabled opacity ternaries, aria-dis
   assert.deepEqual(sourceViolations("plugins/foo/server/a.ts", 'import { x } from "../shared/b.ts";'), []);
   assert.deepEqual(sourceViolations("plugins/foo/client/a.ts", 'const note = "MR #225";'), []);
 });
+
+test("token gate catches unknown --paseo-* CSS variables in stylesheets and JSX styles", () => {
+  assert.equal(sourceViolations("a.css", ".x { color: var(--paseo-foreground); }").length, 1);
+  assert.equal(sourceViolations("a.css", ".x { background: var(--paseo-surface, Canvas); }").length, 1);
+  assert.equal(sourceViolations("a.css", ".x { --local: var(--paseo-foreground-muted); }").length, 1);
+  assert.equal(sourceViolations("a.tsx", 'const el = <div style={{ color: "var(--paseo-foreground-muted)" }} />;').length, 1);
+  assert.equal(sourceViolations("a.tsx", 'const el = <div style={{ color: ok ? "var(--paseo-fg)" : "var(--paseo-foreground-muted)" }} />;').length, 1);
+  assert.deepEqual(sourceViolations("a.css", ".x { color: var(--paseo-fg); background: var(--paseo-surface-2); border-color: var(--paseo-border); }"), []);
+  assert.deepEqual(sourceViolations("a.tsx", 'const el = <div style={{ color: "var(--paseo-fg-muted)" }} />;'), []);
+});
+
+test("UI composition gates catch surface-2 darkening hover and conditionally mounted <Modal open>", () => {
+  assert.equal(
+    sourceViolations(
+      "a.css",
+      ".chip { background: var(--paseo-surface-2); } .chip:hover { background: var(--paseo-surface-hover); }",
+    ).length,
+    1,
+  );
+  assert.equal(
+    sourceViolations(
+      "a.css",
+      ".chip { background-color: var(--paseo-surface-2); } .chip:not(:disabled):hover { background-color: var(--paseo-surface-hover); }",
+    ).length,
+    1,
+  );
+  assert.deepEqual(
+    sourceViolations(
+      "a.css",
+      ".chip { background: var(--paseo-surface-2); } .chip:hover { background: var(--paseo-surface-3); } .ghost { background: transparent; } .ghost:hover { background: var(--paseo-surface-hover); }",
+    ),
+    [],
+  );
+  assert.equal(sourceViolations("a.tsx", "const el = selected && <Modal open title='x' />;").length, 1);
+  assert.equal(sourceViolations("a.tsx", "const el = <Modal open={true} title='x' />;").length, 1);
+  assert.deepEqual(sourceViolations("a.tsx", "const el = <Modal open={Boolean(selected)} title='x' />;"), []);
+});

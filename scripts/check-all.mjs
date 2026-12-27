@@ -12,6 +12,37 @@ const KIT_ROOT = path.join(REPO_ROOT, "packages/plugin-kit");
 const PROMPT_ALLOWLIST = new Set(["paseo-present", "paseo-workspace-snapshot"]);
 const STATIC_PRESENT_PROMPT_MAX_CHARS = 200;
 
+// Exact set of `--paseo-*` custom properties emitted by host apply-theme-vars/apply-root-font/apply-motion.
+const HOST_PASEO_CSS_VARS = new Set([
+  "--paseo-surface-sidebar", "--paseo-surface-code",
+  "--paseo-surface-0", "--paseo-surface-1", "--paseo-surface-2", "--paseo-surface-3",
+  "--paseo-surface-disabled", "--paseo-surface-hover", "--paseo-surface-active", "--paseo-surface-selected",
+  "--paseo-border", "--paseo-border-strong", "--paseo-border-disabled", "--paseo-ring", "--paseo-top-edge",
+  "--paseo-fg", "--paseo-fg-muted", "--paseo-fg-subtle", "--paseo-fg-disabled",
+  "--paseo-accent", "--paseo-accent-hover", "--paseo-accent-active", "--paseo-accent-text",
+  "--paseo-accent-fg", "--paseo-accent-tint",
+  "--paseo-danger", "--paseo-danger-hover", "--paseo-danger-fg",
+  "--paseo-status-success", "--paseo-status-warning", "--paseo-status-danger", "--paseo-status-info",
+  "--paseo-status-success-tint", "--paseo-status-warning-tint", "--paseo-status-danger-tint", "--paseo-status-info-tint",
+  "--paseo-dot-success", "--paseo-dot-warning", "--paseo-dot-danger", "--paseo-dot-running",
+  "--paseo-radius-sm", "--paseo-radius-control", "--paseo-radius-panel", "--paseo-radius-sheet", "--paseo-radius-pill",
+  "--paseo-spacing-1", "--paseo-spacing-2", "--paseo-spacing-3", "--paseo-spacing-4", "--paseo-spacing-6",
+  "--paseo-font-size-xs", "--paseo-font-size-sm", "--paseo-font-size-ui", "--paseo-font-size-base", "--paseo-font-size-code",
+  "--paseo-ui-font", "--paseo-mono-font", "--paseo-optical-y",
+  "--paseo-shadow-sm", "--paseo-shadow-md", "--paseo-shadow-lg",
+  "--paseo-dur-instant", "--paseo-dur-fast", "--paseo-dur-normal", "--paseo-dur-sheet", "--paseo-dur-spring",
+  "--paseo-ease-silk", "--paseo-ease-exit", "--paseo-ease-sheet", "--paseo-ease-spring", "--paseo-ease-pop",
+]);
+
+function unknownPaseoVar(value) {
+  for (const match of value.matchAll(/var\(\s*(--paseo-[a-z0-9-]+)/gi)) {
+    const token = match[1].toLowerCase();
+    if (!HOST_PASEO_CSS_VARS.has(token)) {
+      return `unknown host CSS variable ${token} (check apply-theme-vars.web.ts)`;
+    }
+  }
+}
+
 const kitRequire = createRequire(path.join(KIT_ROOT, "package.json"));
 const ts = kitRequire("typescript");
 const postcss = kitRequire("postcss");
@@ -29,6 +60,8 @@ function transitionsAll(value) {
 }
 
 function styleViolation(property, value, scope) {
+  const unknownVar = unknownPaseoVar(value);
+  if (unknownVar) return unknownVar;
   if (property.startsWith("--")) return;
   const prop = property.toLowerCase().replaceAll("-", "").replace(/^webkit/, "");
   const selectors = scope.replace(/:not\([^()]*\)/gi, "");
@@ -91,15 +124,45 @@ export function sourceViolations(file, source) {
   function report(line, message) {
     if (message) violations.push(`${file}:${line}: ${message}`);
   }
+  function normalizeHoverBase(selector) {
+    return selector
+      .replace(/:not\([^()]*\)/gi, "")
+      .replace(/:hover\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
   function checkCss(css, baseLine) {
     const root = postcss.parse(css, { from: file });
+    const surface2Bases = new Set();
+    root.walkDecls(/^background(?:-color)?$/i, (decl) => {
+      if (!/var\(\s*--paseo-surface-2\b/i.test(decl.value)) return;
+      if (decl.parent?.type !== "rule") return;
+      for (const selector of decl.parent.selectors) {
+        if (/:(?:hover|active|focus|focus-visible|disabled)\b/i.test(selector)) continue;
+        const base = normalizeHoverBase(selector);
+        if (base) surface2Bases.add(base);
+      }
+    });
     root.walkDecls((decl) => {
       const scopes = [];
       for (let parent = decl.parent; parent; parent = parent.parent) {
         scopes.push((parent.selector ?? parent.params ?? "").replace(/\s+/g, " "));
       }
-      report(baseLine + decl.source.start.line - 1,
-        styleViolation(decl.prop, decl.value.trim(), scopes.join("\n")));
+      const lineNo = baseLine + decl.source.start.line - 1;
+      report(lineNo, styleViolation(decl.prop, decl.value.trim(), scopes.join("\n")));
+      if (
+        /^background(?:-color)?$/i.test(decl.prop) &&
+        /var\(\s*--paseo-surface-hover\b/i.test(decl.value) &&
+        decl.parent?.type === "rule" &&
+        decl.parent.selectors.some(
+          (sel) => /:hover\b/i.test(sel) && surface2Bases.has(normalizeHoverBase(sel)),
+        )
+      ) {
+        report(
+          lineNo,
+          "hovering a --paseo-surface-2 control to --paseo-surface-hover darkens it in dark themes; use --paseo-surface-3 or color-mix",
+        );
+      }
     });
   }
 
@@ -154,6 +217,22 @@ export function sourceViolations(file, source) {
     }
   }
   function visit(node) {
+    if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+        node.tagName.getText(tree) === "Modal") {
+      for (const prop of node.attributes.properties) {
+        if (!ts.isJsxAttribute(prop) || prop.name.getText(tree) !== "open") continue;
+        const isHardcodedTrue =
+          !prop.initializer ||
+          (ts.isJsxExpression(prop.initializer) &&
+            prop.initializer.expression?.kind === ts.SyntaxKind.TrueKeyword);
+        if (isHardcodedTrue) {
+          report(
+            line(prop),
+            "keep <Modal open={state}> mounted instead of hardcoding open={true} so host exit transitions can play",
+          );
+        }
+      }
+    }
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
         node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       checkImportBoundary(node.moduleSpecifier.text, node);

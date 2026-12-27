@@ -7,7 +7,13 @@ export interface BtwRequest {
   prompt?: string;
 }
 
+export interface BtwAssistRequest {
+  agentId?: string | null;
+  draft: string;
+}
+
 const request = "paseo:btw:request";
+const assist = "paseo:btw:assist";
 const changed = "paseo:btw:ready-changed";
 const available = () => globalThis.document?.documentElement.dataset.paseoBtwReady === "true";
 
@@ -28,6 +34,19 @@ export function subscribeBtwRequest(receive: (request: BtwRequest) => void) {
     if (data.agentId != null && typeof data.agentId !== "string") return;
     if (data.mode !== undefined && typeof data.mode !== "string") return;
     if (data.prompt !== undefined && typeof data.prompt !== "string") return;
+    receive(data);
+  });
+}
+
+export function dispatchAssistRequest(detail: BtwAssistRequest) {
+  globalThis.document?.dispatchEvent(new CustomEvent<BtwAssistRequest>(assist, { detail }));
+}
+
+export function subscribeAssistRequest(receive: (request: BtwAssistRequest) => void) {
+  return listen(assist, (event) => {
+    const data = (event as CustomEvent<BtwAssistRequest>).detail;
+    if (typeof data?.draft !== "string") return;
+    if (data.agentId != null && typeof data.agentId !== "string") return;
     receive(data);
   });
 }
