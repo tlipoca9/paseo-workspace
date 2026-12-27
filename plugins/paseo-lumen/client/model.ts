@@ -72,7 +72,7 @@ export interface NormalizedToolCall {
   rawInputJson?: string;
   agentNotification?: {
     title: string;
-    eventLabel: string;
+    eventLabel?: string;
     body: string;
     failed: boolean;
   };
@@ -281,16 +281,56 @@ function fetchSummary({ detail, input }: Context): Summary {
 }
 
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function notification({ data, detail, status }: Context): Summary {
   const sender = record(data.agentMessage?.sender);
   const event = str(data.agentMessage?.event) ?? "finished";
-  const eventLabel = event === "finished" ? "Finished" : event === "errored" ? "Errored"
-    : event === "permission-required" ? "Needs permission" : event;
+  const isMessage = event === "message";
+  const eventLabel = isMessage
+    ? undefined
+    : event === "finished"
+      ? "Finished"
+      : event === "errored"
+        ? "Errored"
+        : event === "permission-required"
+          ? "Needs permission"
+          : event === "closed"
+            ? "Closed"
+            : event;
   const text = str(detail.text, data.agentMessage?.text) ?? "";
   const body = (/<agent-response>([\s\S]*?)<\/agent-response>/i.exec(text)?.[1] ?? text).trim();
-  const title = str(sender?.title, sender?.id, body.split("\n")[0]) ?? "Subagent notification";
-  return { category: "task", verb: "Agent", target: title,
-    agentNotification: { title, eventLabel, body, failed: event === "errored" || status === "failed" } };
+  const firstLine = body.split(/\r?\n/).map(line => line.trim()).find(Boolean);
+  const senderTitle = str(sender?.title);
+  const senderId = str(sender?.id);
+  const isBareUuid = Boolean(!senderTitle && senderId && UUID_RE.test(senderId));
+
+  let target: string;
+  let subpath: string | undefined;
+  if (senderTitle) {
+    target = senderTitle;
+    if (isMessage && firstLine && firstLine !== senderTitle) {
+      subpath = clip(firstLine, 80);
+    }
+  } else if (isBareUuid && firstLine) {
+    target = clip(firstLine, 96);
+    subpath = senderId!.slice(0, 8);
+  } else {
+    target = str(senderId, firstLine) ?? (isMessage ? "Agent message" : "Subagent notification");
+  }
+
+  return {
+    category: "task",
+    verb: isMessage ? "Agent · Message" : "Agent",
+    target,
+    ...(subpath ? { subpath } : {}),
+    agentNotification: {
+      title: target,
+      ...(eventLabel ? { eventLabel } : {}),
+      body,
+      failed: event === "errored" || status === "failed",
+    },
+  };
 }
 
 function task({ detail, input, title }: Context): Summary {

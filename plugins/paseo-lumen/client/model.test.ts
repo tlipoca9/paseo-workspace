@@ -908,6 +908,36 @@ test("an errored subagent notification allows diagnosis even when delivery succe
   assert.equal(delivered.canDiagnose, false);
 });
 
+test("agent_message event=message moves Message into left verb, drops trailing badge, and surfaces body preview over bare UUID", () => {
+  const fromUuid = normalizeToolCall({
+    name: "agent_message",
+    status: "completed",
+    agentMessage: {
+      event: "message",
+      sender: { id: "743c46c0-a669-4ecb-894e-268284857a4a" },
+      text: "构建完成了，测试全部通过\n详情见日志",
+    },
+  });
+  assert.equal(fromUuid.verb, "Agent · Message");
+  assert.equal(fromUuid.target, "构建完成了，测试全部通过");
+  assert.equal(fromUuid.subpath, "743c46c0");
+  assert.equal(fromUuid.agentNotification?.eventLabel, undefined);
+
+  const fromNamed = normalizeToolCall({
+    name: "agent_message",
+    status: "completed",
+    agentMessage: {
+      event: "message",
+      sender: { id: "agent-1", title: "Codebase Researcher" },
+      text: "Found root cause in session.ts",
+    },
+  });
+  assert.equal(fromNamed.verb, "Agent · Message");
+  assert.equal(fromNamed.target, "Codebase Researcher");
+  assert.equal(fromNamed.subpath, "Found root cause in session.ts");
+  assert.equal(fromNamed.agentNotification?.eventLabel, undefined);
+});
+
 test("computeRailSegmentStops runs blue->lilac once for short trails and ping-pongs seamlessly on long trails", () => {
   assert.equal(computeRailSegmentStops(0, 1), undefined);
   assert.equal(computeRailSegmentStops(4, 5), undefined);

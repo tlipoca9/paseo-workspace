@@ -164,7 +164,7 @@ function ToolHeading({
             {duration}
           </CodeText>
         )}
-        {agentNotification && (
+        {agentNotification?.eventLabel && (
           <Badge label={agentNotification.eventLabel} tone={failed ? "danger" : "accent"} size="xs" />
         )}
         {failed && !agentNotification && (
