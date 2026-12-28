@@ -10,6 +10,7 @@ function appendPrompt(existing: string[] | undefined, addition: string): string[
 export default function contribute(server: PluginServerContext) {
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background) return;
+    if (request.metadata?.["paseo-board.role"] === "bot") return;
     if (request.reason !== "create" || !request.cwd) return;
 
     const snapshot = await buildWorkspaceSnapshot(request.cwd);

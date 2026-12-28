@@ -12,7 +12,7 @@ import {
   type ModelProfile,
 } from "../shared/contracts.ts";
 import { BoardStore } from "./board-store.ts";
-import { createBotSessionManager } from "./bot-session.ts";
+import { buildBotProviderGuardConfig, createBotSessionManager } from "./bot-session.ts";
 import type { ProviderModelService } from "./provider-models.ts";
 
 interface FakeWorkspaceState {
@@ -201,6 +201,18 @@ describe("createBotSessionManager", () => {
       assert.deepEqual(createdAgent?.config, {
         provider: "claude/claude-sonnet-4-6",
         thinkingOptionId: "high",
+        options: {
+          disallowedTools: [
+            "Bash",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+            "Agent",
+            "Task",
+          ],
+        },
         systemPrompt: "You are Paseo Board Bot.",
       });
 
@@ -281,6 +293,7 @@ describe("createBotSessionManager", () => {
       assert.deepEqual(h.archiveCalls, [initial.agentId]);
       assert.deepEqual(h.agents.get(rolled.agentId)?.config, {
         provider: "codex/gpt-5.4",
+        ...buildBotProviderGuardConfig("codex"),
         systemPrompt: "Updated Bot system prompt",
       });
       assert.equal(h.store.getState().bot?.agentId, rolled.agentId);
@@ -327,6 +340,34 @@ describe("createBotSessionManager", () => {
       assert.equal(h.appendCalls[0]?.agentId, bot.agentId);
       assert.equal(h.appendCalls[0]?.item.kind, BOARD_TOPIC_CARD_KIND);
       assert.equal(h.appendCalls[0]?.item.version, 1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("applies read-only/no-web-search options for Codex, disallowedTools for Claude, and empty config for others", async () => {
+    const codexGuard = buildBotProviderGuardConfig("codex");
+    assert.deepEqual(codexGuard, {
+      options: {
+        sandbox_mode: "read-only",
+        web_search: "disabled",
+      },
+    });
+    assert.equal("toolPolicy" in codexGuard, false);
+    assert.deepEqual(buildBotProviderGuardConfig("antigravity"), {});
+
+    const h = createHarness({
+      resolvedModel: { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "low" },
+    });
+    try {
+      const bot = await h.manager.ensureBotSession(h.paseo);
+      const createdAgent = h.agents.get(bot.agentId);
+      assert.deepEqual(createdAgent?.config, {
+        provider: "codex/gpt-6.3-astra",
+        thinkingOptionId: "low",
+        options: codexGuard.options,
+        systemPrompt: "You are Paseo Board Bot.",
+      });
     } finally {
       h.cleanup();
     }

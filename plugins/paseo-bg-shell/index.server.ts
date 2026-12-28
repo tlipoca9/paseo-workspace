@@ -23,6 +23,7 @@ export default function contribute(server: PluginServerContext) {
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     bindPaseo(paseo);
     if (request.background) return;
+    if (request.metadata?.["paseo-board.role"] === "bot") return;
     const existingNames = new Set(request.tools.map((t) => t.name));
     const missingTools = tools.filter((t) => !existingNames.has(t.name));
     if (missingTools.length === 0) return;

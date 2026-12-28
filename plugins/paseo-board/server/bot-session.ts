@@ -11,6 +11,39 @@ import {
 import { resolveDefaultBotDir, type BoardStore } from "./board-store.ts";
 import type { ProviderModelService } from "./provider-models.ts";
 
+const CLAUDE_BOT_DISALLOWED_TOOLS = [
+  "Bash",
+  "Edit",
+  "Write",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Agent",
+  "Task",
+] as const;
+
+export function buildBotProviderGuardConfig(provider: string): {
+  options?: Record<string, unknown>;
+} {
+  const normalized = provider.trim().toLowerCase();
+  if (normalized === "codex") {
+    return {
+      options: {
+        sandbox_mode: "read-only",
+        web_search: "disabled",
+      },
+    };
+  }
+  if (normalized === "claude") {
+    return {
+      options: {
+        disallowedTools: [...CLAUDE_BOT_DISALLOWED_TOOLS],
+      },
+    };
+  }
+  return {};
+}
+
 export interface BotSessionResult {
   workspaceId: string;
   agentId: string;
@@ -87,12 +120,14 @@ export function createBotSessionManager(options: BotSessionManagerOptions) {
     const modelService = getModelService(paseo);
     const model = await modelService.resolveColdStartModel(getSettings().botModel, dir);
     const agentId = randomUUID();
+    const providerGuard = buildBotProviderGuardConfig(model.provider);
 
     await wsHandle.agents.create({
       agentId,
       config: {
         provider: formatProviderModel(model),
         ...(model.thinkingOptionId ? { thinkingOptionId: model.thinkingOptionId } : {}),
+        ...(providerGuard.options ? { options: providerGuard.options } : {}),
         systemPrompt: getSystemPrompt(),
       },
       title: "Bot",

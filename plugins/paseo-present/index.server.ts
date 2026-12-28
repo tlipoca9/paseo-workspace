@@ -9,6 +9,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(loadArtifactRpc, input => store.load(input));
   return server.addHook("agent.open.before", async ({ request }) => {
     if (request.background) return;
+    if (request.metadata?.["paseo-board.role"] === "bot") return;
     const attached = request.tools.some(item => item.name === tool.name);
     const prompts = request.appendSystemPrompt ?? [];
     const prompted = prompts.includes(PRESENT_SYSTEM_PROMPT);
