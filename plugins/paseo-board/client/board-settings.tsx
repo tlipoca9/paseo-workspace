@@ -16,8 +16,8 @@ import {
 } from "./model-picker.tsx";
 
 const SUBAGENT_MODE_OPTIONS = [
-  { value: "default", label: "默认填充（仅在继承父模型时生效）" },
-  { value: "force", label: "强制锁定（覆盖子代理模型）" },
+  { value: "default", label: "默认填充（仅在未指定 Provider/模型时生效）" },
+  { value: "force", label: "强制锁定（覆盖所有子代理模型）" },
 ] as const;
 
 export function BoardSettingsScreen() {
@@ -164,7 +164,7 @@ export function BoardSettingsScreen() {
     {values.defaultSubagentModel && (
       <SettingsSelect<"default" | "force">
         label="Subagent 路由模式"
-        hint="默认填充仅在子代理继承父模型时生效；强制锁定会覆盖子代理请求的模型"
+        hint="默认填充仅在未显式指定 Provider/模型时生效；强制锁定会覆盖所有子代理请求的模型"
         value={values.defaultSubagentModel.mode}
         options={SUBAGENT_MODE_OPTIONS}
         disabled={saving}

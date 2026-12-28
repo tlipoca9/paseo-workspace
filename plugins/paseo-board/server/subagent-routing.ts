@@ -162,6 +162,27 @@ export function matchesParentModel(
   return inherited === null || inherited === nonBlank(model);
 }
 
+function matchesExactParentModel(
+  parent: Pick<ParentAgentInfo, "provider" | "model"> | null | undefined,
+  provider: string,
+  model: string | null | undefined,
+): boolean {
+  if (!parent || parent.provider.trim() !== provider.trim()) return false;
+  const inherited = nonBlank(parent.model);
+  const requested = nonBlank(model);
+  return inherited !== null && inherited === requested;
+}
+
+export function isExplicitProviderSelection(
+  request: PluginHookPayload<"agent.create.before">["request"],
+  parent: Pick<ParentAgentInfo, "provider" | "model"> | null | undefined,
+): boolean {
+  if (typeof request.providerExplicit === "boolean") {
+    return request.providerExplicit;
+  }
+  return !matchesParentModel(parent, request.config.provider, request.config.model);
+}
+
 export function classifyModeTier(
   mode: Pick<ProviderAgentMode, "id" | "colorTier"> | null | undefined,
 ): ModeTier | null {
@@ -274,7 +295,7 @@ function validateTargetAllowlist(params: {
   model: string;
   source: string;
 }) {
-  if (matchesParentModel(params.parent, params.provider, params.model)) return;
+  if (matchesExactParentModel(params.parent, params.provider, params.model)) return;
   const allowlist = params.targetAllowlist;
   if (!allowlist || !allowlist.enabled) {
     throw new SubagentRoutingError({
@@ -362,10 +383,7 @@ export function resolveSubagentRewrite(
 
   if (!policy) return metadataOnly();
 
-  if (
-    policy.mode === "default" &&
-    !matchesParentModel(parent, request.config.provider, request.config.model)
-  ) {
+  if (policy.mode === "default" && isExplicitProviderSelection(request, parent)) {
     return metadataOnly();
   }
 
@@ -405,6 +423,19 @@ export function resolveSubagentRewrite(
       config: nextConfig,
       ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
     };
+  }
+
+  if (!parent) {
+    throw new SubagentRoutingError({
+      code: "unsafe_cross_provider_mode",
+      source,
+      provider: targetProvider,
+      model: targetModel,
+      parentModeId: nonBlank(request.config.modeId),
+      message:
+        `无法获取父会话信息以校验权限上限，已阻止跨 Provider 路由到 '${targetProvider}'` +
+        `（来源：${source}，目标模型：${targetProvider}/${targetModel}）；请使用同 Provider Subagent 或检查父会话状态。`,
+    });
   }
 
   const parentModes = input.parentModes ?? input.sourceModes ?? [];
@@ -525,10 +556,7 @@ export function createSubagentRoutingHook(
       });
     }
 
-    if (
-      policy.mode === "default" &&
-      !matchesParentModel(parentInfo, request.config.provider, request.config.model)
-    ) {
+    if (policy.mode === "default" && isExplicitProviderSelection(request, parentInfo)) {
       return resolveSubagentRewrite({
         request,
         matchedTopic,
@@ -540,7 +568,7 @@ export function createSubagentRoutingHook(
     const modelService = deps.getModelService(paseo);
     const targetProvider = policy.provider.trim();
     const targetModel = policy.model.trim();
-    const targetInherited = matchesParentModel(parentInfo, targetProvider, targetModel);
+    const targetInherited = matchesExactParentModel(parentInfo, targetProvider, targetModel);
     const targetAllowlist = targetInherited
       ? null
       : await modelService.getProviderAllowlist(targetProvider, request.config.cwd);
@@ -556,10 +584,9 @@ export function createSubagentRoutingHook(
     let sourceModes: readonly ProviderAgentMode[] = [];
     let parentModes: readonly ProviderAgentMode[] = [];
 
-    if (providerChanged && allowlistValid) {
-      const parentProvider = parentInfo?.provider.trim() ?? null;
-      const modeProviders = new Set<string>([targetProvider, incomingProvider]);
-      if (parentProvider) modeProviders.add(parentProvider);
+    if (providerChanged && allowlistValid && parentInfo) {
+      const parentProvider = parentInfo.provider.trim();
+      const modeProviders = new Set<string>([targetProvider, incomingProvider, parentProvider]);
 
       const loadedModes = new Map<string, readonly ProviderAgentMode[]>();
       await Promise.all(

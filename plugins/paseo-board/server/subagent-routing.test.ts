@@ -114,6 +114,9 @@ function makeRequest(overrides: Partial<CreateRequest> = {}): CreateRequest {
     labels: overrides.labels === undefined
       ? { [PARENT_AGENT_ID_LABEL]: "agent_parent" }
       : overrides.labels,
+    ...(overrides.providerExplicit !== undefined
+      ? { providerExplicit: overrides.providerExplicit }
+      : {}),
   };
 }
 
@@ -608,12 +611,174 @@ describe("createSubagentRoutingHook", () => {
       {
         request: makeRequest({
           config: { provider: "claude", cwd: "/repo/pay", model: "claude-sonnet-4-5", modeId: "acceptEdits" },
+          providerExplicit: true,
         }),
       },
       forceHarness.context,
     );
     assert.equal(forced?.config.model, "claude-haiku-4-5");
     assert.equal(forced?.config.thinkingOptionId, "low");
+  });
+
+  it("uses providerExplicit in default mode to distinguish explicit same-as-parent from omitted provider", async () => {
+    const parent: FakeAgentRecord = {
+      id: "agent_antigravity",
+      workspaceId: "ws_worker",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      currentModeId: "full-access",
+    };
+    const defaultPolicy: SubagentModelProfile = {
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      thinkingOptionId: "high",
+      mode: "default",
+    };
+    const topic = makeTopic({ id: "topic_ag", subagentModel: defaultPolicy });
+    const harness = makeHarness({
+      topics: [topic],
+      agents: { agent_antigravity: parent },
+      allowlists: { codex: { enabled: true, shownModels: ["gpt-6.3-astra"] } },
+      modes: { antigravity: ANTIGRAVITY_MODES, codex: CODEX_MODES },
+    });
+
+    // Explicit same-as-parent request must be preserved in default mode (stamps topic metadata only)
+    const explicitSame = await harness.hook(
+      {
+        request: makeRequest({
+          labels: { [PARENT_AGENT_ID_LABEL]: "agent_antigravity" },
+          config: {
+            provider: "antigravity",
+            cwd: "/repo/pay",
+            model: "gemini-4-neon",
+            modeId: "full-access",
+            thinkingOptionId: "high",
+          },
+          providerExplicit: true,
+        }),
+      },
+      harness.context,
+    );
+    assert.equal(explicitSame?.config.provider, "antigravity");
+    assert.equal(explicitSame?.config.model, "gemini-4-neon");
+    assert.equal(explicitSame?.config.thinkingOptionId, "high");
+    assert.equal(explicitSame?.metadata?.[BOARD_TOPIC_ID_KEY], topic.id);
+    assert.equal(harness.allowlistCalls.length, 0);
+    assert.equal(harness.listModesCalls.length, 0);
+
+    // Omitted provider (providerExplicit: false) rewrites to defaultSubagentModel
+    const inherited = await harness.hook(
+      {
+        request: makeRequest({
+          labels: { [PARENT_AGENT_ID_LABEL]: "agent_antigravity" },
+          config: {
+            provider: "antigravity",
+            cwd: "/repo/pay",
+            model: "gemini-4-neon",
+            modeId: "full-access",
+          },
+          providerExplicit: false,
+        }),
+      },
+      harness.context,
+    );
+    assert.equal(inherited?.config.provider, "codex");
+    assert.equal(inherited?.config.model, "gpt-6.3-astra");
+    assert.equal(inherited?.config.thinkingOptionId, "high");
+    assert.equal(inherited?.config.modeId, "full-access");
+    assert.equal(inherited?.metadata?.[BOARD_TOPIC_ID_KEY], topic.id);
+
+    // Cross-provider rewrite fails closed when parent snapshot cannot be loaded (unknown ceiling)
+    const missingParentHarness = makeHarness({
+      topics: [topic],
+      agents: {},
+      allowlists: { codex: { enabled: true, shownModels: ["gpt-6.3-astra"] } },
+      modes: { antigravity: ANTIGRAVITY_MODES, codex: CODEX_MODES },
+    });
+    await assert.rejects(
+      missingParentHarness.hook(
+        {
+          request: makeRequest({
+            workspaceId: "ws_worker",
+            labels: { [PARENT_AGENT_ID_LABEL]: "agent_missing" },
+            config: {
+              provider: "antigravity",
+              cwd: "/repo/pay",
+              model: "gemini-4-neon",
+              modeId: "plan",
+            },
+            providerExplicit: false,
+          }),
+        },
+        missingParentHarness.context,
+      ),
+      (err: unknown) =>
+        err instanceof SubagentRoutingError && err.code === "unsafe_cross_provider_mode",
+    );
+    assert.equal(missingParentHarness.listModesCalls.length, 0);
+
+    // Same-provider rewrite still succeeds when parent snapshot is missing because mode/options stay intact
+    const sameProviderMissingParent = makeHarness({
+      topics: [
+        makeTopic({
+          id: "topic_same_missing",
+          subagentModel: {
+            provider: "antigravity",
+            model: "gemini-4-flash",
+            thinkingOptionId: null,
+            mode: "default",
+          },
+        }),
+      ],
+      agents: {},
+      allowlists: { antigravity: { enabled: true, shownModels: ["gemini-4-flash"] } },
+    });
+    const sameRes = await sameProviderMissingParent.hook(
+      {
+        request: makeRequest({
+          workspaceId: "ws_worker",
+          labels: { [PARENT_AGENT_ID_LABEL]: "agent_missing" },
+          config: {
+            provider: "antigravity",
+            cwd: "/repo/pay",
+            model: "gemini-4-neon",
+            modeId: "plan",
+          },
+          providerExplicit: false,
+        }),
+      },
+      sameProviderMissingParent.context,
+    );
+    assert.equal(sameRes?.config.provider, "antigravity");
+    assert.equal(sameRes?.config.model, "gemini-4-flash");
+    assert.equal(sameRes?.config.modeId, "plan");
+
+    // force mode still overrides explicit same-as-parent request
+    const forceHarness = makeHarness({
+      topics: [makeTopic({ id: "topic_ag_force", subagentModel: { ...defaultPolicy, mode: "force" } })],
+      agents: { agent_antigravity: parent },
+      allowlists: { codex: { enabled: true, shownModels: ["gpt-6.3-astra"] } },
+      modes: { antigravity: ANTIGRAVITY_MODES, codex: CODEX_MODES },
+    });
+    const forcedSame = await forceHarness.hook(
+      {
+        request: makeRequest({
+          labels: { [PARENT_AGENT_ID_LABEL]: "agent_antigravity" },
+          config: {
+            provider: "antigravity",
+            cwd: "/repo/pay",
+            model: "gemini-4-neon",
+            modeId: "full-access",
+            thinkingOptionId: "high",
+          },
+          providerExplicit: true,
+        }),
+      },
+      forceHarness.context,
+    );
+    assert.equal(forcedSame?.config.provider, "codex");
+    assert.equal(forcedSame?.config.model, "gpt-6.3-astra");
+    assert.equal(forcedSame?.config.thinkingOptionId, "high");
   });
 
   it("fails closed with actionable SubagentRoutingError on provider_disabled, empty_allowlist, and not_in_allowlist", async () => {
@@ -692,6 +857,27 @@ describe("createSubagentRoutingHook", () => {
     assert.equal(inheritedRes?.config.model, "claude-opus-4-5");
     assert.equal(inheritedRes?.config.thinkingOptionId, "high");
     assert.equal(inheritedHarness.allowlistCalls.length, 0);
+
+    // Unknown parent model (null) must NOT bypass allowlist on same-provider rewrite (default or force)
+    for (const mode of ["default", "force"] as const) {
+      const unknownParentModelHarness = makeHarness({
+        topics: [
+          makeTopic({
+            subagentModel: { provider: "claude", model: "claude-haiku-4-5", thinkingOptionId: null, mode },
+          }),
+        ],
+        agents: { agent_parent: { ...parent, model: null } },
+        allowlists: { claude: { enabled: true, shownModels: [] } },
+      });
+      await assert.rejects(
+        unknownParentModelHarness.hook(
+          { request: makeRequest({ providerExplicit: mode === "force" }) },
+          unknownParentModelHarness.context,
+        ),
+        (err: unknown) => err instanceof SubagentRoutingError && err.code === "empty_allowlist",
+      );
+      assert.equal(unknownParentModelHarness.allowlistCalls.length, 1);
+    }
   });
 
   it("caps cross-provider mode when request.config.modeId is narrower or parent.currentModeId is null", () => {
