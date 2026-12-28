@@ -272,3 +272,36 @@ it("filters Bot project out of projects snapshot and auto-tags UI mutations with
   ]);
   store.dispose();
 });
+
+it("hydrates state.bot.workspaceId even when Bot workspace is outside the first workspaces page", async () => {
+  const hydrated = deferred<void>();
+  let refreshed = 0;
+  const { store, watch, initial, pending } = setup(
+    () => Promise.resolve({ ok: true, error: null, data: { state: initial } }),
+    async () => {
+      refreshed += 1;
+      return { id: "ws-bot-442", title: "Bot", projectId: "proj-bot", projectDisplayName: "bot" };
+    },
+  );
+  store.subscribe(() => {
+    if (store.getSnapshot().workspaces.some(ws => ws.id === "ws-bot-442")) hydrated.resolve();
+  });
+
+  pending.resolve({
+    entries: [{ id: "ws-1", title: "First", projectId: "proj-app", projectDisplayName: "app" }],
+    pageInfo: { hasMore: true, nextCursor: "page-2" },
+  });
+  await Promise.resolve();
+
+  const withBot = structuredClone(initial);
+  withBot.updatedAt = "2026-12-26T12:02:00.000Z";
+  withBot.bot = { workspaceId: "ws-bot-442", agentId: "ag-bot", projectId: "proj-bot" };
+  watch({ state: withBot });
+
+  await hydrated.promise;
+  assert.equal(refreshed, 1);
+  assert.equal(store.getSnapshot().botWorkspaceId, "ws-bot-442");
+  assert.equal(store.getSnapshot().workspaces.some(ws => ws.id === "ws-bot-442"), true);
+  assert.deepEqual(store.getSnapshot().projects.map(p => p.projectId), ["proj-app"]);
+  store.dispose();
+});

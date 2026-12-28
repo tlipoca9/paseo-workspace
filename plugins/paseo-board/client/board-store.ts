@@ -147,6 +147,7 @@ export function createBoardClientStore(client: PluginClientContext) {
   function fillMissing() {
     if (disposed || loading || !confirmed) return;
     const ids = new Set(confirmed.topics.flatMap(t => t.workspaceIds));
+    if (confirmed.bot?.workspaceId) ids.add(confirmed.bot.workspaceId);
     const missing = [...ids].filter(id => !live.has(id) && !referenced.has(id));
     referenced = ids;
     if (missing.length) void Promise.all(missing.map(async id => {

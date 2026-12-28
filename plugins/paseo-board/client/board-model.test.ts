@@ -19,6 +19,7 @@ import {
   pickerCandidates,
   matchSessions,
   sessionMetaParts,
+  toPluginButtonId,
   toWorkspaceCardItem,
   type BoardWorkspaceInput,
 } from "./board-model.ts";
@@ -460,4 +461,28 @@ it("countBoardSidebarAttention only counts non-archived topic root workspaces wh
 
   assert.equal(countBoardSidebarAttention({ state: null, workspaces }), 0);
   assert.equal(countBoardSidebarAttention({ state, workspaces }), 2);
+});
+
+it("toPluginButtonId encodes arbitrary ids into valid collision-free Paseo button ids", () => {
+  const validPattern = /^[a-z][a-z0-9-]*$/;
+  const rawIds = [
+    "backlog",
+    "col_e72175fb958e",
+    "col-e72175fb958e",
+    "col-5f-e72175fb958e",
+    "col_E72175FB958E",
+    "col--e72175fb958e",
+    "topic_61b022b4962e",
+    "wks_6e59c7b5052d6c64",
+    "",
+    "123_ABC 中文🚀",
+  ];
+  const generated = rawIds.map(rawId => toPluginButtonId("promote", rawId));
+  for (const id of generated) {
+    assert.match(id, validPattern, `expected valid Paseo button id, got: ${id}`);
+  }
+  assert.equal(new Set(generated).size, rawIds.length);
+  assert.equal(toPluginButtonId("promote", "backlog"), "promote-backlog");
+  assert.equal(toPluginButtonId("sib", "wks_6e59c7b5052d6c64"), "sib-wks-5f-6e59c7b5052d6c64");
+  assert.match(toPluginButtonId("123_BadPrefix", "col_1"), validPattern);
 });

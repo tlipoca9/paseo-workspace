@@ -148,6 +148,13 @@ export const visible = (ws: BoardWorkspaceInput) => !ws.background && !ws.parent
 export const displayName = (ws: BoardWorkspaceInput) =>
   ws.title?.trim() || ws.name?.trim() || ws.projectDisplayName || ws.id;
 
+export function toPluginButtonId(prefix: string, rawId: string): string {
+  const safePrefix =
+    prefix.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^[^a-z]+/, "") || "item";
+  const encoded = rawId.replace(/[^a-z0-9]/g, ch => `-${ch.charCodeAt(0).toString(16)}-`);
+  return `${safePrefix}-${encoded}`;
+}
+
 export function miniSessionLabel(ws: WorkspaceCardItem): string {
   const title = ws.title.trim();
   const repo = ws.projectDisplayName.trim();

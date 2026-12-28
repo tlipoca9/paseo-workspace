@@ -18,6 +18,7 @@ import {
   getAssignedTopicWorkspaceIds,
   isBoardSidebarAttentionWorkspace,
   isBotWorkspace,
+  toPluginButtonId,
   visible,
   type BoardWorkspaceInput,
 } from "./client/board-model.ts";
@@ -126,7 +127,15 @@ export default function contribute(client: PluginClientContext) {
       botWorkspaceId: botWorkspaceId ?? state?.bot?.workspaceId ?? null,
       botProjectId: botProjectId ?? state?.bot?.projectId ?? null,
     };
+    const knownById = new Map<string, BoardWorkspaceInput>();
+    for (const ws of workspaces) knownById.set(ws.id, ws);
     const botIds = new Set<string>();
+    if (botExclusion.botWorkspaceId) {
+      const knownBotWs = knownById.get(botExclusion.botWorkspaceId);
+      if (!knownBotWs || visible(knownBotWs)) {
+        botIds.add(botExclusion.botWorkspaceId);
+      }
+    }
     const live = new Map<string, BoardWorkspaceInput>();
     for (const ws of workspaces) {
       if (!visible(ws)) continue;
@@ -171,7 +180,7 @@ export default function contribute(client: PluginClientContext) {
           items.push({ kind: "separator", id: "siblings" });
           for (const sibling of siblings) {
             const current = sibling.id === workspaceId;
-            items.push(item("sib-" + sibling.id, shorten(displayName(sibling), 26),
+            items.push(item(toPluginButtonId("sib", sibling.id), shorten(displayName(sibling), 26),
               current ? "Check" : "MessageSquare", () => jump(sibling.id), current));
           }
         }
@@ -182,12 +191,12 @@ export default function contribute(client: PluginClientContext) {
       } else if (state) {
         const defaultProjectPath = ws.projectRootPath;
         items.push(menu("promote-topic", "转为看板主题…", "Layers", state.columns.map(col =>
-          item("promote-" + col.id, `放到「${col.title}」`, "Plus", async () => {
+          item(toPluginButtonId("promote", col.id), `放到「${col.title}」`, "Plus", async () => {
             await store.mutate({ type: "promoteWorkspace", workspaceId, columnId: col.id,
               title: displayName(ws).slice(0, 160), defaultProjectPath });
           }))));
         if (topics.length) items.push(menu("assign-topic", "归入已有主题…", "FolderInput",
-          topics.slice(0, 40).map(t => item("assign-" + t.id, shorten(t.title, 24), "Layers", async () => {
+          topics.slice(0, 40).map(t => item(toPluginButtonId("assign", t.id), shorten(t.title, 24), "Layers", async () => {
             await store.mutate({ type: "attachWorkspace", topicId: t.id, workspaceId, defaultProjectPath });
           }))));
       }
