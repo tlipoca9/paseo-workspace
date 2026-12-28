@@ -27,9 +27,11 @@ export function buildBotProviderGuardConfig(provider: string): {
 } {
   const normalized = provider.trim().toLowerCase();
   if (normalized === "codex") {
+    // Do NOT override `sandbox_mode` here: forcing `read-only` overrides the user's
+    // `full-access` mode preset while leaving `approval_policy: "never"`, which makes
+    // Codex CLI reject every Paseo `board_*` MCP call with "requires approval".
     return {
       options: {
-        sandbox_mode: "read-only",
         web_search: "disabled",
       },
     };

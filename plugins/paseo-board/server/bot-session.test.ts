@@ -345,15 +345,15 @@ describe("createBotSessionManager", () => {
     }
   });
 
-  it("applies read-only/no-web-search options for Codex, disallowedTools for Claude, and empty config for others", async () => {
+  it("applies no-web-search option for Codex without overriding sandbox_mode, disallowedTools for Claude, and empty config for others", async () => {
     const codexGuard = buildBotProviderGuardConfig("codex");
     assert.deepEqual(codexGuard, {
       options: {
-        sandbox_mode: "read-only",
         web_search: "disabled",
       },
     });
     assert.equal("toolPolicy" in codexGuard, false);
+    assert.equal("sandbox_mode" in (codexGuard.options ?? {}), false);
     assert.deepEqual(buildBotProviderGuardConfig("antigravity"), {});
 
     const h = createHarness({
