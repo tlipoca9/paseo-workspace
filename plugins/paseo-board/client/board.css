@@ -1846,16 +1846,6 @@
 .pb-column[data-drop="before"]::after { left: -8px; }
 .pb-column[data-drop="after"]::after { right: -8px; }
 
-@keyframes pb-board-enter {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .pb-board {
-    animation: pb-board-enter var(--paseo-dur-normal) var(--paseo-ease-silk) both;
-  }
-}
-
 @media (max-width: 720px) {
   .pb-toolbar { padding: 10px 14px; }
   .pb-canvas { padding: 14px; }
