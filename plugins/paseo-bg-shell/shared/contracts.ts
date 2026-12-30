@@ -18,7 +18,9 @@ export const bgTaskSnapshotSchema = z.object({
   exitCode: z.number().nullable(), signal: z.string().nullable(),
   startedAt: z.string(), endedAt: z.string().nullable(), durationMs: z.number(),
   logPath: z.string(), notifyOnCompletion: z.boolean(),
-  notificationDelivered: z.boolean().optional(), reattached: z.boolean().optional(),
+  notificationDelivered: z.boolean().optional(),
+  notificationAbandoned: z.boolean().optional(),
+  reattached: z.boolean().optional(),
   note: z.enum(["unexpectedExit", "timeout", "spawnFailed"]).nullable(),
 });
 export type BgTaskSnapshot = z.infer<typeof bgTaskSnapshotSchema>;

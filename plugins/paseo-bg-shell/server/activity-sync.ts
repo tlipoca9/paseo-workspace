@@ -16,13 +16,15 @@ function formatActivityLabel(task: BgTaskSnapshot): string {
 }
 
 /**
- * Publishes live running background tasks to Paseo's server-side `server.activities` API.
+ * Publishes live running background tasks (and terminal tasks still awaiting completion
+ * notification delivery) to Paseo's server-side `server.activities` API.
  *
  * Ordering invariant:
- * - Only `task.status === "running"` tasks with a valid `agentId` are upserted.
- * - Removals happen strictly from `manager.onTerminalSettled(...)` so `notifyOnCompletion: true`
- *   tasks always finish awaiting `deliverTerminalNotification` (`ref.send(...)`) before dropping
- *   `wakesAgent` in the daemon's AttentionGate.
+ * - Running tasks are published with `wakesAgent: task.notifyOnCompletion`.
+ * - Terminal tasks with `notifyOnCompletion && !notificationDelivered && !notificationAbandoned`
+ *   stay published with `wakesAgent: true` across cold starts and retries until
+ *   `deliverTerminalNotification` (`ref.notify(...)`) succeeds or exhausts retries, so Paseo's
+ *   AttentionGate observes the queued turn before `wakesAgent` drops.
  */
 export function bindServerActivities(
   manager: BackgroundTaskManager,
@@ -33,68 +35,87 @@ export function bindServerActivities(
   const published = new Map<string, PublishedEntry>();
   let disposed = false;
 
-  function upsertIfRunning(task: BgTaskSnapshot) {
-    if (disposed || task.status !== "running") return;
-    const agentId = task.agentId.trim();
-    if (!agentId || !ACTIVITY_ID_PATTERN.test(task.id)) return;
+  function shouldPublish(task: BgTaskSnapshot): { wakesAgent: boolean } | null {
+    if (task.status === "running") {
+      return { wakesAgent: task.notifyOnCompletion };
+    }
+    if (task.notifyOnCompletion && !task.notificationDelivered && !task.notificationAbandoned) {
+      return { wakesAgent: true };
+    }
+    return null;
+  }
 
-    const label = formatActivityLabel(task);
-    const wakesAgent = task.notifyOnCompletion;
-    const current = published.get(task.id);
-    if (
-      current &&
-      current.agentId === agentId &&
-      current.label === label &&
-      current.wakesAgent === wakesAgent
-    ) {
-      return;
+  function sync(tasks: readonly BgTaskSnapshot[]) {
+    if (disposed) return;
+    const desired = new Map<string, PublishedEntry>();
+
+    for (const task of tasks) {
+      const decision = shouldPublish(task);
+      if (!decision) continue;
+      const agentId = task.agentId.trim();
+      if (!agentId || !ACTIVITY_ID_PATTERN.test(task.id)) continue;
+      desired.set(task.id, {
+        agentId,
+        label: formatActivityLabel(task),
+        wakesAgent: decision.wakesAgent,
+      });
     }
 
-    activities!.upsert({
-      id: task.id,
-      agentId,
-      state: "running",
-      label,
-      wakesAgent,
-      countsAsRunning: true,
-      onStop: () => {
-        try {
-          manager.kill(undefined, task.id);
-        } catch (error) {
-          if (
-            error instanceof TaskError &&
-            (error.code === "alreadyFinished" || error.code === "unknownTask")
-          ) {
-            return;
+    for (const [taskId, entry] of [...published.entries()]) {
+      if (!desired.has(taskId)) {
+        published.delete(taskId);
+        activities!.remove(entry.agentId, taskId);
+      }
+    }
+
+    for (const [taskId, next] of desired.entries()) {
+      const current = published.get(taskId);
+      if (
+        current &&
+        current.agentId === next.agentId &&
+        current.label === next.label &&
+        current.wakesAgent === next.wakesAgent
+      ) {
+        continue;
+      }
+      if (current && current.agentId !== next.agentId) {
+        activities!.remove(current.agentId, taskId);
+      }
+
+      activities!.upsert({
+        id: taskId,
+        agentId: next.agentId,
+        state: "running",
+        label: next.label,
+        wakesAgent: next.wakesAgent,
+        countsAsRunning: true,
+        onStop: () => {
+          try {
+            manager.kill(undefined, taskId);
+          } catch (error) {
+            if (
+              error instanceof TaskError &&
+              (error.code === "alreadyFinished" || error.code === "unknownTask")
+            ) {
+              return;
+            }
+            throw error;
           }
-          throw error;
-        }
-      },
-    });
-    published.set(task.id, { agentId, label, wakesAgent });
+        },
+      });
+      published.set(taskId, next);
+    }
   }
 
-  function removePublished(taskId: string) {
-    const entry = published.get(taskId);
-    if (!entry) return;
-    published.delete(taskId);
-    activities!.remove(entry.agentId, taskId);
-  }
-
-  // Publish tasks that survived restart and are still running after initial reconcileAll().
-  for (const task of manager.listAll()) {
-    upsertIfRunning(task);
-  }
+  // Publish tasks that survived restart (running or awaiting cold-start notification delivery).
+  sync(manager.listAll());
 
   const unsubTasks = manager.subscribe((tasks) => {
-    for (const task of tasks) {
-      upsertIfRunning(task);
-    }
+    sync(tasks);
   });
 
-  const unsubSettled = manager.onTerminalSettled((task) => {
-    if (disposed) return;
-    removePublished(task.id);
+  const unsubSettled = manager.onTerminalSettled(() => {
+    sync(manager.listAll());
   });
 
   return () => {

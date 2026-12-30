@@ -15,9 +15,40 @@ export default function contribute(server: PluginServerContext) {
   const manager = new BackgroundTaskManager();
   const activities: PluginServerContext["activities"] | undefined = server.activities;
   const stopActivitySync = bindServerActivities(manager, activities);
-  const bindPaseo = (paseo: PaseoApi) => {
-    manager.setTerminalNotifier(async task => { await deliverTerminalNotification(paseo, task); });
+
+  let disposed = false;
+  let daemonReadyResolved = !server.daemonReady;
+  let boundPaseo: PaseoApi | undefined = server.paseo as PaseoApi | undefined;
+  let activeNotifierPaseo: PaseoApi | undefined;
+
+  const applyNotifier = () => {
+    if (disposed || !daemonReadyResolved || !boundPaseo || activeNotifierPaseo === boundPaseo) {
+      return;
+    }
+    const paseo = boundPaseo;
+    activeNotifierPaseo = paseo;
+    manager.setTerminalNotifier(async (task) => {
+      await deliverTerminalNotification(paseo, task);
+    });
   };
+
+  const bindPaseo = (paseo: PaseoApi) => {
+    if (disposed) return;
+    if (boundPaseo !== paseo) {
+      boundPaseo = paseo;
+      applyNotifier();
+    }
+  };
+
+  if (server.daemonReady) {
+    void server.daemonReady.then(() => {
+      daemonReadyResolved = true;
+      applyNotifier();
+    });
+  } else {
+    applyNotifier();
+  }
+
   const tools = createBgShellTools(manager, bindPaseo);
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -77,6 +108,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    disposed = true;
     removeTurnAfterHook();
     removeOpenHook();
     stopActivitySync();

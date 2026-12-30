@@ -134,10 +134,7 @@ test("wakesAgent task awaits deliverTerminalNotification before calling server.a
     agents: {
       ref() {
         return {
-          async refresh() {
-            return { agent: { status: "idle", provider: "codex", pendingPermissions: [] } };
-          },
-          async send() {
+          async notify() {
             events.push("send:start");
             sendStarted.resolve();
             await sendRelease.promise;
@@ -195,9 +192,9 @@ test("wakesAgent task awaits deliverTerminalNotification before calling server.a
   assert.equal(mock.active.size, 0);
 });
 
-test("wakesAgent task still removes activity via finally when deliverTerminalNotification rejects", async (t) => {
+test("wakesAgent task keeps activity across transient failure retries and removes only after abandonment", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-act-reject-"));
-  const manager = new BackgroundTaskManager(dir);
+  const manager = new BackgroundTaskManager(dir, { retryIntervalMs: 25, maxNotifyAttempts: 2 });
   const mock = createMockActivities();
   const stopSync = bindServerActivities(manager, mock.activities);
   t.after(async () => {
@@ -206,20 +203,21 @@ test("wakesAgent task still removes activity via finally when deliverTerminalNot
     await rm(dir, { recursive: true, force: true });
   });
 
-  const sendStarted = createDeferred<void>();
-  const sendRelease = createDeferred<void>();
+  const firstAttemptStarted = createDeferred<void>();
+  const firstAttemptRelease = createDeferred<void>();
+  let attempts = 0;
 
   const paseo: NotificationDeliveryClient = {
     agents: {
       ref() {
         return {
-          async refresh() {
-            return { agent: { status: "idle", provider: "codex", pendingPermissions: [] } };
-          },
-          async send() {
-            sendStarted.resolve();
-            await sendRelease.promise;
-            throw new Error("daemon send failed");
+          async notify() {
+            attempts += 1;
+            if (attempts === 1) {
+              firstAttemptStarted.resolve();
+              await firstAttemptRelease.promise;
+            }
+            throw new Error("daemon notify failed");
           },
         };
       },
@@ -239,17 +237,22 @@ test("wakesAgent task still removes activity via finally when deliverTerminalNot
   });
 
   await waitForStatus(manager, started.id, (task) => task.status === "completed");
-  await sendStarted.promise;
+  await firstAttemptStarted.promise;
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(mock.removals, []);
+  assert.equal(mock.active.size, 1);
 
-  sendRelease.resolve();
+  // Release first attempt -> retry is scheduled, activity stays active until maxNotifyAttempts exhausted.
+  firstAttemptRelease.resolve();
   await mock.waitForRemove("agent-reject", started.id);
+  assert.equal(attempts, 2);
   assert.equal(mock.removals.length, 1);
   assert.equal(mock.active.size, 0);
+  const finalSnap = manager.listAll().find((x) => x.id === started.id);
+  assert.equal(finalSnap?.notificationAbandoned, true);
 });
 
-test("silent tasks and unbound-notifier tasks remove activity cleanly without leaking", async (t) => {
+test("silent tasks remove immediately while unbound notifying tasks preserve wakesAgent until notifier delivers", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-act-silent-"));
   const manager = new BackgroundTaskManager(dir);
   const mock = createMockActivities();
@@ -272,7 +275,7 @@ test("silent tasks and unbound-notifier tasks remove activity cleanly without le
   await mock.waitForRemove("agent-silent", silent.id);
   assert.equal(mock.upserts[0]?.wakesAgent, false);
 
-  // notifyOnCompletion: true with no bound notifier must still clean up instead of sticking forever.
+  // notifyOnCompletion: true with no bound notifier MUST hold wakesAgent=true until notifier binds & delivers!
   const unbound = await manager.start({
     agentId: "agent-unbound",
     cwd: dir,
@@ -282,11 +285,20 @@ test("silent tasks and unbound-notifier tasks remove activity cleanly without le
   });
 
   await waitForStatus(manager, unbound.id, (task) => task.status === "completed");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(mock.active.size, 1);
+  assert.equal(mock.active.get(`agent-unbound:${unbound.id}`)?.wakesAgent, true);
+
+  let delivered = false;
+  manager.setTerminalNotifier(async () => {
+    delivered = true;
+  });
   await mock.waitForRemove("agent-unbound", unbound.id);
+  assert.equal(delivered, true);
   assert.equal(mock.active.size, 0);
 });
 
-test("cold-start reconcile publishes only still-running tasks and ignores offline-finished tasks", async (t) => {
+test("cold-start reconcile publishes running tasks AND undelivered notifying offline tasks, ignoring silent offline tasks", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-act-cold-"));
   const manager1 = new BackgroundTaskManager(dir);
   let manager2: BackgroundTaskManager | null = null;
@@ -328,18 +340,27 @@ test("cold-start reconcile publishes only still-running tasks and ignores offlin
   stopSync = bindServerActivities(manager2, mock.activities);
 
   assert.deepEqual(
-    mock.upserts.map((entry) => ({ id: entry.id, agentId: entry.agentId, state: entry.state })),
-    [{ id: liveTask.id, agentId: "agent-live", state: "running" }],
+    mock.upserts.map((entry) => ({
+      id: entry.id,
+      agentId: entry.agentId,
+      state: entry.state,
+      wakesAgent: entry.wakesAgent,
+    })).sort((a, b) => a.agentId.localeCompare(b.agentId)),
+    [
+      { id: offlineCompleted.id, agentId: "agent-done", state: "running", wakesAgent: true },
+      { id: liveTask.id, agentId: "agent-live", state: "running", wakesAgent: true },
+    ],
   );
-  assert.equal(
-    mock.upserts.some((e) => e.id === offlineCompleted.id || e.id === offlineFailed.id),
-    false,
-  );
+  assert.equal(mock.upserts.some((e) => e.id === offlineFailed.id), false);
+
+  // Once daemonReady binds the notifier, offlineCompleted delivers and removes its waking activity.
+  manager2.setTerminalNotifier(async () => {});
+  await mock.waitForRemove("agent-done", offlineCompleted.id);
+  assert.equal(mock.active.size, 1);
 
   // Disposing the sync bridge cleans up all remaining published activities.
   stopSync();
   stopSync = null;
-  assert.deepEqual(mock.removals, [{ agentId: "agent-live", id: liveTask.id }]);
   assert.equal(mock.active.size, 0);
 });
 

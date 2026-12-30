@@ -5,11 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import {
   BackgroundTaskManager,
+  NotifyUnsupportedError,
   deliverTerminalNotification,
+  formatBgNotificationLabel,
   formatTerminalNotification,
-  resolveNotificationTurnBehavior,
   type BgTaskSnapshot,
-  type NotificationAgentSnapshot,
 } from "./manager.ts";
 
 function waitForStatus(
@@ -124,6 +124,7 @@ test("running tasks survive plugin/Paseo restart, reattach cleanly, and can be k
       cwd: process.cwd(),
       name: "live monitor",
       command: "echo boot-ok; sleep 30",
+      notifyOnCompletion: false,
     });
     assert.equal(started.status, "running");
     assert.equal(started.workspaceId, "ws-closure");
@@ -306,55 +307,12 @@ test("unexpected SIGKILL of supervisor and child without exit sentinel classifie
   }
 });
 
-test("resolveNotificationTurnBehavior prefers steer and guards pending permissions and non-steerable running providers", () => {
-  for (const provider of ["pi", "codex", "antigravity", "claude", "opencode", "omp"]) {
-    assert.equal(
-      resolveNotificationTurnBehavior({ status: "running", provider, pendingPermissions: [] }),
-      "steer",
-      `${provider} running should steer`,
-    );
-    assert.equal(
-      resolveNotificationTurnBehavior({ status: "idle", provider, pendingPermissions: [] }),
-      "steer",
-      `${provider} idle should steer`,
-    );
-  }
-
-  // Non-steerable providers (e.g. Cursor ACP) steer when idle, queue when running to avoid replacing the turn.
-  assert.equal(
-    resolveNotificationTurnBehavior({ status: "idle", provider: "cursor", pendingPermissions: [] }),
-    "steer",
-  );
-  assert.equal(
-    resolveNotificationTurnBehavior({
-      status: "running",
-      provider: "cursor",
-      pendingPermissions: [],
-    }),
-    "queue",
-  );
-
-  // Pending permission/question prompts must not be auto-dismissed by a non-agent direct steer.
-  assert.equal(
-    resolveNotificationTurnBehavior({
-      status: "running",
-      provider: "pi",
-      pendingPermissions: [{ id: "perm-1" }],
-    }),
-    "queue",
-  );
-
-  // Missing snapshot defaults to steer.
-  assert.equal(resolveNotificationTurnBehavior(null), "steer");
-  assert.equal(resolveNotificationTurnBehavior(undefined), "steer");
-});
-
-test("deliverTerminalNotification sends steer by default and respects refresh fallback", async () => {
+test("deliverTerminalNotification uses native ref.notify with normalized single-line label and fails closed on old hosts", async () => {
   const sampleTask: BgTaskSnapshot = {
     id: "abcd1234",
-    agentId: "agent-steer-test",
+    agentId: "agent-notify-test",
     workspaceId: "ws-1",
-    name: "build check",
+    name: "  build\ncheck\t\u0007  " + "x".repeat(150),
     command: "npm run build",
     cwd: "/tmp",
     status: "completed",
@@ -369,49 +327,151 @@ test("deliverTerminalNotification sends steer by default and respects refresh fa
     note: null,
   };
 
-  const sent: Array<{ agentId: string; text: string; behavior?: string }> = [];
-  const makeClient = (refreshImpl: () => Promise<{ agent?: NotificationAgentSnapshot | null } | null>) => ({
+  const label = formatBgNotificationLabel(sampleTask);
+  assert.ok(label.length <= 120);
+  assert.doesNotMatch(label, /[\r\n\u0000-\u001f\u007f]/);
+  assert.ok(label.startsWith("build check "));
+
+  const sent: Array<{
+    agentId: string;
+    text: string;
+    options?: { label?: string; source?: string; messageId?: string; activeTurnBehavior?: string };
+  }> = [];
+  await deliverTerminalNotification(
+    {
+      agents: {
+        ref(agentId: string) {
+          return {
+            async notify(text, options) {
+              sent.push({ agentId, text, options });
+            },
+          };
+        },
+      },
+    },
+    sampleTask,
+  );
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.agentId, "agent-notify-test");
+  assert.ok(sent[0]?.text.includes("<background-task-notification>"));
+  assert.ok(sent[0]?.text.includes("taskId: abcd1234"));
+  assert.deepEqual(sent[0]?.options, {
+    messageId: "bg-task-notify:abcd1234",
+    label,
+    source: "paseo-bg-shell",
+  });
+
+  // Un-upgraded 0.19.1 host without ref.notify MUST fail closed and never silently call ref.send.
+  let legacySendCalled = false;
+  const legacyClient = {
     agents: {
-      ref(agentId: string) {
+      ref() {
         return {
-          refresh: refreshImpl,
-          async send(text: string, options?: { activeTurnBehavior?: "steer" | "queue" | "interrupt" }) {
-            sent.push({ agentId, text, behavior: options?.activeTurnBehavior });
+          async send() {
+            legacySendCalled = true;
           },
         };
       },
     },
+  };
+  await assert.rejects(
+    () => deliverTerminalNotification(legacyClient as unknown as import("./manager.ts").NotificationDeliveryClient, sampleTask),
+    NotifyUnsupportedError,
+  );
+  assert.equal(legacySendCalled, false);
+});
+
+test("BackgroundTaskManager retries transient notification failures automatically and protects undelivered tasks from history eviction", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-auto-retry-"));
+  const manager = new BackgroundTaskManager(dir, { retryIntervalMs: 30, maxNotifyAttempts: 3 });
+  t.after(async () => {
+    manager.dispose({ terminateRunning: true });
+    await rm(dir, { recursive: true, force: true });
   });
 
-  // Running Pi agent -> steer
-  const b1 = await deliverTerminalNotification(
-    makeClient(async () => ({ agent: { status: "running", provider: "pi", pendingPermissions: [] } })),
-    sampleTask,
-  );
-  assert.equal(b1, "steer");
-  assert.equal(sent.at(-1)?.behavior, "steer");
-  assert.ok(sent.at(-1)?.text.includes("<background-task-notification>"));
-  assert.ok(sent.at(-1)?.text.includes("taskId: abcd1234"));
+  // Seed 260 old delivered tasks + 1 older undelivered task to verify eviction protection.
+  const baseTasks: BgTaskSnapshot[] = Array.from({ length: 260 }, (_, idx) => ({
+    id: `hist${String(idx).padStart(4, "0")}`,
+    agentId: "owner",
+    workspaceId: null,
+    name: `hist-${idx}`,
+    command: "true",
+    cwd: dir,
+    status: "completed",
+    pid: null,
+    exitCode: 0,
+    signal: null,
+    startedAt: new Date(Date.now() - (idx + 10) * 1000).toISOString(),
+    endedAt: new Date(Date.now() - (idx + 9) * 1000).toISOString(),
+    durationMs: 1000,
+    logPath: path.join(dir, `hist${idx}.log`),
+    notifyOnCompletion: true,
+    notificationDelivered: true,
+    notificationAbandoned: false,
+    note: null,
+  }));
+  baseTasks.push({
+    id: "undeliv0",
+    agentId: "owner",
+    workspaceId: null,
+    name: "oldest-undelivered",
+    command: "true",
+    cwd: dir,
+    status: "completed",
+    pid: null,
+    exitCode: 0,
+    signal: null,
+    startedAt: new Date(Date.now() - 999_000).toISOString(),
+    endedAt: new Date(Date.now() - 998_000).toISOString(),
+    durationMs: 1000,
+    logPath: path.join(dir, "undeliv0.log"),
+    notifyOnCompletion: true,
+    notificationDelivered: false,
+    notificationAbandoned: false,
+    note: null,
+  });
+  await writeFile(path.join(dir, "state.json"), JSON.stringify({ tasks: baseTasks }));
 
-  // Refresh throws -> still defaults to steer
-  const b2 = await deliverTerminalNotification(
-    makeClient(async () => {
-      throw new Error("transient refresh error");
-    }),
-    sampleTask,
-  );
-  assert.equal(b2, "steer");
-  assert.equal(sent.at(-1)?.behavior, "steer");
+  const reloaded = new BackgroundTaskManager(dir, { retryIntervalMs: 30, maxNotifyAttempts: 3 });
+  t.after(() => reloaded.dispose({ terminateRunning: true }));
 
-  // Pending permission -> queue to preserve unanswered prompt
-  const b3 = await deliverTerminalNotification(
-    makeClient(async () => ({
-      agent: { status: "running", provider: "pi", pendingPermissions: [{ id: "q-1" }] },
-    })),
-    sampleTask,
-  );
-  assert.equal(b3, "queue");
-  assert.equal(sent.at(-1)?.behavior, "queue");
+  // Trigger a new completed task to run persist() cap logic — oldest undelivered MUST survive while cap trims delivered history.
+  const triggerTask = await reloaded.start({
+    agentId: "owner",
+    cwd: dir,
+    name: "cap-trigger",
+    command: "true",
+    notifyOnCompletion: false,
+  });
+  await waitForStatus(reloaded, triggerTask.id, (x) => x.status === "completed");
+
+  let attemptsForUndeliv = 0;
+  let deliveredResolve!: () => void;
+  const deliveredDone = new Promise<void>((r) => {
+    deliveredResolve = r;
+  });
+
+  // First bind an unsupported host -> must NOT consume retry budget or abandon.
+  reloaded.setTerminalNotifier(async () => {
+    throw new NotifyUnsupportedError();
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const afterUnsupported = reloaded.listAll().find((x) => x.id === "undeliv0");
+  assert.ok(afterUnsupported, "undelivered task must survive history cap");
+  assert.equal(afterUnsupported.notificationDelivered, false);
+  assert.equal(afterUnsupported.notificationAbandoned, false);
+
+  // Now bind an upgraded host that fails transiently once then succeeds on automatic retry.
+  reloaded.setTerminalNotifier(async (snap) => {
+    if (snap.id !== "undeliv0") return;
+    attemptsForUndeliv += 1;
+    if (attemptsForUndeliv === 1) throw new Error("transient network blip");
+    deliveredResolve();
+  });
+  await deliveredDone;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(attemptsForUndeliv, 2);
 });
 
 test("agent tools reject another agent's tasks while drawer logs allow bounded head and tail reads", async t => {
@@ -464,7 +524,7 @@ test("an unwritable state path blocks start before spawn and leaves failed dismi
     manager.dispose({ terminateRunning: true });
     await rm(dir, { recursive: true, force: true });
   });
-  const input = { agentId: "owner", name: "example", command: "true", cwd: dir };
+  const input = { agentId: "owner", name: "example", command: "true", cwd: dir, notifyOnCompletion: false };
   const { id } = await manager.start(input);
   await waitForStatus(manager, id, task => task.status === "completed");
   await rename(file, file + ".backup");
@@ -492,4 +552,46 @@ test("sparse historical records retain the interrupted reason without replaying 
   const task = manager.getStatus("owner")[0];
   assert.equal(task?.note, "unexpectedExit");
   assert.equal(task?.notificationDelivered, true);
+});
+
+test("live ECONNRESET/connection closed errors are bounded by maxNotifyAttempts and dismiss protects undelivered tasks", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bg-shell-w3w4-"));
+  const manager = new BackgroundTaskManager(dir, { retryIntervalMs: 20, maxNotifyAttempts: 2 });
+  t.after(async () => {
+    manager.dispose({ terminateRunning: true });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Undelivered task (e.g. parked on unsupported host) MUST NOT be deleted by dismiss({})
+  manager.setTerminalNotifier(async () => {
+    throw new NotifyUnsupportedError();
+  });
+  const parked = await manager.start({
+    agentId: "owner",
+    cwd: dir,
+    name: "parked-notify",
+    command: "echo ok",
+    notifyOnCompletion: true,
+  });
+  await waitForStatus(manager, parked.id, x => x.status === "completed");
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(manager.dismiss({}), 0, "dismiss({}) must preserve undelivered tasks");
+  assert.equal(manager.dismiss({ taskId: parked.id }), 0, "dismiss({ taskId }) must preserve undelivered tasks");
+  assert.equal(manager.listAll().some(x => x.id === parked.id), true);
+
+  // Live manager getting ECONNRESET must consume retry budget and abandon after maxNotifyAttempts (no infinite loop!)
+  let resetAttempts = 0;
+  manager.setTerminalNotifier(async () => {
+    resetAttempts += 1;
+    throw new Error("read ECONNRESET");
+  });
+  await waitForStatus(manager, parked.id, x => x.notificationAbandoned === true);
+  assert.equal(resetAttempts, 2);
+  // Wait > 2 retry intervals to confirm no further retries fire
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(resetAttempts, 2);
+
+  // Once abandoned, dismiss({}) removes it cleanly
+  assert.equal(manager.dismiss({}), 1);
+  assert.equal(manager.listAll().length, 0);
 });

@@ -11,7 +11,14 @@ import { BG_RUNNER_SCRIPT } from "./runner-script.ts";
 
 export type { BgTaskSnapshot };
 export const MAX_LOG_READ_BYTES = 50 * 1024;
+const DEFAULT_MAX_NOTIFY_ATTEMPTS = 5;
+const DEFAULT_NOTIFY_RETRY_MS = 10_000;
+const MAX_NOTIFICATION_LABEL_CHARS = 120;
 export type TerminalNotifier = (snapshot: BgTaskSnapshot) => void | Promise<void>;
+export interface BackgroundTaskManagerOptions {
+  retryIntervalMs?: number;
+  maxNotifyAttempts?: number;
+}
 type Start = Pick<BgTaskSnapshot, "agentId" | "cwd" | "name" | "command"> & {
   workspaceId?: string | null;
   timeoutSeconds?: number | null;
@@ -23,6 +30,7 @@ type Task = {
   started: number;
   attempts: number;
   sending?: boolean;
+  unsupportedHost?: boolean;
   onTerminal?: TerminalNotifier;
   escalation?: NodeJS.Timeout;
 };
@@ -35,6 +43,7 @@ const storedTask = bgTaskSnapshotSchema.extend({
   startedAt: z.string().default(() => new Date().toISOString()),
   endedAt: z.string().nullable().default(null), durationMs: z.number().default(0),
   notifyOnCompletion: z.boolean().default(true),
+  notificationAbandoned: z.boolean().optional(),
   note: bgTaskSnapshotSchema.shape.note.catch(null),
 });
 const pid = z.number().int().positive();
@@ -113,61 +122,92 @@ export function formatTerminalNotification(task: BgTaskSnapshot): string {
   ].join("\n");
 }
 
-const STEERABLE_PROVIDERS = new Set(["pi", "codex", "antigravity", "claude", "opencode", "omp"]);
+export class NotifyUnsupportedError extends Error {
+  readonly code = "notify_unsupported";
+  constructor(message = "Paseo host does not support agent.notify(); update the Paseo host.") {
+    super(message);
+    this.name = "NotifyUnsupportedError";
+  }
+}
 
-export interface NotificationAgentSnapshot {
-  readonly status?: string | null;
-  readonly provider?: string | null;
-  readonly pendingPermissions?: readonly unknown[] | null;
+export function formatBgNotificationLabel(task: BgTaskSnapshot): string {
+  const raw = task.name || task.command || task.id;
+  const cleaned = raw.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  const base = cleaned || task.id;
+  return base.slice(0, MAX_NOTIFICATION_LABEL_CHARS);
 }
 
 export interface NotificationDeliveryClient {
   agents: {
     ref(agentId: string): {
-      refresh(): Promise<{ readonly agent?: NotificationAgentSnapshot | null } | null>;
-      send(
+      notify?(
         text: string,
-        options?: { activeTurnBehavior?: "steer" | "queue" | "interrupt" },
+        options?: {
+          label?: string;
+          source?: string;
+          messageId?: string;
+          activeTurnBehavior?: "steer" | "queue";
+        },
       ): Promise<void>;
     };
   };
 }
 
-// Avoid denying pending prompts or interrupting a provider without mid-turn steering.
-export function resolveNotificationTurnBehavior(
-  agent: NotificationAgentSnapshot | null | undefined,
-): "steer" | "queue" {
-  if (!agent) return "steer";
-  if ((agent.pendingPermissions?.length ?? 0) > 0) return "queue";
-  const provider = agent.provider?.trim().toLowerCase() ?? "";
-  if (agent.status === "running" && provider && !STEERABLE_PROVIDERS.has(provider)) {
-    return "queue";
-  }
-  return "steer";
-}
-
 export async function deliverTerminalNotification(
   paseo: NotificationDeliveryClient,
   task: BgTaskSnapshot,
-): Promise<"steer" | "queue"> {
+): Promise<void> {
   const ref = paseo.agents.ref(task.agentId);
-  const snapshot = await ref.refresh().catch(() => null);
-  const activeTurnBehavior = resolveNotificationTurnBehavior(snapshot?.agent);
-  await ref.send(formatTerminalNotification(task), { activeTurnBehavior });
-  return activeTurnBehavior;
+  if (typeof ref.notify !== "function") {
+    throw new NotifyUnsupportedError();
+  }
+  await ref.notify(formatTerminalNotification(task), {
+    messageId: `bg-task-notify:${task.id}`,
+    label: formatBgNotificationLabel(task),
+    source: "paseo-bg-shell",
+  });
+}
+
+function isPermanentNotifyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+  return (
+    /Agent not found/i.test(msg) ||
+    code === "agent_not_found" ||
+    code === "agent_request_outcome_unknown" ||
+    code === "agent_request_key_conflict" ||
+    /agent_request_outcome_unknown|agent_request_key_conflict/i.test(msg)
+  );
+}
+
+function needsNotificationDelivery(data: BgTaskSnapshot): boolean {
+  return (
+    data.status !== "running" &&
+    data.notifyOnCompletion &&
+    !data.notificationDelivered &&
+    !data.notificationAbandoned
+  );
 }
 
 export class BackgroundTaskManager {
   private readonly dir: string;
+  private readonly retryIntervalMs: number;
+  private readonly maxNotifyAttempts: number;
   private readonly tasks = new Map<string, Task>();
   private readonly listeners = new Set<(tasks: BgTaskSnapshot[]) => void>();
   private readonly terminalSettledListeners = new Set<(task: BgTaskSnapshot) => void>();
   private notifier?: TerminalNotifier;
   private stopWatching?: () => void;
+  private retryTimer?: NodeJS.Timeout;
   private disposed = false;
 
-  constructor(dir = join(homedir(), ".paseo", "plugin-data", "paseo-bg-shell")) {
+  constructor(
+    dir = join(homedir(), ".paseo", "plugin-data", "paseo-bg-shell"),
+    options?: BackgroundTaskManagerOptions,
+  ) {
     this.dir = dir;
+    this.retryIntervalMs = options?.retryIntervalMs ?? DEFAULT_NOTIFY_RETRY_MS;
+    this.maxNotifyAttempts = options?.maxNotifyAttempts ?? DEFAULT_MAX_NOTIFY_ATTEMPTS;
     const state = read(join(dir, "state.json"), z.object({ tasks: z.array(z.unknown()) }));
     for (const item of state?.tasks ?? []) {
       // Old snapshots stored English notes. Recover the reason from the status.
@@ -176,6 +216,7 @@ export class BackgroundTaskManager {
       const data = parsed.data;
       data.reattached = data.status === "running";
       data.notificationDelivered ??= !data.reattached;
+      data.notificationAbandoned ??= false;
       if (data.status === "interrupted") data.note = "unexpectedExit";
       if (data.status === "timed_out") data.note = "timeout";
       this.tasks.set(data.id, { data, started: Date.parse(data.startedAt) || Date.now(), attempts: 0 });
@@ -199,8 +240,9 @@ export class BackgroundTaskManager {
 
   private persist(required = false, removed?: Set<string>) {
     const tasks = this.listAll().filter(t => !removed?.has(t.id));
-    let remaining = Math.max(0, 256 - tasks.filter(t => t.status === "running").length);
-    const keep = tasks.filter(t => t.status === "running" || remaining-- > 0);
+    const isProtected = (t: BgTaskSnapshot) => t.status === "running" || needsNotificationDelivery(t);
+    let remaining = Math.max(0, 256 - tasks.filter(isProtected).length);
+    const keep = tasks.filter(t => isProtected(t) || remaining-- > 0);
     try {
       mkdirSync(this.dir, { recursive: true });
       writeAtomic(join(this.dir, "state.json"), JSON.stringify({ tasks: keep }));
@@ -305,6 +347,10 @@ export class BackgroundTaskManager {
 
   setTerminalNotifier(notifier: TerminalNotifier) {
     this.notifier = notifier;
+    // A newly bound notifier may come from an upgraded host, so clear unsupported markers.
+    for (const task of this.tasks.values()) {
+      task.unsupportedHost = false;
+    }
     this.flushPendingNotifications();
   }
 
@@ -314,11 +360,35 @@ export class BackgroundTaskManager {
       (task.onTerminal ?? this.notifier) &&
       !this.disposed &&
       !task.sending &&
-      task.attempts < 3 &&
-      data.status !== "running" &&
-      data.notifyOnCompletion &&
-      !data.notificationDelivered,
+      !task.unsupportedHost &&
+      task.attempts < this.maxNotifyAttempts &&
+      needsNotificationDelivery(data),
     );
+  }
+
+  private scheduleRetryIfNeeded() {
+    if (this.disposed) {
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+      }
+      return;
+    }
+    const hasRetryable = [...this.tasks.values()].some((t) => this.canNotify(t));
+    if (!hasRetryable) {
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+      }
+      return;
+    }
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (this.disposed) return;
+      this.flushPendingNotifications();
+    }, this.retryIntervalMs);
+    this.retryTimer.unref?.();
   }
 
   private emitTerminalSettled(task: BgTaskSnapshot) {
@@ -329,14 +399,15 @@ export class BackgroundTaskManager {
   }
 
   private finishTask(task: Task) {
-    if (!this.canNotify(task)) {
+    if (!needsNotificationDelivery(task.data)) {
       this.emitTerminalSettled(snapshot(task));
       return;
     }
-    const terminal = snapshot(task);
-    void this.notify(task).finally(() => {
-      this.emitTerminalSettled(terminal);
-    });
+    if (!this.canNotify(task)) {
+      // Preserve pending delivery state (and wakesAgent activity) until a notifier is bound or host upgrades.
+      return;
+    }
+    void this.notify(task);
   }
 
   private async notify(task: Task) {
@@ -344,17 +415,51 @@ export class BackgroundTaskManager {
     const send = task.onTerminal ?? this.notifier;
     if (!send || !this.canNotify(task)) return;
     task.sending = true;
-    task.attempts++;
     try {
       await send(snapshot(task));
       data.notificationDelivered = true;
-      if (!this.disposed) this.persist();
-    } catch { /* Retry when the daemon binds again. */ }
-    finally { task.sending = false; }
+      task.sending = false;
+      if (!this.disposed) {
+        this.persist();
+        this.publish();
+        this.emitTerminalSettled(snapshot(task));
+      }
+    } catch (error) {
+      task.sending = false;
+      if (this.disposed) {
+        // Keep pending delivery intact across shutdown/reload without burning retry budget.
+        return;
+      }
+      if (error instanceof NotifyUnsupportedError) {
+        // Fail closed on un-upgraded host without burning retry budget or dropping wakesAgent.
+        task.unsupportedHost = true;
+        return;
+      }
+      if (isPermanentNotifyError(error)) {
+        data.notificationAbandoned = true;
+        this.persist();
+        this.publish();
+        this.emitTerminalSettled(snapshot(task));
+        return;
+      }
+      task.attempts += 1;
+      if (task.attempts >= this.maxNotifyAttempts) {
+        data.notificationAbandoned = true;
+        this.persist();
+        this.publish();
+        this.emitTerminalSettled(snapshot(task));
+      } else {
+        this.scheduleRetryIfNeeded();
+      }
+    } finally {
+      this.scheduleRetryIfNeeded();
+    }
   }
 
   flushPendingNotifications() {
-    for (const task of this.tasks.values()) void this.notify(task);
+    for (const task of this.tasks.values()) {
+      if (this.canNotify(task)) void this.notify(task);
+    }
   }
 
   subscribe(listener: (tasks: BgTaskSnapshot[]) => void) {
@@ -402,7 +507,7 @@ export class BackgroundTaskManager {
       pid: null, runnerPid: null, timeoutSeconds,
       exitCode: null, signal: null, startedAt: new Date(started).toISOString(),
       endedAt: null, durationMs: 0, logPath, notifyOnCompletion,
-      notificationDelivered: false, reattached: false, note: null,
+      notificationDelivered: false, notificationAbandoned: false, reattached: false, note: null,
     };
     const task = { data, started, attempts: 0, onTerminal: input.onTerminal };
     writeFileSync(logPath, "", { flag: "wx", mode: 0o600 });
@@ -502,7 +607,14 @@ export class BackgroundTaskManager {
   dismiss({ taskId, agentId }: { taskId?: string; agentId?: string }) {
     const removed = new Set<string>();
     for (const [id, { data }] of this.tasks) {
-      if (data.status === "running" || (taskId && id !== taskId) || (agentId && data.agentId !== agentId)) continue;
+      if (
+        data.status === "running" ||
+        needsNotificationDelivery(data) ||
+        (taskId && id !== taskId) ||
+        (agentId && data.agentId !== agentId)
+      ) {
+        continue;
+      }
       removed.add(id);
     }
     if (removed.size) {
@@ -515,6 +627,10 @@ export class BackgroundTaskManager {
   dispose({ terminateRunning = false } = {}) {
     this.disposed = true;
     this.stopWatching?.();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
     for (const task of this.tasks.values()) {
       clearTimeout(task.escalation);
       if (terminateRunning && task.data.status === "running") forceStop(task.data);
