@@ -24,7 +24,7 @@ function sanitizeLabel(raw: string, fallbackId: string): string {
  *   with `countsAsRunning: true`, `wakesAgent: notifyOnCompletion && waitMode === "background"`,
  *   and `onStop` wired to `manager.killJob(jobId)`.
  * - Terminal jobs still present in `pendingNotifications` stay published with `wakesAgent: true`
- *   until `paseo.agents.ref(agentId).send(...)` finishes enqueuing the wake-up prompt (or drops
+ *   until `paseo.agents.ref(agentId).notify(...)` finishes enqueuing the wake-up prompt (or drops
  *   the notification), so Paseo's AttentionGate observes the queued turn before `wakesAgent` drops.
  */
 export function bindRemoteExecActivities(

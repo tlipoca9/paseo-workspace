@@ -396,7 +396,6 @@
   overflow-wrap: anywhere;
   max-height: 140px;
   overflow-y: auto;
-  overscroll-behavior: contain;
   line-height: 1.45;
   padding: 6px 8px;
 }
@@ -658,12 +657,23 @@
 .re-detail-card {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 10px;
   padding: 14px 16px;
   border-radius: var(--paseo-radius-panel);
   background: var(--paseo-surface-1);
   border: 1px solid var(--paseo-border);
   box-shadow: var(--paseo-shadow-sm), inset 0 1px var(--paseo-top-edge);
+}
+.re-detail-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
+.re-detail-table-wrap .re-table th {
+  position: static;
 }
 .re-detail-card-head {
   display: flex;
@@ -862,9 +872,11 @@
 @media (max-width: 720px) {
   .re-header { padding: 10px 14px; }
   .re-body { overflow-y: auto; overscroll-behavior: contain; }
-  .re-hosts-pane { flex: 0 0 auto; min-height: auto; overflow-y: visible; padding: 12px 14px; }
+  .re-hosts-pane { flex: 0 0 auto; min-height: auto; overflow-y: visible; overscroll-behavior: auto; padding: 12px 14px; }
   .re-splitter { display: none; }
   .re-jobs-panel { height: auto; min-height: 0; overflow: visible; }
+  .re-jobs-panel .re-table-scroll { overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; overscroll-behavior-y: auto; }
+  .re-jobs-panel .re-table th { position: static; }
   .re-jobs-toolbar { padding: 10px 14px; }
   .re-host-grid { grid-template-columns: 1fr; }
 }

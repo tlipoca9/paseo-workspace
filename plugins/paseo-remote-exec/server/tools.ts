@@ -1,16 +1,207 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isTerminalJobStatus, safeEnvMapSchema } from "../shared/contracts.ts";
+import {
+  isTerminalJobStatus,
+  safeEnvMapSchema,
+  type HostInventoryEntry,
+  type RemoteJobSnapshot,
+  type ToolchainInfo,
+} from "../shared/contracts.ts";
 import {
   createGitBranchSnapshot,
   createGitPatchSnapshot,
   GitSyncError,
   isInsideGitWorkTree,
 } from "./git-sync.ts";
-import type { NotificationPaseoApi, RemoteExecManager } from "./manager.ts";
+import {
+  formatBytesCompact,
+  formatCommandPreview,
+  formatDurationCompact,
+  type NotificationPaseoApi,
+  type RemoteExecManager,
+} from "./manager.ts";
 
 export interface CreateRemoteExecToolsOptions {
   manager: RemoteExecManager;
+}
+
+const DEFAULT_LOGS_MAX_BYTES = 16_384;
+
+function formatError(code: string, message: string): string {
+  return `Error [${code}]: ${message}`;
+}
+
+function formatGb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0.0";
+  return (bytes / (1024 ** 3)).toFixed(1);
+}
+
+function shortToolchainVersion(tc: ToolchainInfo): string {
+  const m = /(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+)?)/.exec(tc.version);
+  if (m?.[1]) return `${tc.name} ${m[1]}`;
+  const compact = tc.version.replace(/\s+/g, " ").trim();
+  return compact ? `${tc.name} ${compact.slice(0, 20)}` : tc.name;
+}
+
+function formatJobDuration(job: {
+  startedAt: string | null;
+  finishedAt?: string | null;
+  enqueuedAt: string;
+}): string {
+  const start = Date.parse(job.startedAt ?? job.enqueuedAt);
+  const end = job.finishedAt ? Date.parse(job.finishedAt) : Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "0s";
+  return formatDurationCompact(Math.max(0, end - start));
+}
+
+function formatSyncTarget(job: {
+  syncMode: string;
+  repoName: string | null;
+  cwd: string | null;
+}): string {
+  if (job.repoName) return `${job.syncMode} (${job.repoName})`;
+  if (job.cwd) return `${job.syncMode} (${job.cwd})`;
+  return job.syncMode;
+}
+
+function formatHostsCompact(hosts: HostInventoryEntry[], hint?: string): string {
+  if (hosts.length === 0) {
+    return hint ?? "No SSH hosts configured.";
+  }
+
+  let onlineCount = 0;
+  let usedSlots = 0;
+  let totalSlots = 0;
+  let queuedSlots = 0;
+  let totalCpus = 0;
+  let totalMemBytes = 0;
+  for (const h of hosts) {
+    if (h.status === "online") onlineCount += 1;
+    usedSlots += h.capacity.runningCount;
+    totalSlots += h.capacity.maxConcurrency;
+    queuedSlots += h.capacity.queuedCount;
+    if (h.machine) {
+      totalCpus += h.machine.cpus;
+      totalMemBytes += h.machine.memoryTotalBytes;
+    }
+  }
+
+  const lines: string[] = [
+    `Remote Hosts (${onlineCount}/${hosts.length} online | slots ${usedSlots}/${totalSlots} running, ${queuedSlots} queued | ${totalCpus} vCPU | ${formatGb(totalMemBytes)} GB RAM)`,
+  ];
+
+  for (const h of hosts) {
+    if (h.status !== "online") {
+      lines.push(`- ${h.name} (${h.sshTarget}) | ${h.status} | ${h.error ?? "unreachable"}`);
+      continue;
+    }
+    const m = h.machine;
+    const slotText = `${h.capacity.runningCount}/${h.capacity.maxConcurrency} slots${
+      h.capacity.queuedCount > 0 ? ` (+${h.capacity.queuedCount} queued)` : ""
+    }`;
+    const hwText = m
+      ? `${m.cpus}c ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)}GB free | load ${m.loadAvg[0].toFixed(1)}${
+          m.diskFreeBytes !== null ? ` | disk ${formatGb(m.diskFreeBytes)}GB` : ""
+        }`
+      : "metrics n/a";
+    const shownTc = h.toolchains.slice(0, 6).map(shortToolchainVersion);
+    const extraTc = h.toolchains.length > 6 ? ` (+${h.toolchains.length - 6})` : "";
+    const tcText = shownTc.length > 0 ? `${shownTc.join(", ")}${extraTc}` : "no toolchains";
+    lines.push(`- ${h.name} | online | ${slotText} | ${hwText} | ${tcText}`);
+
+    if (h.activeJobs.length > 0) {
+      const activeParts = h.activeJobs.map((j) => {
+        const target = j.repoName ?? j.cwd ?? j.syncMode;
+        const slot = j.slotId !== null ? `/slot-${j.slotId}` : "";
+        const owner = j.owner.agentTitle ? ` by ${j.owner.agentTitle}` : "";
+        return `${j.jobId} "${j.name}" (${j.status}, ${formatJobDuration(j)}, ${target}${slot}${owner})`;
+      });
+      lines.push(`  active: ${activeParts.join("; ")}`);
+    }
+    if (h.quarantinedResources.length > 0) {
+      const qParts = h.quarantinedResources.map(
+        (q) => `${q.resourceKey}${q.slotId !== null ? `#${q.slotId}` : ""} (${q.reason})`,
+      );
+      lines.push(`  quarantined: ${qParts.join("; ")}`);
+    }
+  }
+
+  lines.push(
+    'Tip: omit `host` in remote_run to auto-pick an idle online host (optionally with requireToolchains), or pass host="<name>" / verbose=true here for full details.',
+  );
+  return lines.join("\n");
+}
+
+function formatHostsVerbose(hosts: HostInventoryEntry[], hint?: string): string {
+  if (hosts.length === 0) {
+    return hint ?? "No SSH hosts configured.";
+  }
+  const sections: string[] = [];
+  for (const h of hosts) {
+    const lines: string[] = [
+      `## ${h.name} (${h.sshTarget}) — ${h.status} (probed ${h.probedAt})`,
+      `capacity: ${h.capacity.runningCount}/${h.capacity.maxConcurrency} running, ${h.capacity.queuedCount} queued, repoMax=${h.capacity.maxRepoConcurrency}`,
+    ];
+    if (h.error) lines.push(`error: ${h.error}`);
+    if (h.machine) {
+      const m = h.machine;
+      lines.push(
+        `machine: ${m.hostname} (${m.platform}/${m.arch}) | ${m.cpus} vCPU | RAM ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)} GB free | load ${m.loadAvg.map((x) => x.toFixed(2)).join("/")} | disk ${m.diskFreeBytes !== null ? `${formatGb(m.diskFreeBytes)} GB free` : "n/a"}`,
+      );
+    }
+    if (h.toolchains.length > 0) {
+      lines.push(`toolchains (${h.toolchains.length}):`);
+      for (const tc of h.toolchains) {
+        lines.push(`  - ${tc.name}: ${tc.path} — ${tc.version}`);
+      }
+    }
+    if (h.activeJobs.length > 0) {
+      lines.push(`active jobs (${h.activeJobs.length}):`);
+      for (const j of h.activeJobs) {
+        lines.push(
+          `  - ${j.jobId} | ${j.status} | ${formatJobDuration(j)} | ${formatSyncTarget(j)}${j.slotId !== null ? ` slot-${j.slotId}` : ""} | ${j.name} — ${formatCommandPreview(j.command, 80)}`,
+        );
+      }
+    }
+    if (h.quarantinedResources.length > 0) {
+      lines.push(`quarantined (${h.quarantinedResources.length}):`);
+      for (const q of h.quarantinedResources) {
+        lines.push(
+          `  - ${q.resourceKey}${q.slotId !== null ? `#${q.slotId}` : ""} (job ${q.jobId}, since ${q.quarantinedAt}): ${q.reason}`,
+        );
+      }
+    }
+    sections.push(lines.join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+function formatJobStatusText(job: RemoteJobSnapshot): string {
+  const details: string[] = [];
+  if (job.exitCode !== null) details.push(`exit ${job.exitCode}`);
+  if (job.slotId !== null) details.push(`slot ${job.slotId}`);
+  if (job.queuePosition !== null) details.push(`queue #${job.queuePosition}`);
+  details.push(formatJobDuration(job));
+  details.push(`log ${formatBytesCompact(job.logBytes)}${job.logTruncated ? " capped" : ""}`);
+
+  const lines = [
+    `[${job.jobId}] ${job.hostName} · ${job.name} — ${job.status} (${details.join(", ")})`,
+    `sync: ${formatSyncTarget(job)} | notify: ${job.notifyOnCompletion ? "on" : "off"}${job.owner.agentTitle ? ` | owner: ${job.owner.agentTitle}` : ""}`,
+    `cmd: ${formatCommandPreview(job.command, 120)}`,
+  ];
+  if (job.error) lines.push(`error: ${job.error}`);
+  return lines.join("\n");
+}
+
+function formatJobOneLine(job: RemoteJobSnapshot): string {
+  const statusPart =
+    job.exitCode !== null ? `${job.status} (exit ${job.exitCode})` : job.status;
+  const target = job.repoName ?? job.cwd ?? job.syncMode;
+  const extra =
+    job.status === "queued" && job.queuePosition !== null
+      ? `q#${job.queuePosition}`
+      : formatJobDuration(job);
+  return `- ${job.jobId} | ${job.hostName} | ${statusPart} | ${extra} | ${formatBytesCompact(job.logBytes)} | ${target} | ${job.name} — ${formatCommandPreview(job.command, 72)}`;
 }
 
 export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
@@ -19,12 +210,21 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
   const remoteHostsTool = defineAgentTool({
     name: "remote_hosts",
     description:
-      "Inspect configured remote SSH hosts: live connectivity, hardware (arch, CPUs, memory, load, free disk), installed toolchains and versions (go, golangci-lint, git, node, etc.), concurrency capacity, active/queued jobs and occupying agents, and quarantined resources.",
+      "Inspect configured remote SSH hosts: connectivity, capacity, hardware metrics, toolchains, active jobs, and quarantined resources. Returns a compact fleet summary by default; pass host or verbose=true for full toolchain paths and details.",
     input: z.object({
       refresh: z
         .boolean()
         .optional()
         .describe("Bypass the 5-minute probe cache and re-probe SSH hosts immediately."),
+      host: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional host name or sshTarget to inspect in full detail."),
+      verbose: z
+        .boolean()
+        .optional()
+        .describe("Return full machine metrics, toolchain paths, and version strings for all hosts."),
     }),
     execute: async (input, ctx) => {
       manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
@@ -32,19 +232,37 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
       if (!res.ok) {
         return {
           isError: true,
-          text: JSON.stringify({ error: res.code, message: res.message }, null, 2),
+          text: formatError(res.code, res.message),
         };
       }
+
+      if (input.host) {
+        const matched = res.hosts.filter(
+          (h) => h.name === input.host || h.sshTarget === input.host,
+        );
+        if (matched.length === 0) {
+          const names = res.hosts.map((h) => h.name).join(", ");
+          return {
+            isError: true,
+            text: formatError(
+              "host_not_found",
+              names
+                ? `Unknown host "${input.host}". Configured hosts: ${names}`
+                : `Unknown host "${input.host}". No SSH hosts are configured.`,
+            ),
+          };
+        }
+        return {
+          isError: false,
+          text: formatHostsVerbose(matched, res.hint),
+        };
+      }
+
       return {
         isError: false,
-        text: JSON.stringify(
-          {
-            hosts: res.hosts,
-            ...(res.hint ? { hint: res.hint } : {}),
-          },
-          null,
-          2,
-        ),
+        text: input.verbose
+          ? formatHostsVerbose(res.hosts, res.hint)
+          : formatHostsCompact(res.hosts, res.hint),
       };
     },
   });
@@ -52,9 +270,18 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
   const remoteRunTool = defineAgentTool({
     name: "remote_run",
     description:
-      "Run a shell command on an authorized remote SSH host with optional zero-push Git working-tree sync (git-patch), branch checkout, or raw remote directory execution, subject to per-host and per-repo concurrency queuing.",
+      "Run a shell command on a remote SSH host with optional zero-push Git sync (git-patch), branch checkout, or raw remote cwd. Omit host or pass 'auto' to auto-select the best available online host. When a job continues in the background with notifyOnCompletion=true (default), do NOT poll remote_job in a loop — you will be notified automatically when it finishes.",
     input: z.object({
-      host: z.string().min(1).describe("Configured remote host name (or unique sshTarget)."),
+      host: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Configured remote host name (or unique sshTarget). Omit or pass 'auto' to auto-select the best idle online host."),
+      requireToolchains: z
+        .array(z.string().min(1).max(32))
+        .max(16)
+        .optional()
+        .describe("Required toolchain names when auto-selecting a host (e.g. ['go', 'golangci-lint'])."),
       command: z.string().min(1).describe("Shell command to execute on the remote host."),
       name: z.string().min(1).max(120).optional().describe("Short label for this job."),
       sync: z
@@ -117,11 +344,10 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         } else {
           return {
             isError: true,
-            text: JSON.stringify({
-              error: "sync_required",
-              message:
-                "Current directory is not inside a Git repository. Specify sync='branch' (with repoUrl) or sync='none' (with absolute remote cwd).",
-            }),
+            text: formatError(
+              "sync_required",
+              "Current directory is not inside a Git repository. Specify sync='branch' (with repoUrl) or sync='none' (with absolute remote cwd).",
+            ),
           };
         }
       }
@@ -153,10 +379,10 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
           if (!localCwd) {
             return {
               isError: true,
-              text: JSON.stringify({
-                error: "invalid_input",
-                message: "sync='git-patch' requires a local Git repository working directory",
-              }),
+              text: formatError(
+                "invalid_input",
+                "sync='git-patch' requires a local Git repository working directory",
+              ),
             };
           }
           const snap = await createGitPatchSnapshot(localCwd);
@@ -189,10 +415,10 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
           if (!input.cwd) {
             return {
               isError: true,
-              text: JSON.stringify({
-                error: "invalid_input",
-                message: "sync='none' requires an explicit absolute remote cwd",
-              }),
+              text: formatError(
+                "invalid_input",
+                "sync='none' requires an explicit absolute remote cwd",
+              ),
             };
           }
           syncSpec = { mode: "none", cwd: input.cwd };
@@ -201,21 +427,22 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         if (err instanceof GitSyncError) {
           return {
             isError: true,
-            text: JSON.stringify({ error: err.code, message: err.message }),
+            text: formatError(err.code, err.message),
           };
         }
         return {
           isError: true,
-          text: JSON.stringify({
-            error: "git_sync_failed",
-            message: err instanceof Error ? err.message : String(err),
-          }),
+          text: formatError(
+            "git_sync_failed",
+            err instanceof Error ? err.message : String(err),
+          ),
         };
       }
 
-      const jobName = input.name ?? input.command.slice(0, 80);
+      const jobName = input.name ?? formatCommandPreview(input.command, 80);
       const submitRes = await manager.submitJob({
         host: input.host,
+        requireToolchains: input.requireToolchains,
         name: jobName,
         command: input.command,
         sync: syncSpec,
@@ -233,7 +460,7 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
       if (!submitRes.ok) {
         return {
           isError: true,
-          text: JSON.stringify({ error: submitRes.code, message: submitRes.message }),
+          text: formatError(submitRes.code, submitRes.message),
         };
       }
 
@@ -255,25 +482,26 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
           const logsRes = await manager.getJobLogs({
             jobId: finalJob.jobId,
             tail: true,
-            maxBytes: 16_384,
+            maxBytes: DEFAULT_LOGS_MAX_BYTES,
           });
           if (notifyOnCompletion) {
             await manager.claimSynchronously(finalJob.jobId);
           }
           handled = true;
+          const exitPart = finalJob.exitCode !== null ? `exit ${finalJob.exitCode}, ` : "";
+          const headerLines = [
+            `[${finalJob.jobId}] ${host.name} · ${finalJob.name} — ${finalJob.status} (${exitPart}${formatJobDuration(finalJob)}, log ${formatBytesCompact(finalJob.logBytes)})`,
+            `sync: ${formatSyncTarget(finalJob)} | cmd: ${formatCommandPreview(finalJob.command, 100)}`,
+          ];
+          if (finalJob.error) headerLines.push(`error: ${finalJob.error}`);
+          const body = logsRes.ok && logsRes.content ? logsRes.content.trimEnd() : "(no output)";
+          const truncLine =
+            logsRes.ok && logsRes.truncated
+              ? `\n[output truncated: showing tail of ${formatBytesCompact(logsRes.totalBytes)} — use remote_job({ action: "logs", jobId: "${finalJob.jobId}", tail: true })]`
+              : "";
           return {
             isError: finalJob.status !== "succeeded",
-            text: JSON.stringify(
-              {
-                host: host.name,
-                sshTarget: host.sshTarget,
-                job: finalJob,
-                output: logsRes.ok ? logsRes.content : "",
-                outputTruncated: logsRes.ok ? logsRes.truncated : false,
-              },
-              null,
-              2,
-            ),
+            text: `${headerLines.join("\n")}\n\n${body}${truncLine}`,
           };
         }
 
@@ -281,18 +509,22 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
           await manager.promoteToBackground(finalJob.jobId);
         }
         handled = true;
+        const pos =
+          finalJob.status === "queued" && finalJob.queuePosition !== null
+            ? `queue #${finalJob.queuePosition}`
+            : finalJob.slotId !== null
+              ? `slot ${finalJob.slotId}`
+              : finalJob.status;
+        const guidance = notifyOnCompletion
+          ? "Running in background. Do NOT poll remote_job in a loop; you will be notified automatically when it finishes. End your turn or continue unrelated work."
+          : `Running in background (notifyOnCompletion=false; no automatic completion notification will be sent). Check later with remote_job({ action: "status", jobId: "${finalJob.jobId}" }).`;
         return {
           isError: false,
-          text: JSON.stringify(
-            {
-              host: host.name,
-              sshTarget: host.sshTarget,
-              job: finalJob,
-              notifyOnCompletion,
-            },
-            null,
-            2,
-          ),
+          text: [
+            `[${finalJob.jobId}] ${host.name} · ${finalJob.name} — ${finalJob.status} (${pos}, sync: ${formatSyncTarget(finalJob)})`,
+            `cmd: ${formatCommandPreview(finalJob.command, 120)}`,
+            guidance,
+          ].join("\n"),
         };
       } finally {
         if (notifyOnCompletion && !handled) {
@@ -305,24 +537,52 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
   const remoteJobTool = defineAgentTool({
     name: "remote_job",
     description:
-      "Inspect, read bounded logs, kill, list, or clear quarantined slots for remote SSH jobs.",
+      "Inspect, read bounded logs (default tail 16 KB, optional substring pattern filter), kill, list, or clear quarantine for remote SSH jobs. Supports unambiguous jobId prefixes. Avoid polling in a loop while waiting for notifyOnCompletion=true jobs.",
     input: z.object({
       action: z.enum(["status", "logs", "kill", "list", "clear-quarantine"]),
-      jobId: z.string().min(1).optional().describe("Job ID (required for status, logs, kill)."),
+      jobId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Job ID or unambiguous prefix (required for status, logs, kill)."),
       host: z
         .string()
         .min(1)
         .optional()
         .describe("Optional host name filter (used with list and clear-quarantine)."),
-      offset: z.number().int().min(0).optional().describe("Byte offset for logs."),
+      offset: z.number().int().min(0).optional().describe("Byte offset for logs (disables default tail)."),
       maxBytes: z
         .number()
         .int()
         .min(1)
         .max(262_144)
         .optional()
-        .describe("Maximum log bytes to return (default 65536)."),
-      tail: z.boolean().optional().describe("Read from the end of the log."),
+        .describe("Maximum log bytes to read/return (default 16384, max 262144)."),
+      tail: z
+        .boolean()
+        .optional()
+        .describe("Read from the end of the log (default true when offset is omitted; false when offset is provided)."),
+      pattern: z
+        .string()
+        .min(1)
+        .max(256)
+        .optional()
+        .describe("Case-insensitive substring filter for action='logs' over the read byte window."),
+      scope: z
+        .enum(["mine", "all"])
+        .optional()
+        .describe("For action='list': 'mine' (default, this agent's jobs) or 'all' (fleet-wide)."),
+      activeOnly: z
+        .boolean()
+        .optional()
+        .describe("For action='list': show only queued/syncing/running jobs (default false)."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe("For action='list': max history jobs to return (default 10, max 50)."),
       force: z
         .boolean()
         .optional()
@@ -332,11 +592,43 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
       manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
 
       if (input.action === "list") {
-        const list = await manager.listJobs({ hostName: input.host });
-        return {
-          isError: false,
-          text: JSON.stringify(list, null, 2),
-        };
+        const scope = input.scope ?? "mine";
+        const limit = input.limit ?? 10;
+        const list = await manager.listJobs({
+          hostName: input.host,
+          agentId: ctx.agent.id,
+          scope,
+          activeOnly: input.activeOnly === true,
+          limit,
+        });
+        const lines: string[] = [
+          `Remote Jobs (scope=${scope}${input.host ? `, host=${input.host}` : ""} | active: ${list.active.length}, history: ${list.history.length}/${list.totalHistory}, quarantined: ${list.quarantined.length})`,
+        ];
+        if (list.active.length > 0) {
+          lines.push("Active:");
+          for (const j of list.active) lines.push(formatJobOneLine(j));
+        }
+        if (!input.activeOnly && list.history.length > 0) {
+          lines.push("History:");
+          for (const j of list.history) lines.push(formatJobOneLine(j));
+        }
+        if (list.active.length === 0 && (input.activeOnly || list.history.length === 0)) {
+          lines.push("(no matching jobs)");
+        }
+        if (list.quarantined.length > 0) {
+          lines.push("Quarantined:");
+          for (const q of list.quarantined) {
+            lines.push(
+              `- ${q.hostName} ${q.resourceKey}${q.slotId !== null ? `#${q.slotId}` : ""} (job ${q.jobId}): ${q.reason}`,
+            );
+          }
+        }
+        if (scope === "mine" && list.otherAgentsActiveCount > 0) {
+          lines.push(
+            `(Other agents currently have ${list.otherAgentsActiveCount} active job(s); pass scope="all" to view fleet-wide.)`,
+          );
+        }
+        return { isError: false, text: lines.join("\n") };
       }
 
       if (input.action === "clear-quarantine") {
@@ -347,60 +639,63 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         if (!res.ok) {
           return {
             isError: true,
-            text: JSON.stringify({ error: res.code, message: res.message }),
+            text: formatError(res.code, res.message),
           };
         }
-        return {
-          isError: false,
-          text: JSON.stringify(res, null, 2),
-        };
+        const lines = [
+          `Cleared ${res.cleared} quarantined resource(s), ${res.remaining} remaining.`,
+          ...res.details.map((d) => `- ${d.hostName} ${d.jobId}: ${d.outcome}`),
+        ];
+        return { isError: false, text: lines.join("\n") };
       }
 
       if (!input.jobId) {
         return {
           isError: true,
-          text: JSON.stringify({
-            error: "invalid_input",
-            message: `action='${input.action}' requires jobId`,
-          }),
+          text: formatError("invalid_input", `action='${input.action}' requires jobId`),
         };
       }
 
       if (input.action === "status") {
         const res = await manager.getJobStatus(input.jobId);
         if (!res.ok) {
-          return {
-            isError: true,
-            text: JSON.stringify({ error: res.code, message: res.message }),
-          };
+          return { isError: true, text: formatError(res.code, res.message) };
         }
-        return { isError: false, text: JSON.stringify(res.job, null, 2) };
+        return { isError: false, text: formatJobStatusText(res.job) };
       }
 
       if (input.action === "logs") {
+        const tail = input.tail ?? (input.offset === undefined);
+        const maxBytes = input.maxBytes ?? DEFAULT_LOGS_MAX_BYTES;
         const res = await manager.getJobLogs({
           jobId: input.jobId,
           offset: input.offset,
-          maxBytes: input.maxBytes,
-          tail: input.tail,
+          maxBytes,
+          tail,
+          pattern: input.pattern,
         });
         if (!res.ok) {
-          return {
-            isError: true,
-            text: JSON.stringify({ error: res.code, message: res.message }),
-          };
+          return { isError: true, text: formatError(res.code, res.message) };
         }
-        return { isError: false, text: JSON.stringify(res, null, 2) };
+        const readWindowBytes = res.windowBytes ?? 0;
+        const endByte = res.offset + readWindowBytes;
+        const header =
+          input.pattern !== undefined
+            ? `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, pattern="${input.pattern}": ${res.matchedLines ?? 0} match(es) in ${res.scannedLines ?? 0} lines / ${formatBytesCompact(readWindowBytes)} window, bytes ${res.offset}..${endByte} of ${res.totalBytes}${res.truncated ? ", truncated" : ""})`
+            : `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, bytes ${res.offset}..${endByte} of ${res.totalBytes}${tail ? ", tail" : ""}${res.truncated ? ", truncated" : ""})`;
+        const body = res.content
+          ? res.content.trimEnd()
+          : input.pattern !== undefined
+            ? "(no matching lines in window)"
+            : "(empty log)";
+        return { isError: false, text: `${header}\n\n${body}` };
       }
 
       const res = await manager.killJob(input.jobId);
       if (!res.ok) {
-        return {
-          isError: true,
-          text: JSON.stringify({ error: res.code, message: res.message }),
-        };
+        return { isError: true, text: formatError(res.code, res.message) };
       }
-      return { isError: false, text: JSON.stringify(res.job, null, 2) };
+      return { isError: false, text: formatJobStatusText(res.job) };
     },
   });
 

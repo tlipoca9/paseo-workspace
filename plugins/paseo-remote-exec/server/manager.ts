@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { createWriteStream, unlinkSync, type WriteStream } from "node:fs";
+import { createWriteStream, readFileSync, unlinkSync, type WriteStream } from "node:fs";
 import {
   mkdir,
   open,
@@ -94,7 +94,72 @@ import {
 } from "./ssh-transport.ts";
 import { buildUstarTar, type TarEntryInput } from "./tar.ts";
 
-export type NotificationPaseoApi = Pick<PluginServerPaseoApi, "agents">;
+export interface NotificationPaseoAgentRef {
+  send(
+    text: string,
+    options?: { messageId?: string; activeTurnBehavior?: "steer" | "queue" | "interrupt" },
+  ): Promise<unknown>;
+  notify?(
+    text: string,
+    options?: {
+      label?: string;
+      source?: string;
+      messageId?: string;
+      activeTurnBehavior?: "steer" | "queue";
+    },
+  ): Promise<unknown>;
+}
+
+export interface NotificationPaseoApi {
+  agents: {
+    ref(agentId: string): NotificationPaseoAgentRef;
+  };
+}
+
+export function formatRemoteNotificationLabel(hostName: string, jobName: string): string {
+  const cleanHost = hostName
+    .replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const cleanName = jobName
+    .replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const combined = cleanName ? `${cleanHost} · ${cleanName}` : cleanHost || "remote-exec";
+  return combined.slice(0, 120);
+}
+
+export function formatCommandPreview(command: string, maxLen = 100): string {
+  const rawLines = command.split(/\r?\n/).map((line) => line.trim());
+  const nonEmpty = rawLines.filter((line) => line.length > 0);
+  const first = nonEmpty[0] ?? command.trim();
+  const extraLines = Math.max(0, nonEmpty.length - 1);
+  const suffix = extraLines > 0 ? ` (+${extraLines} lines)` : "";
+  const bodyMax = Math.max(16, maxLen - suffix.length);
+  const body = first.length > bodyMax ? `${first.slice(0, bodyMax - 1)}…` : first;
+  return `${body}${suffix}`;
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+export function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0s";
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1_000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.floor(totalSec % 60);
+  if (mins < 60) return `${mins}m${String(remSec).padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h${String(remMins).padStart(2, "0")}m`;
+}
 
 export interface RemoteExecActivityEntry {
   readonly id: string;
@@ -137,6 +202,7 @@ interface PersistedJob {
   jobId: string;
   hostName: string;
   sshTarget: string;
+  hostFingerprint: string | null;
   remoteCacheDir: string;
   name: string;
   command: string;
@@ -170,6 +236,8 @@ interface PendingNotification {
   agentId: string;
   messageId: string;
   prompt: string;
+  delivery: "legacy-queue" | "notification";
+  label?: string;
   attempts: number;
   createdAt: string;
 }
@@ -186,6 +254,7 @@ const persistedJobSchema: z.ZodType<PersistedJob> = z.object({
   jobId: z.string(),
   hostName: z.string(),
   sshTarget: z.string(),
+  hostFingerprint: z.string().nullable().optional().default(null),
   remoteCacheDir: z.string(),
   name: z.string(),
   command: z.string(),
@@ -262,6 +331,8 @@ const persistedStateV2Schema: z.ZodType<PersistedStateV2> = z.object({
       agentId: z.string(),
       messageId: z.string(),
       prompt: z.string(),
+      delivery: z.enum(["legacy-queue", "notification"]).optional().default("legacy-queue"),
+      label: z.string().min(1).max(120).optional(),
       attempts: z.number().int().nonnegative(),
       createdAt: z.string(),
     }),
@@ -287,7 +358,8 @@ interface DispatchPlan {
 }
 
 export interface SubmitJobInput {
-  host: string;
+  host?: string;
+  requireToolchains?: string[];
   name: string;
   command: string;
   sync: JobSyncSpec;
@@ -332,11 +404,58 @@ function isDeliveryUncertainReceiptError(err: unknown): boolean {
   );
 }
 
-function isShutdownTransportError(err: unknown): boolean {
+function isNotifyUnsupportedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /disposed|daemon.*shutting down|connection closed|socket closed|EPIPE|ECONNRESET|transport closed/i.test(
-    msg,
-  );
+  const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+  return code === "notify_unsupported" || /Update the Paseo host to send agent notifications/i.test(msg);
+}
+
+/**
+ * Truncate `text` cleanly on a UTF-8 codepoint boundary so `Buffer.byteLength(out, "utf8") <= maxBytes`.
+ */
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  // Walk back past any trailing UTF-8 continuation bytes (10xxxxxx) to the start of the split codepoint
+  if (end < buf.byteLength && (buf[end]! & 0xc0) === 0x80) {
+    while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    // Step before the leading byte of the incomplete multi-byte character
+    if (end > 0) end -= 1;
+  }
+  return end > 0 ? buf.subarray(0, end).toString("utf8") : "";
+}
+
+/**
+ * Truncate `text` from the end cleanly on a UTF-8 codepoint boundary so
+ * `Buffer.byteLength(out, "utf8") <= maxBytes`.
+ */
+function truncateUtf8BytesFromEnd(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let start = buf.byteLength - maxBytes;
+  while (start < buf.byteLength && (buf[start]! & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return start < buf.byteLength ? buf.subarray(start).toString("utf8") : "";
+}
+
+/**
+ * Decode a tail slice starting at `readOffset > 0` without turning a split leading multi-byte
+ * UTF-8 sequence into 3-byte U+FFFD replacement characters.
+ */
+function decodeTailUtf8Slice(buf: Buffer, readOffset: number): string {
+  let start = 0;
+  if (readOffset > 0) {
+    while (start < buf.byteLength && start < 3 && (buf[start]! & 0xc0) === 0x80) {
+      start += 1;
+    }
+  }
+  return buf.subarray(start).toString("utf8");
 }
 
 function escapeXmlAttr(value: string): string {
@@ -406,6 +525,8 @@ export class RemoteExecManager {
   private settingsHealthy = false;
   private settingsError: string | null = "Settings not yet loaded";
   private runnerAvailable = false;
+  private initialized = false;
+  private warnedNotifyUnsupported = false;
   private accepting = true;
   private disposed = false;
   private settingsUnsub: (() => void) | null = null;
@@ -458,6 +579,23 @@ export class RemoteExecManager {
     this.driverPollIntervalMs = options.driverPollIntervalMs ?? DRIVER_POLL_INTERVAL_MS;
     this.nodeBinary = options.nodeBinary ?? process.execPath;
     this.lock = new RunnerLock(this.stateDir);
+
+    // Best-effort synchronous read-only seed so server.activities publishes persisted waking jobs
+    // immediately on cold start before daemonReady resolves (cleared if lock.acquire() fails).
+    try {
+      const raw = readFileSync(this.statePath, "utf8");
+      const parsed = persistedStateV2Schema.safeParse(JSON.parse(raw));
+      if (parsed.success) {
+        this.state = parsed.data;
+        for (const job of this.state.activeJobs) {
+          if (job.waitMode === "short_wait") {
+            job.waitMode = "background";
+          }
+        }
+      }
+    } catch {
+      // Missing or unreadable state.json on first run; initialize() handles recovery.
+    }
 
     const readyPromise = options.daemonReady ?? Promise.resolve();
     void readyPromise.then(() => {
@@ -663,16 +801,20 @@ export class RemoteExecManager {
     };
   }
 
-  private async probeHostsBounded(hosts: readonly HostConfig[], refresh: boolean): Promise<Map<string, HostProbeResult>> {
-    const probes = new Map<string, HostProbeResult>();
+  private async probeHostsBounded(
+    hosts: readonly HostConfig[],
+    refresh: boolean,
+  ): Promise<Map<string, { result: HostProbeResult; fingerprint: string }>> {
+    const probes = new Map<string, { result: HostProbeResult; fingerprint: string }>();
     const queue = [...hosts];
     const workerCount = Math.min(4, queue.length);
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (queue.length > 0 && !this.isStopped) {
           const host = queue.shift()!;
+          const fingerprint = this.hostProbeFingerprint(host);
           const res = await this.probeHost(host, refresh);
-          probes.set(host.name, res);
+          probes.set(host.name, { result: res, fingerprint });
         }
       }),
     );
@@ -775,19 +917,43 @@ export class RemoteExecManager {
     };
   }
 
+  private clearUnownedSeedState(): void {
+    this.state = {
+      version: 2,
+      activeJobs: [],
+      historyJobs: [],
+      quarantined: [],
+      pendingNotifications: [],
+    };
+    this.notifyActivityListeners();
+  }
+
   private async initialize(): Promise<void> {
-    if (this.isStopped || !this.accepting) return;
-    await mkdir(this.stateDir, { recursive: true });
-    const acquired = await this.lock.acquire({
-      retryMs: this.lockRetryMs,
-      signal: this.teardownSignal,
-    });
+    if (this.isStopped || !this.accepting) {
+      this.clearUnownedSeedState();
+      return;
+    }
+    let acquired = false;
+    try {
+      await mkdir(this.stateDir, { recursive: true });
+      acquired = await this.lock.acquire({
+        retryMs: this.lockRetryMs,
+        signal: this.teardownSignal,
+      });
+    } catch (err) {
+      this.runnerAvailable = false;
+      this.settingsHealthy = false;
+      this.settingsError = err instanceof Error ? err.message : String(err);
+      this.clearUnownedSeedState();
+      return;
+    }
     if (!acquired || this.isStopped || !this.accepting) {
       this.runnerAvailable = false;
       this.settingsHealthy = false;
       this.settingsError = acquired
         ? "Remote exec manager is shutting down"
         : "State directory is locked by another live process";
+      this.clearUnownedSeedState();
       return;
     }
 
@@ -929,6 +1095,7 @@ export class RemoteExecManager {
     }
     this.ensureDriverPolling();
 
+    this.initialized = true;
     if (this.daemonReadyResolved && this.paseo) {
       void this.flushPendingNotifications();
     }
@@ -1091,22 +1258,32 @@ export class RemoteExecManager {
     });
   }
 
-  private enqueueNotificationLocked(job: PersistedJob, tailSnippet: string): void {
+  private enqueueNotificationLocked(
+    job: PersistedJob,
+    tailSnippet: string,
+    tailTruncated = false,
+  ): void {
     if (!job.notifyOnCompletion || !job.owner.agentId || job.waitMode !== "background") return;
     if (this.state.pendingNotifications.some((n) => n.jobId === job.jobId)) return;
     const messageId = `remote-exec:notify:${job.jobId}`;
-    const prompt = this.buildNotificationPrompt(job, tailSnippet);
+    const prompt = this.buildNotificationPrompt(job, tailSnippet, tailTruncated);
     this.state.pendingNotifications.push({
       jobId: job.jobId,
       agentId: job.owner.agentId,
       messageId,
       prompt,
+      delivery: "notification",
+      label: formatRemoteNotificationLabel(job.hostName, job.name),
       attempts: 0,
       createdAt: new Date(this.now()).toISOString(),
     });
   }
 
-  private buildNotificationPrompt(job: PersistedJob, tailSnippet: string): string {
+  private buildNotificationPrompt(
+    job: PersistedJob,
+    tailSnippet: string,
+    tailTruncated = false,
+  ): string {
     const attrs = [
       `jobId="${escapeXmlAttr(job.jobId)}"`,
       `host="${escapeXmlAttr(job.hostName)}"`,
@@ -1114,19 +1291,33 @@ export class RemoteExecManager {
       ...(job.exitCode !== null ? [`exitCode="${job.exitCode}"`] : []),
       ...(job.error ? [`error="${escapeXmlAttr(job.error)}"`] : []),
     ].join(" ");
+    const startMs = Date.parse(job.startedAt ?? job.enqueuedAt);
+    const endMs = Date.parse(job.finishedAt ?? new Date(this.now()).toISOString());
+    const duration =
+      Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? formatDurationCompact(Math.max(0, endMs - startMs))
+        : "0s";
+    const syncDesc = `${job.sync.mode}${job.repoName ? ` (${job.repoName})` : job.cwd ? ` (${job.cwd})` : ""}`;
     const lines = [
       `<remote-job-notification ${attrs}>`,
       `name: ${job.name}`,
-      `command: ${job.command}`,
-      `sync: ${job.sync.mode}${job.repoName ? ` (${job.repoName})` : job.cwd ? ` (${job.cwd})` : ""}`,
+      `command: ${formatCommandPreview(job.command, 120)}`,
+      `sync: ${syncDesc} | duration: ${duration} | log: ${formatBytesCompact(job.logBytes)}`,
     ];
-    if (tailSnippet.trim()) {
-      lines.push("tail_output:", tailSnippet.trimEnd());
+    const trimmedTail = tailSnippet.trimEnd();
+    if (trimmedTail.trim()) {
+      lines.push("tail_output:", trimmedTail);
     }
-    lines.push(
-      `Inspect full logs with remote_job({ jobId: "${job.jobId}", action: "logs" }).`,
-      "</remote-job-notification>",
-    );
+    const tailBytes = Buffer.byteLength(tailSnippet, "utf8");
+    const isTruncated = job.logTruncated || tailTruncated || job.logBytes > tailBytes;
+    if (isTruncated) {
+      lines.push(
+        `Truncated (${formatBytesCompact(job.logBytes)} total). Inspect with remote_job({ action: "logs", jobId: "${job.jobId}", tail: true }).`,
+      );
+    } else if (job.logBytes > 0) {
+      lines.push(`Inspect full logs with remote_job({ action: "logs", jobId: "${job.jobId}", tail: true }).`);
+    }
+    lines.push("</remote-job-notification>");
     return lines.join("\n");
   }
 
@@ -1140,6 +1331,7 @@ export class RemoteExecManager {
       logTruncated?: boolean;
       quarantineReason?: string;
       tailSnippet?: string;
+      tailTruncated?: boolean;
     },
   ): RemoteJobSnapshot {
     this.pendingJobEnvs.delete(job.jobId);
@@ -1167,7 +1359,7 @@ export class RemoteExecManager {
       }
     }
 
-    this.enqueueNotificationLocked(job, outcome.tailSnippet ?? "");
+    this.enqueueNotificationLocked(job, outcome.tailSnippet ?? "", outcome.tailTruncated ?? false);
 
     const snap = this.toSnapshot(job);
     this.settledSnapshots.set(job.jobId, snap);
@@ -1219,7 +1411,9 @@ export class RemoteExecManager {
    * Pure in-memory + state transitions inside StateMutex; returns DispatchPlan[] to spawn AFTER unlock.
    */
   private drainQueueLocked(): DispatchPlan[] {
-    if (!this.runnerAvailable || !this.accepting || this.isStopped) return [];
+    if (!this.runnerAvailable || !this.accepting || !this.settingsHealthy || this.isStopped) {
+      return [];
+    }
     const plans: DispatchPlan[] = [];
 
     for (const job of [...this.state.activeJobs]) {
@@ -1230,6 +1424,19 @@ export class RemoteExecManager {
         this.finalizeJobLocked(job, {
           status: "failed",
           error: "host_removed_from_settings",
+        });
+        this.cleanupTransientJobFiles(job.jobId);
+        continue;
+      }
+
+      // Fail closed if the host's identity/target/toolchain config changed after admission
+      if (
+        host.sshTarget !== job.sshTarget ||
+        (job.hostFingerprint !== null && this.hostProbeFingerprint(host) !== job.hostFingerprint)
+      ) {
+        this.finalizeJobLocked(job, {
+          status: "failed",
+          error: "host_config_changed_while_queued",
         });
         this.cleanupTransientJobFiles(job.jobId);
         continue;
@@ -2189,7 +2396,8 @@ export class RemoteExecManager {
     },
   ): Promise<void> {
     if (this.isStopped) return;
-    const tailSnippet = await this.readTailLogBestEffort(jobId, 4096);
+    const tailBudget = result.status === "succeeded" ? 1_536 : 4_096;
+    const tailRead = await this.readTailLogBestEffort(jobId, tailBudget);
     this.cleanupTransientJobFiles(jobId);
 
     let hostForFollowup: HostConfig | null = null;
@@ -2215,7 +2423,8 @@ export class RemoteExecManager {
         logBytes: result.logBytes,
         logTruncated: result.logTruncated,
         quarantineReason: result.quarantineReason,
-        tailSnippet,
+        tailSnippet: tailRead.text,
+        tailTruncated: tailRead.truncated,
       });
 
       await this.enforceTerminalLogBudgetLocked();
@@ -2611,7 +2820,8 @@ export class RemoteExecManager {
 
     const inventory = await this.mutex.run(() => {
       return configuredHosts.map((host): HostInventoryEntry => {
-        const probe: HostProbeResult = probes.get(host.name) ?? {
+        const probed = probes.get(host.name);
+        const probe: HostProbeResult = probed?.result ?? {
           status: "offline",
           machine: null,
           toolchains: [],
@@ -2687,25 +2897,21 @@ export class RemoteExecManager {
       }
     }
 
-    const host = this.resolveHost(input.host);
-    if (!host) {
-      const available = this.currentSettings.hosts.map((h) => h.name).join(", ");
-      return {
-        ok: false,
-        code: "host_not_found",
-        message: available
-          ? `Unknown host "${input.host}". Configured hosts: ${available}`
-          : `Unknown host "${input.host}". No SSH hosts are configured in settings.`,
-      };
+    if (input.requireToolchains !== undefined) {
+      if (
+        !Array.isArray(input.requireToolchains) ||
+        input.requireToolchains.length > 16 ||
+        input.requireToolchains.some((t) => typeof t !== "string" || !t.trim() || t.length > 32)
+      ) {
+        return {
+          ok: false,
+          code: "invalid_input",
+          message: "requireToolchains must be an array of at most 16 non-empty toolchain names (<= 32 chars each)",
+        };
+      }
     }
 
-    let cloneUrl: string | null = null;
-    let repoKey: string | null = null;
-    let repoName: string | null = null;
-    let resourceKey: string;
-    let resolvedCwd: string | null = null;
-    let normalizedSync: JobSyncSpec;
-
+    // Validate host-independent sync parameters early before probing or writing temp files.
     if (input.sync.mode === "none") {
       if (!isSafeRemoteCwd(input.sync.cwd)) {
         return {
@@ -2714,9 +2920,6 @@ export class RemoteExecManager {
           message: `sync="none" cwd must be a safe absolute path without '..': ${input.sync.cwd}`,
         };
       }
-      resolvedCwd = normalizeRemoteCwd(input.sync.cwd);
-      resourceKey = `cwd:${resolvedCwd}`;
-      normalizedSync = { mode: "none", cwd: resolvedCwd };
     } else {
       if (input.sync.mode === "branch" && !isSafeGitRefInput(input.sync.ref)) {
         return { ok: false, code: "invalid_input", message: `Invalid git ref: ${input.sync.ref}` };
@@ -2732,8 +2935,35 @@ export class RemoteExecManager {
           message: `Invalid fetchRef: ${input.sync.fetchRef}`,
         };
       }
+    }
+
+    const resolveSyncForHost = (
+      candidate: HostConfig,
+    ):
+      | {
+          ok: true;
+          cloneUrl: string | null;
+          repoKey: string | null;
+          repoName: string | null;
+          resourceKey: string;
+          resolvedCwd: string | null;
+          normalizedSync: JobSyncSpec;
+        }
+      | { ok: false; message: string } => {
+      if (input.sync.mode === "none") {
+        const resolvedCwd = normalizeRemoteCwd(input.sync.cwd);
+        return {
+          ok: true,
+          cloneUrl: null,
+          repoKey: null,
+          repoName: null,
+          resourceKey: `cwd:${resolvedCwd}`,
+          resolvedCwd,
+          normalizedSync: { mode: "none", cwd: resolvedCwd },
+        };
+      }
       const sanitized = sanitizeRemoteUrl(input.sync.remoteUrl);
-      const rewrites = [...(host.gitUrlRewrites ?? []), ...this.currentSettings.gitUrlRewrites];
+      const rewrites = [...(candidate.gitUrlRewrites ?? []), ...this.currentSettings.gitUrlRewrites];
       let rewritten = sanitized;
       for (const rule of rewrites) {
         if (rewritten.startsWith(rule.prefix)) {
@@ -2742,20 +2972,62 @@ export class RemoteExecManager {
         }
       }
       if (!isSafeCloneUrl(rewritten)) {
+        return { ok: false, message: `Rewritten Git remote URL is unsafe: ${rewritten}` };
+      }
+      const repoKey = deriveRepoKey(rewritten, input.sync.objectFormat);
+      return {
+        ok: true,
+        cloneUrl: rewritten,
+        repoKey,
+        repoName: input.sync.repoName,
+        resourceKey: `repo:${repoKey}`,
+        resolvedCwd: null,
+        normalizedSync:
+          input.sync.mode === "git-patch"
+            ? { ...input.sync, remoteUrl: sanitized }
+            : { ...input.sync, remoteUrl: sanitized },
+      };
+    };
+
+    let explicitHost: HostConfig | null = null;
+    let explicitSync: ReturnType<typeof resolveSyncForHost> | null = null;
+    let candidateHosts: HostConfig[] = [];
+    let hostProbes = new Map<string, { result: HostProbeResult; fingerprint: string }>();
+    const requiredToolchains = (input.requireToolchains ?? []).map((t) => t.trim().toLowerCase());
+
+    const resolvedByQuery = input.host !== undefined ? this.resolveHost(input.host) : null;
+    const useAutoSelect = input.host === undefined || (input.host === "auto" && !resolvedByQuery);
+
+    if (!useAutoSelect) {
+      if (!resolvedByQuery) {
+        const available = this.currentSettings.hosts.map((h) => h.name).join(", ");
         return {
           ok: false,
-          code: "invalid_input",
-          message: `Rewritten Git remote URL is unsafe: ${rewritten}`,
+          code: "host_not_found",
+          message: available
+            ? `Unknown host "${input.host}". Configured hosts: ${available}`
+            : `Unknown host "${input.host}". No SSH hosts are configured in settings.`,
         };
       }
-      cloneUrl = rewritten;
-      repoKey = deriveRepoKey(cloneUrl, input.sync.objectFormat);
-      repoName = input.sync.repoName;
-      resourceKey = `repo:${repoKey}`;
-      normalizedSync =
-        input.sync.mode === "git-patch"
-          ? { ...input.sync, remoteUrl: sanitized }
-          : { ...input.sync, remoteUrl: sanitized };
+      const syncCheck = resolveSyncForHost(resolvedByQuery);
+      if (!syncCheck.ok) {
+        return { ok: false, code: "invalid_input", message: syncCheck.message };
+      }
+      explicitHost = resolvedByQuery;
+      explicitSync = syncCheck;
+    } else {
+      candidateHosts = [...this.currentSettings.hosts];
+      if (candidateHosts.length === 0) {
+        return {
+          ok: false,
+          code: "no_eligible_host",
+          message: "No SSH hosts are configured in settings.",
+        };
+      }
+      hostProbes = await this.probeHostsBounded(candidateHosts, false);
+      if (this.isStopped) {
+        return { ok: false, code: "runner_unavailable", message: "Manager is shutting down" };
+      }
     }
 
     const jobId = `rjob_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -2766,11 +3038,11 @@ export class RemoteExecManager {
     // Write local patch payload & detached queued env to disk BEFORE entering StateMutex
     const hasCustomEnv = Boolean(input.env && Object.keys(input.env).length > 0);
     if (
-      (normalizedSync.mode === "git-patch" && normalizedSync.hasPatch && input.patchGz) ||
+      (input.sync.mode === "git-patch" && input.sync.hasPatch && input.patchGz) ||
       (driverMode === "detached" && hasCustomEnv)
     ) {
       await mkdir(this.jobDir(jobId), { recursive: true });
-      if (normalizedSync.mode === "git-patch" && normalizedSync.hasPatch && input.patchGz) {
+      if (input.sync.mode === "git-patch" && input.sync.hasPatch && input.patchGz) {
         await writeFile(this.jobPatchPath(jobId), input.patchGz, { mode: 0o600 });
       }
       if (driverMode === "detached" && hasCustomEnv) {
@@ -2779,11 +3051,18 @@ export class RemoteExecManager {
     }
 
     const outcome = await this.mutex.run(async (): Promise<
-      | { ok: true; job: RemoteJobSnapshot; plans: DispatchPlan[] }
+      | { ok: true; job: RemoteJobSnapshot; host: HostConfig; plans: DispatchPlan[] }
       | { ok: false; code: ManagerErrorCode; message: string }
     > => {
       if (!this.accepting || this.isStopped) {
         return { ok: false, code: "runner_unavailable", message: "Manager is shutting down" };
+      }
+      if (!this.settingsHealthy) {
+        return {
+          ok: false,
+          code: "invalid_settings",
+          message: `Settings are invalid: ${this.settingsError ?? "unknown error"}`,
+        };
       }
 
       const queuedCount = this.state.activeJobs.filter((j) => j.status === "queued").length;
@@ -2795,43 +3074,176 @@ export class RemoteExecManager {
         };
       }
 
-      if (normalizedSync.mode === "none") {
-        const isQ = this.state.quarantined.some(
-          (q) => q.hostName === host.name && q.resourceKey === resourceKey && q.slotId === null,
-        );
-        if (isQ) {
+      let selectedHost: HostConfig;
+      let selectedSync: Extract<ReturnType<typeof resolveSyncForHost>, { ok: true }>;
+
+      if (explicitHost && explicitSync && explicitSync.ok) {
+        selectedHost = explicitHost;
+        selectedSync = explicitSync;
+        if (selectedSync.normalizedSync.mode === "none") {
+          const isQ = this.state.quarantined.some(
+            (q) =>
+              q.hostName === selectedHost.name &&
+              q.resourceKey === selectedSync.resourceKey &&
+              q.slotId === null,
+          );
+          if (isQ) {
+            return {
+              ok: false,
+              code: "cwd_quarantined",
+              message: `Remote directory "${selectedSync.resolvedCwd}" on host "${selectedHost.name}" is quarantined; run remote_job({ action: "clear-quarantine", host: "${selectedHost.name}" })`,
+            };
+          }
+        } else if (selectedSync.repoKey) {
+          const { totalUnquarantined } = this.getFreeRepoSlotsLocked(selectedHost, selectedSync.repoKey);
+          if (totalUnquarantined === 0) {
+            return {
+              ok: false,
+              code: "repo_quarantined",
+              message: `All worktree slots for repo "${selectedSync.repoName}" on host "${selectedHost.name}" are quarantined; run remote_job({ action: "clear-quarantine", host: "${selectedHost.name}" })`,
+            };
+          }
+        }
+      } else {
+        // Atomic host auto-selection inside StateMutex so concurrent submissions distribute cleanly.
+        const rejections: string[] = [];
+        interface RankedCandidate {
+          host: HostConfig;
+          sync: Extract<ReturnType<typeof resolveSyncForHost>, { ok: true }>;
+          canStartNow: boolean;
+          utilization: number;
+          normLoad: number;
+          freeMemRatio: number;
+        }
+        const eligible: RankedCandidate[] = [];
+
+        for (const host of candidateHosts) {
+          // Ensure host wasn't removed or mutated to a different target/toolchain config while probing
+          const liveHost = this.findHostByName(host.name);
+          if (!liveHost) {
+            rejections.push(`${host.name}: removed`);
+            continue;
+          }
+          const probed = hostProbes.get(liveHost.name);
+          if (!probed || probed.fingerprint !== this.hostProbeFingerprint(liveHost)) {
+            rejections.push(`${liveHost.name}: config changed during probe`);
+            continue;
+          }
+          const probe = probed.result;
+          if (probe.status !== "online") {
+            rejections.push(`${liveHost.name}: ${probe.status}`);
+            continue;
+          }
+          if (requiredToolchains.length > 0) {
+            const avail = new Set(probe.toolchains.map((t) => t.name.toLowerCase()));
+            const missing = requiredToolchains.filter((req) => !avail.has(req));
+            if (missing.length > 0) {
+              rejections.push(`${liveHost.name}: missing ${missing.join(",")}`);
+              continue;
+            }
+          }
+          const syncTarget = resolveSyncForHost(liveHost);
+          if (!syncTarget.ok) {
+            rejections.push(`${liveHost.name}: ${syncTarget.message}`);
+            continue;
+          }
+
+          let hasFreeResourceSlot = true;
+          if (syncTarget.normalizedSync.mode === "none") {
+            const isQ = this.state.quarantined.some(
+              (q) =>
+                q.hostName === liveHost.name &&
+                q.resourceKey === syncTarget.resourceKey &&
+                q.slotId === null,
+            );
+            if (isQ) {
+              rejections.push(`${liveHost.name}: cwd quarantined`);
+              continue;
+            }
+            hasFreeResourceSlot = !this.state.activeJobs.some(
+              (j) =>
+                j.hostName === liveHost.name &&
+                j.resourceKey === syncTarget.resourceKey &&
+                (j.status === "syncing" || j.status === "running"),
+            );
+          } else if (syncTarget.repoKey) {
+            const { totalUnquarantined, freeSlotId } = this.getFreeRepoSlotsLocked(
+              liveHost,
+              syncTarget.repoKey,
+            );
+            if (totalUnquarantined === 0) {
+              rejections.push(`${liveHost.name}: repo quarantined`);
+              continue;
+            }
+            hasFreeResourceSlot = freeSlotId !== null;
+          }
+
+          const hostActive = this.state.activeJobs.filter((j) => j.hostName === liveHost.name);
+          const runningCount = hostActive.filter(
+            (j) => j.status === "syncing" || j.status === "running",
+          ).length;
+          const queuedOnHost = hostActive.filter((j) => j.status === "queued").length;
+          const maxConc = this.effectiveMaxConcurrency(liveHost);
+          const canStartNow = runningCount < maxConc && hasFreeResourceSlot;
+          const utilization = (runningCount + queuedOnHost) / Math.max(1, maxConc);
+          const machine = probe.machine;
+          const normLoad =
+            machine && machine.cpus > 0 && Number.isFinite(machine.loadAvg[0])
+              ? machine.loadAvg[0] / machine.cpus
+              : Number.POSITIVE_INFINITY;
+          const freeMemRatio =
+            machine &&
+            machine.memoryTotalBytes > 0 &&
+            Number.isFinite(machine.memoryFreeBytes)
+              ? machine.memoryFreeBytes / machine.memoryTotalBytes
+              : 0;
+
+          eligible.push({
+            host: liveHost,
+            sync: syncTarget,
+            canStartNow,
+            utilization,
+            normLoad,
+            freeMemRatio,
+          });
+        }
+
+        if (eligible.length === 0) {
           return {
             ok: false,
-            code: "cwd_quarantined",
-            message: `Remote directory "${resolvedCwd}" on host "${host.name}" is quarantined; run remote_job({ action: "clear-quarantine", host: "${host.name}" })`,
+            code: "no_eligible_host",
+            message: `No eligible remote host available (${rejections.join("; ")})`,
           };
         }
-      } else if (repoKey) {
-        const { totalUnquarantined } = this.getFreeRepoSlotsLocked(host, repoKey);
-        if (totalUnquarantined === 0) {
-          return {
-            ok: false,
-            code: "repo_quarantined",
-            message: `All worktree slots for repo "${repoName}" on host "${host.name}" are quarantined; run remote_job({ action: "clear-quarantine", host: "${host.name}" })`,
-          };
-        }
+
+        eligible.sort((a, b) => {
+          if (a.canStartNow !== b.canStartNow) return a.canStartNow ? -1 : 1;
+          if (a.utilization !== b.utilization) return a.utilization - b.utilization;
+          if (a.normLoad !== b.normLoad) return a.normLoad - b.normLoad;
+          if (a.freeMemRatio !== b.freeMemRatio) return b.freeMemRatio - a.freeMemRatio;
+          return a.host.name.localeCompare(b.host.name);
+        });
+
+        selectedHost = eligible[0]!.host;
+        selectedSync = eligible[0]!.sync;
       }
 
       const job: PersistedJob = {
         jobId,
-        hostName: host.name,
-        sshTarget: host.sshTarget,
-        remoteCacheDir: this.hostRemoteCacheDir(host),
+        hostName: selectedHost.name,
+        sshTarget: selectedHost.sshTarget,
+        hostFingerprint: this.hostProbeFingerprint(selectedHost),
+        remoteCacheDir: this.hostRemoteCacheDir(selectedHost),
         name: input.name,
         command: input.command,
-        sync: normalizedSync,
-        cloneUrl,
-        repoKey,
-        repoName,
-        resourceKey,
-        cwd: resolvedCwd,
+        sync: selectedSync.normalizedSync,
+        cloneUrl: selectedSync.cloneUrl,
+        repoKey: selectedSync.repoKey,
+        repoName: selectedSync.repoName,
+        resourceKey: selectedSync.resourceKey,
+        cwd: selectedSync.resolvedCwd,
         slotId: null,
-        timeoutSeconds: this.effectiveTimeout(host, input.timeoutSeconds),
+        timeoutSeconds: this.effectiveTimeout(selectedHost, input.timeoutSeconds),
         status: "queued",
         owner: input.owner,
         notifyOnCompletion: input.notifyOnCompletion,
@@ -2856,7 +3268,7 @@ export class RemoteExecManager {
       }
       const plans = this.drainQueueLocked();
       await this.persistStateLocked();
-      return { ok: true, job: this.toSnapshot(job), plans };
+      return { ok: true, job: this.toSnapshot(job), host: selectedHost, plans };
     });
 
     if (!outcome.ok) {
@@ -2868,7 +3280,7 @@ export class RemoteExecManager {
       this.launchDispatchPlans(outcome.plans);
     }
     this.emitChange();
-    return { ok: true, job: outcome.job, host };
+    return { ok: true, job: outcome.job, host: outcome.host };
   }
 
   async waitForShortSettlement(
@@ -2962,12 +3374,14 @@ export class RemoteExecManager {
     }
 
     if (settledJob && !this.isStopped) {
-      const tail = await this.readTailLogBestEffort(jobId, 4096);
+      const settled = settledJob as PersistedJob;
+      const tailBudget = settled.status === "succeeded" ? 1_536 : 4_096;
+      const tailRead = await this.readTailLogBestEffort(jobId, tailBudget);
       await this.mutex.run(async () => {
         if (this.isStopped) return;
         const target = this.state.historyJobs.find((j) => j.jobId === jobId);
         if (!target) return;
-        this.enqueueNotificationLocked(target, tail);
+        this.enqueueNotificationLocked(target, tailRead.text, tailRead.truncated);
         await this.persistStateLocked();
       });
       this.emitChange();
@@ -2975,38 +3389,105 @@ export class RemoteExecManager {
     }
   }
 
+  private resolveJobLocked(idOrPrefix: string):
+    | { ok: true; job: PersistedJob; isActive: boolean }
+    | { ok: false; code: "job_not_found" | "ambiguous_job_id"; message: string } {
+    const query = idOrPrefix.trim();
+    if (!query) {
+      return { ok: false, code: "job_not_found", message: `Unknown job: ${idOrPrefix}` };
+    }
+    const exactActive = this.state.activeJobs.find((j) => j.jobId === query);
+    if (exactActive) return { ok: true, job: exactActive, isActive: true };
+    const exactHist = this.state.historyJobs.find((j) => j.jobId === query);
+    if (exactHist) return { ok: true, job: exactHist, isActive: false };
+
+    const matches: Array<{ job: PersistedJob; isActive: boolean }> = [];
+    const seen = new Set<string>();
+    for (const j of this.state.activeJobs) {
+      if (j.jobId.startsWith(query) && !seen.has(j.jobId)) {
+        seen.add(j.jobId);
+        matches.push({ job: j, isActive: true });
+      }
+    }
+    for (const j of this.state.historyJobs) {
+      if (j.jobId.startsWith(query) && !seen.has(j.jobId)) {
+        seen.add(j.jobId);
+        matches.push({ job: j, isActive: false });
+      }
+    }
+    if (matches.length === 0) {
+      return { ok: false, code: "job_not_found", message: `Unknown job: ${idOrPrefix}` };
+    }
+    if (matches.length === 1) {
+      return { ok: true, job: matches[0]!.job, isActive: matches[0]!.isActive };
+    }
+    const preview = matches
+      .slice(0, 5)
+      .map((m) => m.job.jobId)
+      .join(", ");
+    return {
+      ok: false,
+      code: "ambiguous_job_id",
+      message: `Ambiguous jobId prefix "${query}" matches ${matches.length} jobs: ${preview}${matches.length > 5 ? ", ..." : ""}`,
+    };
+  }
+
   async getJobStatus(jobId: string): Promise<
     { ok: true; job: RemoteJobSnapshot } | { ok: false; code: ManagerErrorCode; message: string }
   > {
     await this.startupPromise;
     return this.mutex.run(() => {
-      const active = this.state.activeJobs.find((j) => j.jobId === jobId);
-      if (active) return { ok: true, job: this.toSnapshot(active) };
-      const hist = this.state.historyJobs.find((j) => j.jobId === jobId);
-      if (hist) return { ok: true, job: this.toSnapshot(hist) };
-      return { ok: false, code: "job_not_found", message: `Unknown job: ${jobId}` };
+      const resolved = this.resolveJobLocked(jobId);
+      if (!resolved.ok) return resolved;
+      return { ok: true, job: this.toSnapshot(resolved.job) };
     });
   }
 
-  async listJobs(options?: { hostName?: string }): Promise<{
+  async listJobs(options?: {
+    hostName?: string;
+    agentId?: string;
+    scope?: "mine" | "all";
+    activeOnly?: boolean;
+    limit?: number;
+  }): Promise<{
     active: RemoteJobSnapshot[];
     history: RemoteJobSnapshot[];
     quarantined: QuarantinedResource[];
+    totalHistory: number;
+    otherAgentsActiveCount: number;
   }> {
     await this.startupPromise;
     return this.mutex.run(() => {
       const filterHost = options?.hostName;
-      const active = this.state.activeJobs
-        .filter((j) => !filterHost || j.hostName === filterHost)
+      const scope = options?.scope ?? "all";
+      const filterAgentId = scope === "mine" && options?.agentId ? options.agentId : null;
+      const limit = Math.min(50, Math.max(1, Math.trunc(options?.limit ?? 30)));
+
+      const hostActive = this.state.activeJobs.filter(
+        (j) => !filterHost || j.hostName === filterHost,
+      );
+      const otherAgentsActiveCount = filterAgentId
+        ? hostActive.filter((j) => j.owner.agentId !== filterAgentId).length
+        : 0;
+
+      const active = hostActive
+        .filter((j) => !filterAgentId || j.owner.agentId === filterAgentId)
         .map((j) => this.toSnapshot(j));
-      const history = this.state.historyJobs
-        .filter((j) => !filterHost || j.hostName === filterHost)
-        .slice(0, 30)
-        .map((j) => this.toSnapshot(j));
+
+      const scopedHistory = this.state.historyJobs.filter(
+        (j) =>
+          (!filterHost || j.hostName === filterHost) &&
+          (!filterAgentId || j.owner.agentId === filterAgentId),
+      );
+      const totalHistory = scopedHistory.length;
+      const history = options?.activeOnly
+        ? []
+        : scopedHistory.slice(0, limit).map((j) => this.toSnapshot(j));
+
       const quarantined = this.state.quarantined.filter(
         (q) => !filterHost || q.hostName === filterHost,
       );
-      return { active, history, quarantined };
+      return { active, history, quarantined, totalHistory, otherAgentsActiveCount };
     });
   }
 
@@ -3015,6 +3496,7 @@ export class RemoteExecManager {
     offset?: number;
     maxBytes?: number;
     tail?: boolean;
+    pattern?: string;
   }): Promise<
     | {
         ok: true;
@@ -3023,10 +3505,22 @@ export class RemoteExecManager {
         offset: number;
         totalBytes: number;
         truncated: boolean;
+        matchedLines?: number;
+        scannedLines?: number;
+        windowBytes?: number;
       }
     | { ok: false; code: ManagerErrorCode; message: string }
   > {
     await this.startupPromise;
+    if (input.pattern !== undefined) {
+      if (input.pattern.length === 0 || input.pattern.length > 256) {
+        return {
+          ok: false,
+          code: "invalid_input",
+          message: "pattern must be 1..256 characters",
+        };
+      }
+    }
     const statusRes = await this.getJobStatus(input.jobId);
     if (!statusRes.ok) return statusRes;
     const job = statusRes.job;
@@ -3042,6 +3536,8 @@ export class RemoteExecManager {
         offset: 0,
         totalBytes: 0,
         truncated: job.logEvicted || job.logTruncated,
+        windowBytes: 0,
+        ...(input.pattern !== undefined ? { matchedLines: 0, scannedLines: 0 } : {}),
       };
     }
 
@@ -3059,6 +3555,8 @@ export class RemoteExecManager {
         offset: readOffset,
         totalBytes,
         truncated: job.logTruncated || readOffset > 0,
+        windowBytes: 0,
+        ...(input.pattern !== undefined ? { matchedLines: 0, scannedLines: 0 } : {}),
       };
     }
 
@@ -3066,40 +3564,101 @@ export class RemoteExecManager {
     try {
       const buf = Buffer.allocUnsafe(readLen);
       const { bytesRead } = await fh.read(buf, 0, readLen, readOffset);
-      const content = buf.subarray(0, bytesRead).toString("utf8");
+      const rawContent = buf.subarray(0, bytesRead).toString("utf8");
       const truncated =
         job.logTruncated || readOffset > 0 || readOffset + bytesRead < totalBytes;
+      if (input.pattern !== undefined) {
+        const needle = input.pattern.toLowerCase();
+        const lines = rawContent.split(/\r?\n/);
+        const matched: string[] = [];
+        let totalMatchedLines = 0;
+        let matchedBytes = 0;
+        let capped = false;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!;
+          if (line.toLowerCase().includes(needle)) {
+            totalMatchedLines += 1;
+            if (capped) continue;
+            const formatted = `L${i + 1}: ${line}`;
+            const sepBytes = matched.length > 0 ? 1 : 0;
+            const remaining = maxBytes - matchedBytes - sepBytes;
+            if (remaining <= 0) {
+              capped = true;
+              continue;
+            }
+            const formattedBytes = Buffer.byteLength(formatted, "utf8");
+            if (formattedBytes > remaining) {
+              const clipped = truncateUtf8Bytes(formatted, remaining);
+              if (clipped.length > 0) {
+                matched.push(clipped);
+                matchedBytes += sepBytes + Buffer.byteLength(clipped, "utf8");
+              }
+              capped = true;
+              continue;
+            }
+            matched.push(formatted);
+            matchedBytes += sepBytes + formattedBytes;
+          }
+        }
+        return {
+          ok: true,
+          job,
+          content: matched.join("\n"),
+          offset: readOffset,
+          totalBytes,
+          truncated: truncated || capped,
+          matchedLines: totalMatchedLines,
+          scannedLines: lines.length,
+          windowBytes: bytesRead,
+        };
+      }
+      const encodedOverflow = Buffer.byteLength(rawContent, "utf8") > maxBytes;
+      const boundedContent = encodedOverflow
+        ? input.tail
+          ? truncateUtf8BytesFromEnd(rawContent, maxBytes)
+          : truncateUtf8Bytes(rawContent, maxBytes)
+        : rawContent;
       return {
         ok: true,
         job,
-        content,
+        content: boundedContent,
         offset: readOffset,
         totalBytes,
-        truncated,
+        truncated: truncated || encodedOverflow,
+        windowBytes: bytesRead,
       };
     } finally {
       await fh.close();
     }
   }
 
-  private async readTailLogBestEffort(jobId: string, maxBytes: number): Promise<string> {
+  private async readTailLogBestEffort(
+    jobId: string,
+    maxBytes: number,
+  ): Promise<{ text: string; truncated: boolean }> {
     try {
       const logPath = this.jobLogPath(jobId);
       const st = await stat(logPath).catch(() => null);
-      if (!st || !st.isFile() || st.size === 0) return "";
+      if (!st || !st.isFile() || st.size === 0) return { text: "", truncated: false };
       const readOffset = Math.max(0, st.size - maxBytes);
       const readLen = Math.min(maxBytes, st.size - readOffset);
-      if (readLen <= 0) return "";
+      if (readLen <= 0) return { text: "", truncated: st.size > 0 };
       const fh = await open(logPath, "r");
       try {
         const buf = Buffer.allocUnsafe(readLen);
         const { bytesRead } = await fh.read(buf, 0, readLen, readOffset);
-        return buf.subarray(0, bytesRead).toString("utf8");
+        const decoded = decodeTailUtf8Slice(buf.subarray(0, bytesRead), readOffset);
+        const overflow = Buffer.byteLength(decoded, "utf8") > maxBytes;
+        const text = overflow ? truncateUtf8BytesFromEnd(decoded, maxBytes) : decoded;
+        return {
+          text,
+          truncated: readOffset > 0 || overflow,
+        };
       } finally {
         await fh.close();
       }
     } catch {
-      return "";
+      return { text: "", truncated: false };
     }
   }
 
@@ -3107,6 +3666,7 @@ export class RemoteExecManager {
     { ok: true; job: RemoteJobSnapshot } | { ok: false; code: ManagerErrorCode; message: string }
   > {
     await this.startupPromise;
+    let canonicalJobId = jobId;
     let liveToAbort: LiveExecution | null = null;
     let detachedToKill = false;
     let earlyReturn:
@@ -3115,15 +3675,15 @@ export class RemoteExecManager {
       | null = null;
 
     const nextPlans = await this.mutex.run(async () => {
-      const hist = this.state.historyJobs.find((j) => j.jobId === jobId);
-      if (hist) {
-        earlyReturn = { ok: true, job: this.toSnapshot(hist) };
+      const resolved = this.resolveJobLocked(jobId);
+      if (!resolved.ok) {
+        earlyReturn = resolved;
         return [] as DispatchPlan[];
       }
-
-      const job = this.state.activeJobs.find((j) => j.jobId === jobId);
-      if (!job) {
-        earlyReturn = { ok: false, code: "job_not_found", message: `Unknown job: ${jobId}` };
+      const { job, isActive } = resolved;
+      canonicalJobId = job.jobId;
+      if (!isActive) {
+        earlyReturn = { ok: true, job: this.toSnapshot(job) };
         return [] as DispatchPlan[];
       }
 
@@ -3137,12 +3697,12 @@ export class RemoteExecManager {
       }
 
       if (job.driverMode === "detached") {
-        this.canceledDetachedJobs.add(jobId);
+        this.canceledDetachedJobs.add(canonicalJobId);
         detachedToKill = true;
         return [] as DispatchPlan[];
       }
 
-      const live = this.liveExecutions.get(jobId);
+      const live = this.liveExecutions.get(canonicalJobId);
       if (live) {
         live.cancelRequested = true;
         liveToAbort = live;
@@ -3158,12 +3718,12 @@ export class RemoteExecManager {
     }
 
     if (detachedToKill) {
-      await this.killDetachedJob(jobId);
+      await this.killDetachedJob(canonicalJobId);
     } else if (liveToAbort) {
       await this.abortLiveExecution(liveToAbort, this.killTimeoutMs);
     }
 
-    const updated = await this.getJobStatus(jobId);
+    const updated = await this.getJobStatus(canonicalJobId);
     return updated;
   }
 
@@ -3230,7 +3790,15 @@ export class RemoteExecManager {
   // ---------- Durable Notification Delivery ----------
 
   private async flushPendingNotifications(): Promise<void> {
-    if (this.isStopped || !this.daemonReadyResolved || !this.paseo) return;
+    if (
+      this.isStopped ||
+      !this.runnerAvailable ||
+      !this.initialized ||
+      !this.daemonReadyResolved ||
+      !this.paseo
+    ) {
+      return;
+    }
     const pending = [...this.state.pendingNotifications];
     for (const item of pending) {
       if (this.isStopped) return;
@@ -3245,15 +3813,42 @@ export class RemoteExecManager {
   }
 
   private async deliverOneNotification(jobId: string): Promise<void> {
-    if (this.isStopped || !this.daemonReadyResolved || !this.paseo) return;
+    if (
+      this.isStopped ||
+      !this.runnerAvailable ||
+      !this.initialized ||
+      !this.daemonReadyResolved ||
+      !this.paseo
+    ) {
+      return;
+    }
     const item = this.state.pendingNotifications.find((n) => n.jobId === jobId);
     if (!item) return;
 
     try {
-      await this.paseo.agents.ref(item.agentId).send(item.prompt, {
-        messageId: item.messageId,
-        activeTurnBehavior: "queue",
-      });
+      const ref = this.paseo.agents.ref(item.agentId);
+      if (item.delivery === "legacy-queue") {
+        await ref.send(item.prompt, {
+          messageId: item.messageId,
+          activeTurnBehavior: "queue",
+        });
+      } else {
+        if (typeof ref.notify !== "function") {
+          // Fail closed on un-upgraded host without burning retry budget or downgrading to ref.send().
+          if (!this.warnedNotifyUnsupported) {
+            this.warnedNotifyUnsupported = true;
+            console.warn(
+              "[paseo-remote-exec] Paseo host does not support agents.ref(id).notify(); parking notifications until host is upgraded.",
+            );
+          }
+          return;
+        }
+        await ref.notify(item.prompt, {
+          messageId: item.messageId,
+          ...(item.label ? { label: item.label } : {}),
+          source: "paseo-remote-exec",
+        });
+      }
       await this.mutex.run(async () => {
         this.state.pendingNotifications = this.state.pendingNotifications.filter(
           (n) => n.jobId !== jobId,
@@ -3262,8 +3857,14 @@ export class RemoteExecManager {
       });
       this.notifyActivityListeners();
     } catch (err) {
-      // Preserve pending notification untouched on shutdown / teardown
-      if (this.isStopped || isShutdownTransportError(err)) {
+      // Preserve pending notification untouched on shutdown / teardown or un-upgraded host
+      if (this.isStopped || isNotifyUnsupportedError(err)) {
+        if (!this.isStopped && !this.warnedNotifyUnsupported) {
+          this.warnedNotifyUnsupported = true;
+          console.warn(
+            "[paseo-remote-exec] Paseo host rejected native agent notification; parking notifications until host is upgraded.",
+          );
+        }
         return;
       }
 

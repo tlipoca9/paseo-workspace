@@ -780,7 +780,7 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
     }, 5_000, "detached local ssh pgroups must be terminated during dispose()");
 
     // 2. Restart with deferred daemonReady + lazy bindPaseo delivers persisted notifications AFTER daemonReady + bindPaseo
-    const delivered: Array<{ agentId: string; prompt: string; messageId?: string }> = [];
+    const delivered: Array<{ agentId: string; prompt: string; messageId?: string; label?: string; source?: string }> = [];
     let resolveReady!: () => void;
     const daemonReady = new Promise<void>((r) => {
       resolveReady = r;
@@ -791,6 +791,19 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
           ({
             send: async (prompt: string, opts?: { messageId?: string }) => {
               delivered.push({ agentId, prompt, messageId: opts?.messageId });
+              return {};
+            },
+            notify: async (
+              prompt: string,
+              opts?: { messageId?: string; label?: string; source?: string },
+            ) => {
+              delivered.push({
+                agentId,
+                prompt,
+                messageId: opts?.messageId,
+                label: opts?.label,
+                source: opts?.source,
+              });
               return {};
             },
           }) as never,
@@ -842,7 +855,7 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
     assert.match(syncRes.text ?? "", /SYNC_FAST_OK/);
     // Only the 2 recovered shutdown notifications were delivered; 0 duplicate for syncRes!
     await waitUntil(() => delivered.length === 2, 5_000, "expected 2 recovered shutdown notifications");
-    const syncJobId = (JSON.parse(syncRes.text ?? "{}") as { job?: { jobId?: string } }).job?.jobId;
+    const syncJobId = /^\[(rjob_[a-f0-9]+)\]/.exec(syncRes.text ?? "")?.[1];
     assert.ok(syncJobId);
     assert.equal(
       delivered.some((d) => d.messageId?.includes(syncJobId)),
@@ -867,7 +880,8 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
       },
     );
     assert.equal(bgRes.isError, false);
-    const bgJobId = (JSON.parse(bgRes.text ?? "{}") as { job?: { jobId?: string } }).job?.jobId;
+    assert.match(bgRes.text ?? "", /Do NOT poll remote_job in a loop/);
+    const bgJobId = /^\[(rjob_[a-f0-9]+)\]/.exec(bgRes.text ?? "")?.[1];
     assert.ok(bgJobId);
     await waitTerminal(mgr2, bgJobId, 10_000);
     await waitUntil(
@@ -875,6 +889,9 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
       5_000,
       "waitSeconds=0 background job must deliver completion notification",
     );
+    const bgDelivery = delivered.find((d) => d.messageId === `remote-exec:notify:${bgJobId}`);
+    assert.equal(bgDelivery?.source, "paseo-remote-exec");
+    assert.ok(bgDelivery?.label?.startsWith("hang-box · "));
     assert.equal(
       delivered.filter((d) => d.messageId === `remote-exec:notify:${bgJobId}`).length,
       1,
@@ -933,6 +950,9 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
           ref: () =>
             ({
               send: async () => {
+                throw new Error("unexpected legacy send");
+              },
+              notify: async () => {
                 agentNotFoundAttempts += 1;
                 throw new Error("Agent not found: ag_gone");
               },
@@ -1303,6 +1323,10 @@ test("Reload-safe detached SSH driver survives dispose() for running + queued jo
             delivered.push({ agentId, prompt, messageId: opts?.messageId });
             return {};
           },
+          notify: async (prompt: string, opts?: { messageId?: string }) => {
+            delivered.push({ agentId, prompt, messageId: opts?.messageId });
+            return {};
+          },
         }) as never,
     } as never,
   };
@@ -1493,7 +1517,7 @@ test("Reload-safe detached SSH driver survives dispose() for running + queued jo
   }
 });
 
-test("bindRemoteExecActivities holds wakesAgent=true until ref.send() settles and wires onStop to killJob", async () => {
+test("bindRemoteExecActivities holds wakesAgent=true until ref.notify() settles and wires onStop to killJob", async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-act-")));
   const workDir = path.join(root, "work");
   const remoteCacheDir = path.join(root, "rcache");
@@ -1564,6 +1588,9 @@ test("bindRemoteExecActivities holds wakesAgent=true until ref.send() settles an
         ref: () =>
           ({
             send: async () => {
+              throw new Error("unexpected legacy send");
+            },
+            notify: async () => {
               sendCalled = true;
               await sendGate;
               return {};
@@ -1596,24 +1623,24 @@ test("bindRemoteExecActivities holds wakesAgent=true until ref.send() settles an
     await manager.promoteToBackground(sub.job.jobId);
     assert.equal(liveActivities.get(sub.job.jobId)?.wakesAgent, true);
 
-    // Wait for job to finish and hit ref.send(), which is still blocked on sendGate
+    // Wait for job to finish and hit ref.notify(), which is still blocked on sendGate
     await waitTerminal(manager, sub.job.jobId, 8_000);
-    await waitUntil(() => sendCalled, 5_000, "ref.send() must be invoked on terminal background job");
+    await waitUntil(() => sendCalled, 5_000, "ref.notify() must be invoked on terminal background job");
 
-    // STRICT ORDERING INVARIANT: activity MUST stay published with wakesAgent=true until ref.send() resolves!
+    // STRICT ORDERING INVARIANT: activity MUST stay published with wakesAgent=true until ref.notify() resolves!
     assert.equal(
       liveActivities.get(sub.job.jobId)?.wakesAgent,
       true,
-      "wakesAgent activity must remain up while ref.send() is still in flight",
+      "wakesAgent activity must remain up while ref.notify() is still in flight",
     );
     assert.equal(removals.some((r) => r.id === sub.job.jobId), false);
 
-    // Release ref.send() -> activity must be removed immediately afterwards
+    // Release ref.notify() -> activity must be removed immediately afterwards
     releaseSend();
     await waitUntil(
       () => !liveActivities.has(sub.job.jobId) && removals.some((r) => r.id === sub.job.jobId),
       5_000,
-      "activity must be removed after ref.send() settles",
+      "activity must be removed after ref.notify() settles",
     );
 
     // Verify onStop cancels a running detached job cleanly
@@ -1871,6 +1898,942 @@ test("Detached driver edge cases: pre-spawn kill prevents execution, overlapping
 
     td1.abort();
     await mgr1.dispose();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Notification delivery: legacy-queue upgrade, fail-closed old host without ref.notify, synchronous cold-start waking activity, and concise tail budgets", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-notif-")));
+  const workDir = path.join(root, "work");
+  const remoteCacheDir = path.join(root, "rcache");
+  const stateDir = path.join(root, "state");
+  await mkdir(workDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+
+  const host: HostConfig = {
+    name: "notif-box",
+    sshTarget: "notif-box.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+  };
+
+  try {
+    // 1. Seed pre-upgrade state.json containing a legacy pendingNotification (no `delivery` field)
+    //    and a newly-shaped `delivery: "notification"` pending entry.
+    await writeFile(
+      path.join(stateDir, "state.json"),
+      JSON.stringify({
+        version: 2,
+        activeJobs: [],
+        historyJobs: [],
+        quarantined: [],
+        pendingNotifications: [
+          {
+            jobId: "rjob_legacy0000000001",
+            agentId: "ag_legacy",
+            messageId: "remote-exec:notify:rjob_legacy0000000001",
+            prompt: "<remote-job-notification jobId=\"rjob_legacy0000000001\"/>",
+            attempts: 0,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            jobId: "rjob_native0000000002",
+            agentId: "ag_native",
+            messageId: "remote-exec:notify:rjob_native0000000002",
+            prompt: "<remote-job-notification jobId=\"rjob_native0000000002\"/>",
+            delivery: "notification",
+            label: "notif-box · lint",
+            attempts: 0,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+
+    // 2. Old 0.19.1 host (only has `send`, NO `notify`):
+    //    - Synchronous cold-start activity seeding exposes BOTH pending notifications immediately BEFORE startupPromise resolves.
+    //    - Legacy entry delivers via `ref.send(..., { activeTurnBehavior: "queue" })`.
+    //    - Native entry fails closed: NEVER calls `ref.send`, keeps attempts=0 and wakesAgent=true persisted!
+    const legacyCalls: Array<{ agentId: string; behavior?: string; messageId?: string }> = [];
+    const tdOld = new AbortController();
+    const mgrOld = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: tdOld.signal,
+      notifyFlushIntervalMs: 50,
+      transport: makeLocalShTransport(),
+      paseo: {
+        agents: {
+          ref: (agentId: string) => ({
+            send: async (_prompt: string, opts?: { messageId?: string; activeTurnBehavior?: string }) => {
+              legacyCalls.push({ agentId, behavior: opts?.activeTurnBehavior, messageId: opts?.messageId });
+              return {};
+            },
+          }),
+        },
+      },
+    });
+
+    // Synchronously available right after constructor (before awaiting startupPromise / daemonReady)!
+    const seededEntries = mgrOld.getAgentActivityEntries();
+    assert.equal(seededEntries.length, 2);
+    assert.ok(seededEntries.every((e) => e.wakesAgent === true));
+
+    await mgrOld.startupPromise;
+    await waitUntil(() => legacyCalls.length === 1, 5_000, "legacy-queue entry must deliver via ref.send");
+    assert.deepEqual(legacyCalls[0], {
+      agentId: "ag_legacy",
+      behavior: "queue",
+      messageId: "remote-exec:notify:rjob_legacy0000000001",
+    });
+
+    // Verify native entry did NOT downgrade to ref.send and did NOT burn retry attempts
+    await waitUntil(async () => {
+      const st = JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")) as {
+        pendingNotifications: Array<{ jobId: string; attempts: number }>;
+      };
+      return st.pendingNotifications.length === 1;
+    }, 5_000);
+    const stAfterOld = JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")) as {
+      pendingNotifications: Array<{ jobId: string; attempts: number; delivery?: string }>;
+    };
+    assert.equal(stAfterOld.pendingNotifications[0]?.jobId, "rjob_native0000000002");
+    assert.equal(stAfterOld.pendingNotifications[0]?.attempts, 0);
+    assert.equal(legacyCalls.length, 1);
+
+    // 3. Contending manager that fails lock.acquire() MUST clear its synchronously seeded activities!
+    const tdContend = new AbortController();
+    const mgrContend = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: tdContend.signal,
+      lockRetryMs: 80,
+      transport: makeLocalShTransport(),
+    });
+    assert.equal(mgrContend.getAgentActivityEntries().length, 1);
+    await mgrContend.startupPromise;
+    assert.equal(mgrContend.isAvailable, false);
+    assert.equal(mgrContend.getAgentActivityEntries().length, 0);
+    tdContend.abort();
+    await mgrContend.dispose();
+
+    tdOld.abort();
+    await mgrOld.dispose();
+
+    // 4. Upgraded host with `ref.notify`: delivers the persisted native entry + verifies concise notification prompt
+    //    (single-line command preview + 1.5 KB success tail cap vs 4 KB failure tail cap).
+    const nativeCalls: Array<{
+      agentId: string;
+      prompt: string;
+      opts?: { messageId?: string; label?: string; source?: string };
+    }> = [];
+    const tdNew = new AbortController();
+    const mgrNew = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: tdNew.signal,
+      transport: makeLocalShTransport(),
+      paseo: {
+        agents: {
+          ref: (agentId: string) => ({
+            send: async () => {
+              throw new Error("should not call legacy send on upgraded host");
+            },
+            notify: async (prompt, opts) => {
+              nativeCalls.push({ agentId, prompt, opts });
+              return {};
+            },
+          }),
+        },
+      },
+    });
+    await mgrNew.startupPromise;
+    await waitUntil(() => nativeCalls.length === 1, 5_000, "persisted native entry must deliver via ref.notify");
+    assert.deepEqual(nativeCalls[0]?.opts, {
+      messageId: "remote-exec:notify:rjob_native0000000002",
+      label: "notif-box · lint",
+      source: "paseo-remote-exec",
+    });
+
+    // Submit a multiline-command large-output succeeding job vs failing job and compare tail caps
+    const bigOk = await mgrNew.submitJob({
+      host: "notif-box",
+      name: "big-ok",
+      command: "set -euo pipefail\nseq 1 400 | xargs -I{} printf 'OK_LINE_%04d_0123456789\\n' {}",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_caps", agentTitle: "Caps", workspaceId: null },
+    });
+    assert.equal(bigOk.ok, true);
+    if (bigOk.ok) {
+      await mgrNew.promoteToBackground(bigOk.job.jobId);
+      await waitTerminal(mgrNew, bigOk.job.jobId, 8_000);
+      await waitUntil(
+        () => nativeCalls.some((c) => c.opts?.messageId === `remote-exec:notify:${bigOk.job.jobId}`),
+        5_000,
+      );
+      const okMsg = nativeCalls.find((c) => c.opts?.messageId === `remote-exec:notify:${bigOk.job.jobId}`)!;
+      assert.match(okMsg.prompt, /command: set -euo pipefail \(\+1 lines\)/);
+      assert.match(okMsg.prompt, /Truncated \(/);
+      assert.ok(Buffer.byteLength(okMsg.prompt, "utf8") < 2_600, "success notification should cap tail around 1.5 KB");
+    }
+
+    const bigFail = await mgrNew.submitJob({
+      host: "notif-box",
+      name: "big-fail",
+      command: "set -e\nseq 1 400 | xargs -I{} printf 'FAIL_LINE_%04d_0123456789\\n' {}\nexit 7",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_caps", agentTitle: "Caps", workspaceId: null },
+    });
+    assert.equal(bigFail.ok, true);
+    if (bigFail.ok) {
+      await mgrNew.promoteToBackground(bigFail.job.jobId);
+      await waitTerminal(mgrNew, bigFail.job.jobId, 8_000);
+      await waitUntil(
+        () => nativeCalls.some((c) => c.opts?.messageId === `remote-exec:notify:${bigFail.job.jobId}`),
+        5_000,
+      );
+      const failMsg = nativeCalls.find((c) => c.opts?.messageId === `remote-exec:notify:${bigFail.job.jobId}`)!;
+      assert.match(failMsg.prompt, /command: set -e \(\+2 lines\)/);
+      assert.ok(Buffer.byteLength(failMsg.prompt, "utf8") > 3_500, "failure notification should preserve ~4 KB tail");
+      assert.ok(Buffer.byteLength(failMsg.prompt, "utf8") < 5_200, "failure notification should stay bounded around 4 KB tail");
+    }
+
+    tdNew.abort();
+    await mgrNew.dispose();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Agent-friendly remote_* MCP: compact remote_hosts, atomic optional-host auto-selection + requireToolchains + literal 'auto' host, jobId prefix lookup, pattern logs, list scoping, and notifyOnCompletion=false", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-mcp-")));
+  const workDirA = path.join(root, "work-a");
+  const workDirB = path.join(root, "work-b");
+  const workDirC = path.join(root, "work-c");
+  const remoteCacheDir = path.join(root, "rcache");
+  const stateDir = path.join(root, "state");
+  await mkdir(workDirA, { recursive: true });
+  await mkdir(workDirB, { recursive: true });
+  await mkdir(workDirC, { recursive: true });
+
+  const hosts: HostConfig[] = [
+    {
+      name: "box-a",
+      sshTarget: "box-a.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 1,
+      maxRepoConcurrency: 1,
+    },
+    {
+      name: "box-b",
+      sshTarget: "box-b.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 1,
+      maxRepoConcurrency: 1,
+    },
+    {
+      name: "auto",
+      sshTarget: "literal-auto.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 1,
+      maxRepoConcurrency: 1,
+    },
+    {
+      name: "box-off",
+      sshTarget: "box-off.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 1,
+      maxRepoConcurrency: 1,
+    },
+  ];
+
+  // Mock probe outputs per host: box-a has higher load + memoryTotalBytes=0 edge case, box-b has rustc + lower load,
+  // literal host "auto" has only git, box-off is offline.
+  const transport = makeLocalShTransport((host, opts) => {
+    const isProbe = opts.tarEntries.some((e) => e.name === "tc_count");
+    if (!isProbe) return null;
+    const marker = String(opts.tarEntries.find((e) => e.name === "m_marker")?.data ?? "");
+    if (host.name === "box-off") {
+      const child = spawn("/bin/sh", ["-c", "echo 'Connection refused' >&2; exit 255"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: true,
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end();
+      return child;
+    }
+    const lines =
+      host.name === "box-a"
+        ? [
+            `HOSTNAME=box-a`,
+            `PLATFORM=linux`,
+            `ARCH=amd64`,
+            `CPUS=16`,
+            `MEM_TOTAL=0`,
+            `MEM_FREE=0`,
+            `LOAD_AVG=8.00 7.00 6.00`,
+            `DISK_FREE=107374182400`,
+            `TOOLCHAIN=go\t/usr/local/go/bin/go\tgo version go1.25.7 linux/amd64`,
+          ]
+        : host.name === "box-b"
+          ? [
+              `HOSTNAME=box-b`,
+              `PLATFORM=linux`,
+              `ARCH=amd64`,
+              `CPUS=32`,
+              `MEM_TOTAL=64424509440`,
+              `MEM_FREE=42949672960`,
+              `LOAD_AVG=2.00 2.00 2.00`,
+              `DISK_FREE=214748364800`,
+              `TOOLCHAIN=go\t/usr/local/go/bin/go\tgo version go1.25.7 linux/amd64`,
+              `TOOLCHAIN=rustc\t/root/.cargo/bin/rustc\trustc 1.85.0`,
+            ]
+          : [
+              `HOSTNAME=literal-auto`,
+              `PLATFORM=linux`,
+              `ARCH=amd64`,
+              `CPUS=8`,
+              `MEM_TOTAL=17179869184`,
+              `MEM_FREE=8589934592`,
+              `LOAD_AVG=4.00 4.00 4.00`,
+              `DISK_FREE=53687091200`,
+              `TOOLCHAIN=git\t/usr/bin/git\tgit version 2.41.0`,
+            ];
+    const script = lines
+      .map((l) => `printf '%s %s\\n' "$1" '${l}' >&2`)
+      .join("; ");
+    const child = spawn("/bin/sh", ["-c", script, "_", marker], {
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+    return child;
+  });
+
+  const td = new AbortController();
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings: makeSettingsController({ hosts }).settings,
+    teardownSignal: td.signal,
+    transport,
+  });
+
+  try {
+    await manager.startupPromise;
+    const tools = createRemoteExecTools({ manager });
+    const hostsTool = tools.find((t) => t.name === "remote_hosts")!;
+    const runTool = tools.find((t) => t.name === "remote_run")!;
+    const jobTool = tools.find((t) => t.name === "remote_job")!;
+
+    const ctxMine = {
+      agent: { id: "ag_mine", title: "My Agent", cwd: workDirA } as never,
+      paseo: undefined as never,
+      signal: new AbortController().signal,
+    };
+    const ctxOther = {
+      agent: { id: "ag_other", title: "Other Agent", cwd: workDirB } as never,
+      paseo: undefined as never,
+      signal: new AbortController().signal,
+    };
+
+    // 1. remote_hosts compact vs single-host verbose
+    const compactRes = await hostsTool.execute({}, ctxMine);
+    assert.equal(compactRes.isError, false);
+    assert.match(compactRes.text ?? "", /Remote Hosts \(3\/4 online/);
+    assert.match(compactRes.text ?? "", /box-b \| online/);
+    assert.match(compactRes.text ?? "", /box-off .* \| offline/);
+    assert.doesNotMatch(compactRes.text ?? "", /\/usr\/local\/go\/bin\/go/, "compact output omits full toolchain paths");
+
+    const singleVerbose = await hostsTool.execute({ host: "box-b" }, ctxMine);
+    assert.equal(singleVerbose.isError, false);
+    assert.match(singleVerbose.text ?? "", /## box-b/);
+    assert.match(singleVerbose.text ?? "", /\/root\/\.cargo\/bin\/rustc/);
+
+    // 2. Literal host named "auto" is NOT hijacked by auto-selection!
+    const literalAutoRes = await runTool.execute(
+      {
+        host: "auto",
+        name: "literal-auto-job",
+        command: "echo ON_LITERAL_AUTO",
+        sync: "none",
+        cwd: workDirA,
+        waitSeconds: 5,
+        notifyOnCompletion: false,
+      },
+      ctxMine,
+    );
+    assert.equal(literalAutoRes.isError, false);
+    assert.match(literalAutoRes.text ?? "", /\] auto · literal-auto-job — succeeded/);
+    assert.match(literalAutoRes.text ?? "", /ON_LITERAL_AUTO/);
+
+    // 3. Omitting `host` selects lowest-load online host (box-b), and concurrent auto-select distributes to box-a!
+    const [p1, p2] = await Promise.all([
+      runTool.execute(
+        {
+          name: "concurrent-1",
+          command: "sleep 10",
+          sync: "none",
+          cwd: workDirA,
+          waitSeconds: 0,
+          notifyOnCompletion: false,
+          requireToolchains: ["go"],
+        },
+        ctxMine,
+      ),
+      runTool.execute(
+        {
+          name: "concurrent-2",
+          command: "sleep 10",
+          sync: "none",
+          cwd: workDirB,
+          waitSeconds: 0,
+          notifyOnCompletion: false,
+          requireToolchains: ["go"],
+        },
+        ctxOther,
+      ),
+    ]);
+    assert.equal(p1.isError, false);
+    assert.equal(p2.isError, false);
+    // notifyOnCompletion=false MUST NOT promise automatic completion notification!
+    assert.match(p1.text ?? "", /no automatic completion notification will be sent/);
+    assert.doesNotMatch(p1.text ?? "", /you will be notified automatically/);
+
+    const m1 = /^\[(rjob_[a-f0-9]+)\] ([^ ]+) ·/.exec(p1.text ?? "");
+    const m2 = /^\[(rjob_[a-f0-9]+)\] ([^ ]+) ·/.exec(p2.text ?? "");
+    assert.ok(m1 && m2);
+    const chosenHosts = new Set([m1[2], m2[2]]);
+    assert.deepEqual(
+      [...chosenHosts].sort(),
+      ["box-a", "box-b"],
+      "concurrent auto-selections with requireToolchains=['go'] must atomically spread across box-a and box-b",
+    );
+
+    // 4. requireToolchains fails closed when no host satisfies it, listing per-host reasons
+    const missingTc = await runTool.execute(
+      {
+        name: "needs-zig",
+        command: "zig version",
+        sync: "none",
+        cwd: workDirC,
+        requireToolchains: ["zig"],
+      },
+      ctxMine,
+    );
+    assert.equal(missingTc.isError, true);
+    assert.match(missingTc.text ?? "", /Error \[no_eligible_host\]/);
+    assert.match(missingTc.text ?? "", /box-b: missing zig/);
+    assert.match(missingTc.text ?? "", /box-off: offline/);
+
+    // 5. remote_job list scoping (default scope='mine' + otherAgentsActiveCount footer vs scope='all')
+    const listMine = await jobTool.execute({ action: "list" }, ctxMine);
+    assert.equal(listMine.isError, false);
+    assert.match(listMine.text ?? "", /scope=mine/);
+    assert.match(listMine.text ?? "", /Other agents currently have 1 active job/);
+    assert.ok((listMine.text ?? "").includes(m1[1]!));
+    assert.equal((listMine.text ?? "").includes(m2[1]!), false);
+
+    const listAll = await jobTool.execute({ action: "list", scope: "all", activeOnly: true }, ctxMine);
+    assert.equal(listAll.isError, false);
+    assert.ok((listAll.text ?? "").includes(m1[1]!));
+    assert.ok((listAll.text ?? "").includes(m2[1]!));
+
+    // 6. Kill via unambiguous prefix + verify ambiguity error on shared prefix "rjob_"
+    const ambigRes = await jobTool.execute({ action: "status", jobId: "rjob_" }, ctxMine);
+    assert.equal(ambigRes.isError, true);
+    assert.match(ambigRes.text ?? "", /Error \[ambiguous_job_id\]/);
+
+    const kill1 = await jobTool.execute({ action: "kill", jobId: m1[1]!.slice(0, 12) }, ctxMine);
+    assert.equal(kill1.isError, false);
+    assert.match(kill1.text ?? "", /canceled/);
+    const kill2 = await jobTool.execute({ action: "kill", jobId: m2[1]!.slice(0, 12) }, ctxOther);
+    assert.equal(kill2.isError, false);
+
+    // 7. remote_job logs: default tail=true, raw unescaped output, and case-insensitive substring pattern filter
+    const logJobRes = await runTool.execute(
+      {
+        host: "box-b",
+        name: "pattern-log-job",
+        command: "printf 'alpha line\\nFAIL: something broke\\nmiddle\\nfail: second issue\\ntail end\\n'",
+        sync: "none",
+        cwd: workDirC,
+        waitSeconds: 5,
+        notifyOnCompletion: false,
+      },
+      ctxMine,
+    );
+    assert.equal(logJobRes.isError, false);
+    const logJobId = /^\[(rjob_[a-f0-9]+)\]/.exec(logJobRes.text ?? "")?.[1];
+    assert.ok(logJobId);
+
+    const filteredLogs = await jobTool.execute(
+      { action: "logs", jobId: logJobId.slice(0, 12), pattern: "FAIL" },
+      ctxMine,
+    );
+    assert.equal(filteredLogs.isError, false);
+    assert.match(filteredLogs.text ?? "", /pattern="FAIL": 2 match\(es\)/);
+    const mFail1 = /L(\d+): FAIL: something broke/.exec(filteredLogs.text ?? "");
+    const mFail2 = /L(\d+): fail: second issue/.exec(filteredLogs.text ?? "");
+    assert.ok(mFail1 && mFail2);
+    assert.equal(Number(mFail2[1]) - Number(mFail1[1]), 2);
+    assert.doesNotMatch(filteredLogs.text ?? "", /alpha line/);
+
+    const statusByPrefix = await jobTool.execute(
+      { action: "status", jobId: logJobId.slice(0, 12) },
+      ctxMine,
+    );
+    assert.equal(statusByPrefix.isError, false);
+    assert.match(statusByPrefix.text ?? "", /succeeded/);
+
+    // pattern maxBytes=1 strictly bounds output bytes even on the very first matched line
+    const utf8JobDir = path.join(stateDir, "jobs", logJobId);
+    await writeFile(path.join(utf8JobDir, "output.log"), Buffer.from("i\n", "utf8"));
+    const tightPatternRaw = await manager.getJobLogs({
+      jobId: logJobId,
+      offset: 0,
+      pattern: "i",
+      maxBytes: 1,
+    });
+    assert.equal(tightPatternRaw.ok, true);
+    if (tightPatternRaw.ok) {
+      assert.equal(tightPatternRaw.windowBytes, 1);
+      assert.equal(tightPatternRaw.matchedLines, 1);
+      assert.equal(tightPatternRaw.truncated, true);
+      assert.ok(
+        Buffer.byteLength(tightPatternRaw.content, "utf8") <= 1,
+        `pattern output exceeded maxBytes=1: ${JSON.stringify(tightPatternRaw.content)}`,
+      );
+    }
+
+    // UTF-8 split byte reports exact raw file windowBytes and bounds encoded output to <= maxBytes
+    await writeFile(path.join(utf8JobDir, "output.log"), Buffer.from("中文测试", "utf8")); // 12 raw bytes
+    const utf8Slice = await jobTool.execute(
+      { action: "logs", jobId: logJobId, offset: 1, maxBytes: 1 },
+      ctxMine,
+    );
+    assert.equal(utf8Slice.isError, false);
+    assert.match(utf8Slice.text ?? "", /bytes 1\.\.2 of 12/);
+
+    // Invalid non-UTF-8 raw bytes (0xff) must still stay <= maxBytes after decoding
+    await writeFile(path.join(utf8JobDir, "output.log"), Buffer.alloc(16, 0xff));
+    const binLogs = await manager.getJobLogs({ jobId: logJobId, offset: 0, maxBytes: 1 });
+    assert.equal(binLogs.ok, true);
+    if (binLogs.ok) {
+      assert.equal(binLogs.windowBytes, 1);
+      assert.equal(binLogs.truncated, true);
+      assert.ok(
+        Buffer.byteLength(binLogs.content, "utf8") <= 1,
+        `non-UTF-8 getJobLogs(maxBytes=1) exceeded budget: ${Buffer.byteLength(binLogs.content, "utf8")}`,
+      );
+    }
+  } finally {
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Host mutation safety, queued target binding, mid-probe invalid settings, lock error cleanup, live ECONNRESET retry bound, binary notification budget, and host='auto' fallback", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-reg-")));
+  const workDir = path.join(root, "work");
+  const remoteCacheDir = path.join(root, "rcache");
+  await mkdir(workDir, { recursive: true });
+
+  try {
+    // 1. Mutating host target mid-probe rejects stale probe; explicit host="auto" works when no literal "auto" host exists
+    const stateDir1 = path.join(root, "state-mut");
+    const hostOld: HostConfig = {
+      name: "worker",
+      sshTarget: "old.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 2,
+      maxRepoConcurrency: 2,
+    };
+    const hostNew: HostConfig = {
+      name: "worker",
+      sshTarget: "new.example.com",
+      forwardAgent: false,
+      remoteCacheDir,
+      maxConcurrency: 2,
+      maxRepoConcurrency: 2,
+    };
+    const { settings, update } = makeSettingsController({ hosts: [hostOld] });
+    let releaseProbe!: () => void;
+    let probeStartedResolve!: () => void;
+    const probeStarted = new Promise<void>((r) => {
+      probeStartedResolve = r;
+    });
+    const probeGate = new Promise<void>((r) => {
+      releaseProbe = r;
+    });
+    let pauseFirstProbe = true;
+    const probedTargets: string[] = [];
+
+    const transport = makeLocalShTransport((host, opts) => {
+      const isProbe = opts.tarEntries.some((e) => e.name === "tc_count");
+      if (!isProbe) return null;
+      probedTargets.push(host.sshTarget);
+      const marker = String(opts.tarEntries.find((e) => e.name === "m_marker")?.data ?? "");
+      const lines = [
+        `HOSTNAME=${host.sshTarget}`,
+        `PLATFORM=linux`,
+        `ARCH=amd64`,
+        `CPUS=8`,
+        `MEM_TOTAL=17179869184`,
+        `MEM_FREE=8589934592`,
+        `LOAD_AVG=1.00 1.00 1.00`,
+        `DISK_FREE=53687091200`,
+        `TOOLCHAIN=go\t/usr/local/go/bin/go\tgo version go1.25.7 linux/amd64`,
+      ];
+      const script = lines.map((l) => `printf '%s %s\\n' "$1" '${l}' >&2`).join("; ");
+      if (pauseFirstProbe) {
+        pauseFirstProbe = false;
+        const child = spawn("/bin/sh", ["-c", `read _go; ${script}`, "_", marker], {
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+        });
+        probeStartedResolve();
+        void probeGate.then(() => {
+          child.stdin?.write("go\n");
+          child.stdin?.end();
+        });
+        return child;
+      }
+      const child = spawn("/bin/sh", ["-c", script, "_", marker], {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: true,
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end();
+      return child;
+    });
+
+    const td1 = new AbortController();
+    const mgr1 = new RemoteExecManager({
+      stateDir: stateDir1,
+      settings,
+      teardownSignal: td1.signal,
+      transport,
+    });
+    await mgr1.startupPromise;
+
+    const mutatingSubmit = mgr1.submitJob({
+      host: "auto",
+      name: "stale-probe-check",
+      command: "echo SHOULD_NOT_RUN_ON_NEW",
+      sync: { mode: "none", cwd: workDir },
+      requireToolchains: ["go"],
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    await probeStarted;
+    // Mutate `worker` from old.example.com -> new.example.com BEFORE old probe finishes
+    update({
+      status: "ready",
+      revision: "2",
+      values: remoteExecSettingsSchema.parse({ hosts: [hostNew] }),
+    });
+    releaseProbe();
+
+    const staleRes = await mutatingSubmit;
+    assert.equal(staleRes.ok, false, "must refuse to dispatch onto unprobed mutated host target");
+    if (!staleRes.ok) {
+      assert.equal(staleRes.code, "no_eligible_host");
+      assert.match(staleRes.message, /config changed during probe/);
+    }
+    assert.deepEqual(probedTargets, ["old.example.com"]);
+
+    // 2. Subsequent explicit host="auto" (no literal "auto" host configured) probes new.example.com and succeeds!
+    const autoRes = await mgr1.submitJob({
+      host: "auto",
+      name: "valid-auto-fallback",
+      command: "echo AUTO_OK",
+      sync: { mode: "none", cwd: workDir },
+      requireToolchains: ["go"],
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(autoRes.ok, true);
+    if (autoRes.ok) {
+      assert.equal(autoRes.host.sshTarget, "new.example.com");
+      const done = await waitTerminal(mgr1, autoRes.job.jobId, 5_000);
+      assert.equal(done.status, "succeeded");
+    }
+
+    // 3. Queued job fails closed if its bound host target mutates before dispatch (never executes on unprobed target!)
+    const workDirQ = path.join(root, "work-q");
+    await mkdir(workDirQ, { recursive: true });
+    update({
+      status: "ready",
+      revision: "3",
+      values: remoteExecSettingsSchema.parse({
+        hosts: [{ ...hostNew, maxConcurrency: 1 }],
+      }),
+    });
+    const busyJob = await mgr1.submitJob({
+      host: "auto",
+      name: "occupy-slot",
+      command: "sleep 10",
+      sync: { mode: "none", cwd: workDir },
+      requireToolchains: ["go"],
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    const queuedMutate = await mgr1.submitJob({
+      host: "auto",
+      name: "queued-target-check",
+      command: "echo SHOULD_FAIL_ON_MUTATION",
+      sync: { mode: "none", cwd: workDirQ },
+      requireToolchains: ["go"],
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(busyJob.ok, true);
+    assert.equal(queuedMutate.ok, true);
+    if (queuedMutate.ok) assert.equal(queuedMutate.job.status, "queued");
+    // Mutate target to a third unprobed host + increase maxConcurrency to 2
+    update({
+      status: "ready",
+      revision: "4",
+      values: remoteExecSettingsSchema.parse({
+        hosts: [{ ...hostNew, sshTarget: "unprobed-third.example.com", maxConcurrency: 2 }],
+      }),
+    });
+    if (queuedMutate.ok) {
+      const qDone = await waitTerminal(mgr1, queuedMutate.job.jobId, 5_000);
+      assert.equal(qDone.status, "failed");
+      assert.equal(qDone.error, "host_config_changed_while_queued");
+    }
+    if (busyJob.ok) await mgr1.killJob(busyJob.job.jobId);
+
+    // 4. Settings becoming invalid mid-probe MUST reject submission inside StateMutex (fail closed!)
+    let releaseInvalidProbe!: () => void;
+    let invalidProbeStartedResolve!: () => void;
+    const invalidProbeStarted = new Promise<void>((r) => {
+      invalidProbeStartedResolve = r;
+    });
+    const invalidProbeGate = new Promise<void>((r) => {
+      releaseInvalidProbe = r;
+    });
+    const stateDirInv = path.join(root, "state-inv");
+    const { settings: invSettings, update: updateInv } = makeSettingsController({ hosts: [hostOld] });
+    const tdInv = new AbortController();
+    const mgrInv = new RemoteExecManager({
+      stateDir: stateDirInv,
+      settings: invSettings,
+      teardownSignal: tdInv.signal,
+      transport: makeLocalShTransport((host, opts) => {
+        if (!opts.tarEntries.some((e) => e.name === "tc_count")) return null;
+        const marker = String(opts.tarEntries.find((e) => e.name === "m_marker")?.data ?? "");
+        const lines = [
+          `HOSTNAME=${host.sshTarget}`,
+          `PLATFORM=linux`,
+          `ARCH=amd64`,
+          `CPUS=8`,
+          `MEM_TOTAL=17179869184`,
+          `MEM_FREE=8589934592`,
+          `LOAD_AVG=1.00 1.00 1.00`,
+          `DISK_FREE=53687091200`,
+        ];
+        const script = lines.map((l) => `printf '%s %s\\n' "$1" '${l}' >&2`).join("; ");
+        const child = spawn("/bin/sh", ["-c", `read _go; ${script}`, "_", marker], {
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+        });
+        invalidProbeStartedResolve();
+        void invalidProbeGate.then(() => {
+          child.stdin?.write("go\n");
+          child.stdin?.end();
+        });
+        return child;
+      }),
+    });
+    await mgrInv.startupPromise;
+    const invSubmit = mgrInv.submitJob({
+      host: "auto",
+      name: "mid-probe-invalid",
+      command: "echo NEVER",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    await invalidProbeStarted;
+    updateInv({ status: "invalid", revision: "2", error: "broken host config" });
+    releaseInvalidProbe();
+    const invRes = await invSubmit;
+    assert.equal(invRes.ok, false);
+    if (!invRes.ok) assert.equal(invRes.code, "invalid_settings");
+    tdInv.abort();
+    await mgrInv.dispose();
+
+    // 5. Non-UTF-8 (0xff) stdout stays strictly <= 1536 UTF-8 bytes in success notification AND emits Truncated hint
+    const stateDirBin = path.join(root, "state-bin");
+    const binNotifs: string[] = [];
+    const tdBin = new AbortController();
+    const mgrBin = new RemoteExecManager({
+      stateDir: stateDirBin,
+      settings: makeSettingsController({ hosts: [hostNew] }).settings,
+      teardownSignal: tdBin.signal,
+      transport: makeLocalShTransport(),
+      paseo: {
+        agents: {
+          ref: () => ({
+            send: async () => ({}),
+            notify: async (prompt) => {
+              binNotifs.push(prompt);
+              return {};
+            },
+          }),
+        },
+      },
+    });
+    await mgrBin.startupPromise;
+    const binSub = await mgrBin.submitJob({
+      host: "worker",
+      name: "binary-stdout",
+      command: `node -e "process.stdout.write(Buffer.alloc(2000, 0xff))"`,
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_bin", agentTitle: "Bin", workspaceId: null },
+    });
+    assert.equal(binSub.ok, true);
+    if (binSub.ok) {
+      await mgrBin.promoteToBackground(binSub.job.jobId);
+      await waitTerminal(mgrBin, binSub.job.jobId, 8_000);
+      await waitUntil(() => binNotifs.length === 1, 5_000);
+      const prompt = binNotifs[0]!;
+      assert.match(prompt, /Truncated \(/);
+      const tailMatch = /tail_output:\n([\s\S]*?)\nTruncated \(/.exec(prompt);
+      assert.ok(tailMatch, "expected tail_output section before Truncated hint");
+      assert.ok(
+        Buffer.byteLength(tailMatch[1]!, "utf8") <= 1_536,
+        `binary tail_output exceeded 1536 UTF-8 bytes: ${Buffer.byteLength(tailMatch[1]!, "utf8")}`,
+      );
+    }
+    tdBin.abort();
+    await mgrBin.dispose();
+
+    td1.abort();
+    await mgr1.dispose();
+
+    // 6. RunnerLock.acquire() throwing a real non-EEXIST FS error (EISDIR on runner.lock) clears synchronously seeded cold-start activities
+    const stateDirBlocked = path.join(root, "state-eacces");
+    await mkdir(stateDirBlocked, { recursive: true });
+    await writeFile(
+      path.join(stateDirBlocked, "state.json"),
+      JSON.stringify({
+        version: 2,
+        activeJobs: [],
+        historyJobs: [],
+        quarantined: [],
+        pendingNotifications: [
+          {
+            jobId: "rjob_seed000000000002",
+            agentId: "ag_seed2",
+            messageId: "remote-exec:notify:rjob_seed000000000002",
+            prompt: "done",
+            delivery: "notification",
+            label: "worker · seed2",
+            attempts: 0,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+    // Make runner.lock path a directory so open(..., "wx") fails with EEXIST? Even better: place a directory at runner.lock AND read-only stateDir!
+    // Creating a directory at runner.lock causes readFileSync/unlink/open on runner.lock to throw EISDIR (a real non-EEXIST FS error!).
+    await mkdir(path.join(stateDirBlocked, "runner.lock"));
+    const liveActs = new Set<string>();
+    const tdBlocked = new AbortController();
+    const mgrBlocked = new RemoteExecManager({
+      stateDir: stateDirBlocked,
+      settings: makeSettingsController({ hosts: [hostNew] }).settings,
+      teardownSignal: tdBlocked.signal,
+      transport: makeLocalShTransport(),
+    });
+    const stopAct = bindRemoteExecActivities(mgrBlocked, {
+      upsert(input: { id: string }) {
+        liveActs.add(input.id);
+        return { update() {}, remove() { liveActs.delete(input.id); } };
+      },
+      remove(_a: string, id: string) {
+        liveActs.delete(id);
+      },
+      clearAgent() {},
+    } as never);
+    assert.equal(liveActs.has("rjob_seed000000000002"), true, "seeded activity published synchronously before lock acquire");
+    await mgrBlocked.startupPromise;
+    assert.equal(mgrBlocked.isAvailable, false);
+    assert.equal(liveActs.size, 0, "seeded activity MUST be cleared when lock.acquire throws non-EEXIST error");
+    stopAct();
+    tdBlocked.abort();
+    await mgrBlocked.dispose();
+
+    // 7. Live manager receiving ECONNRESET on ref.notify consumes retry budget and drops after MAX_NOTIFY_RETRIES (5)
+    const stateDir3 = path.join(root, "state-w3");
+    await mkdir(stateDir3, { recursive: true });
+    await writeFile(
+      path.join(stateDir3, "state.json"),
+      JSON.stringify({
+        version: 2,
+        activeJobs: [],
+        historyJobs: [],
+        quarantined: [],
+        pendingNotifications: [
+          {
+            jobId: "rjob_econn00000000001",
+            agentId: "ag_econn",
+            messageId: "remote-exec:notify:rjob_econn00000000001",
+            prompt: "done",
+            delivery: "notification",
+            label: "worker · econn",
+            attempts: 0,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    );
+    let econnCalls = 0;
+    const td3 = new AbortController();
+    const mgr3 = new RemoteExecManager({
+      stateDir: stateDir3,
+      settings: makeSettingsController({ hosts: [hostNew] }).settings,
+      teardownSignal: td3.signal,
+      notifyFlushIntervalMs: 25,
+      transport: makeLocalShTransport(),
+      paseo: {
+        agents: {
+          ref: () => ({
+            send: async () => ({}),
+            notify: async () => {
+              econnCalls += 1;
+              throw new Error("socket ECONNRESET");
+            },
+          }),
+        },
+      },
+    });
+    await mgr3.startupPromise;
+    await waitUntil(async () => {
+      const st = JSON.parse(await readFile(path.join(stateDir3, "state.json"), "utf8")) as {
+        pendingNotifications: unknown[];
+      };
+      return st.pendingNotifications.length === 0;
+    }, 5_000, "live ECONNRESET failures must exhaust MAX_NOTIFY_RETRIES and clear pending notification");
+    assert.equal(econnCalls, 5);
+    td3.abort();
+    await mgr3.dispose();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

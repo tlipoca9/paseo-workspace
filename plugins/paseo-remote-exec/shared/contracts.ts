@@ -586,10 +586,12 @@ export type ManagerErrorCode =
   | "runner_unavailable"
   | "invalid_settings"
   | "host_not_found"
+  | "no_eligible_host"
   | "queue_full"
   | "repo_quarantined"
   | "cwd_quarantined"
   | "job_not_found"
+  | "ambiguous_job_id"
   | "invalid_input";
 
 // ---------- Client Dashboard RPC & Subscription Contracts ----------
@@ -712,10 +714,12 @@ const managerErrorCodeSchema = z.enum([
   "runner_unavailable",
   "invalid_settings",
   "host_not_found",
+  "no_eligible_host",
   "queue_full",
   "repo_quarantined",
   "cwd_quarantined",
   "job_not_found",
+  "ambiguous_job_id",
   "invalid_input",
 ]);
 
@@ -759,6 +763,7 @@ export const remoteExecLogsRpc = defineRpc({
       offset: z.number().int(),
       totalBytes: z.number().int(),
       truncated: z.boolean(),
+      windowBytes: z.number().int().optional(),
     }),
     z.object({ ok: z.literal(false), code: managerErrorCodeSchema, message: z.string() }),
   ]),

@@ -718,7 +718,7 @@ function HostDetailModal({
                   {sortedToolchains.length === 0 ? (
                     <div className="re-host-idle">暂无已探测工具链信息</div>
                   ) : (
-                    <div className="re-table-scroll">
+                    <div className="re-detail-table-wrap">
                       <table className="re-table re-tc-table">
                         <thead>
                           <tr>
@@ -748,7 +748,7 @@ function HostDetailModal({
                         近期历史任务（{hostHistory.length}）
                       </h3>
                     </div>
-                    <div className="re-table-scroll">
+                    <div className="re-detail-table-wrap">
                       <table className="re-table">
                         <thead>
                           <tr>
