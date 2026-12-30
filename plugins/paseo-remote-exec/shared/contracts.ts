@@ -1,7 +1,8 @@
-import { defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const REMOTE_EXEC_PLUGIN_ID = "paseo-remote-exec";
+export const REMOTE_HOSTS_SCREEN_ID = "remote-hosts";
 
 // Hard safety & memory bounds
 export const MAX_COMMAND_CHARS = 65_536;
@@ -485,6 +486,7 @@ export interface ToolchainInfo {
 }
 
 export type HostProbeStatus = "online" | "offline" | "auth_failed" | "timeout";
+export type HostDisplayStatus = HostProbeStatus | "probing";
 
 export interface HostProbeResult {
   status: HostProbeStatus;
@@ -518,6 +520,8 @@ export interface RemoteJobSnapshot {
   status: JobStatus;
   queuePosition: number | null;
   owner: JobOwner;
+  notifyOnCompletion: boolean;
+  waitMode: "short_wait" | "background";
   enqueuedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -526,6 +530,23 @@ export interface RemoteJobSnapshot {
   logBytes: number;
   logTruncated: boolean;
   logEvicted: boolean;
+}
+
+export interface HostActiveJobSummary {
+  jobId: string;
+  name: string;
+  command: string;
+  syncMode: "git-patch" | "branch" | "none";
+  cwd: string | null;
+  status: JobStatus;
+  queuePosition: number | null;
+  repoName: string | null;
+  slotId: number | null;
+  owner: JobOwner;
+  notifyOnCompletion: boolean;
+  waitMode: "short_wait" | "background";
+  enqueuedAt: string;
+  startedAt: string | null;
 }
 
 export interface HostInventoryEntry {
@@ -542,18 +563,23 @@ export interface HostInventoryEntry {
     runningCount: number;
     queuedCount: number;
   };
-  activeJobs: Array<{
-    jobId: string;
-    name: string;
-    status: JobStatus;
-    queuePosition: number | null;
-    repoName: string | null;
-    slotId: number | null;
-    owner: JobOwner;
-    enqueuedAt: string;
-    startedAt: string | null;
-  }>;
+  activeJobs: HostActiveJobSummary[];
   quarantinedResources: QuarantinedResource[];
+}
+
+export interface DashboardHostEntry extends Omit<HostInventoryEntry, "status" | "probedAt"> {
+  status: HostDisplayStatus;
+  probedAt: string | null;
+}
+
+export interface RemoteDashboardSnapshot {
+  updatedAt: string;
+  runnerAvailable: boolean;
+  settingsError: string | null;
+  hosts: DashboardHostEntry[];
+  activeJobs: RemoteJobSnapshot[];
+  historyJobs: RemoteJobSnapshot[];
+  quarantined: QuarantinedResource[];
 }
 
 export type ManagerErrorCode =
@@ -565,3 +591,198 @@ export type ManagerErrorCode =
   | "cwd_quarantined"
   | "job_not_found"
   | "invalid_input";
+
+// ---------- Client Dashboard RPC & Subscription Contracts ----------
+
+const jobStatusSchema = z.enum([
+  "queued",
+  "syncing",
+  "running",
+  "succeeded",
+  "failed",
+  "timed_out",
+  "canceled",
+]);
+
+const jobOwnerSchema = z.object({
+  agentId: z.string().nullable(),
+  agentTitle: z.string().nullable(),
+  workspaceId: z.string().nullable(),
+});
+
+const machineInfoSchema = z.object({
+  hostname: z.string(),
+  platform: z.string(),
+  arch: z.string(),
+  cpus: z.number(),
+  memoryTotalBytes: z.number(),
+  memoryFreeBytes: z.number(),
+  loadAvg: z.tuple([z.number(), z.number(), z.number()]),
+  diskFreeBytes: z.number().nullable(),
+});
+
+const toolchainInfoSchema = z.object({
+  name: z.string(),
+  version: z.string(),
+  path: z.string(),
+});
+
+const quarantinedResourceSchema = z.object({
+  hostName: z.string(),
+  resourceKey: z.string(),
+  slotId: z.number().int().nullable(),
+  jobId: z.string(),
+  remoteCacheDir: z.string(),
+  reason: z.string(),
+  quarantinedAt: z.string(),
+});
+
+const remoteJobSnapshotSchema: z.ZodType<RemoteJobSnapshot> = z.object({
+  jobId: z.string(),
+  hostName: z.string(),
+  sshTarget: z.string(),
+  name: z.string(),
+  command: z.string(),
+  syncMode: z.enum(["git-patch", "branch", "none"]),
+  repoKey: z.string().nullable(),
+  repoName: z.string().nullable(),
+  cwd: z.string().nullable(),
+  slotId: z.number().int().nullable(),
+  status: jobStatusSchema,
+  queuePosition: z.number().int().nullable(),
+  owner: jobOwnerSchema,
+  notifyOnCompletion: z.boolean(),
+  waitMode: z.enum(["short_wait", "background"]),
+  enqueuedAt: z.string(),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  exitCode: z.number().int().nullable(),
+  error: z.string().nullable(),
+  logBytes: z.number(),
+  logTruncated: z.boolean(),
+  logEvicted: z.boolean(),
+});
+
+const hostActiveJobSummarySchema: z.ZodType<HostActiveJobSummary> = z.object({
+  jobId: z.string(),
+  name: z.string(),
+  command: z.string(),
+  syncMode: z.enum(["git-patch", "branch", "none"]),
+  cwd: z.string().nullable(),
+  status: jobStatusSchema,
+  queuePosition: z.number().int().nullable(),
+  repoName: z.string().nullable(),
+  slotId: z.number().int().nullable(),
+  owner: jobOwnerSchema,
+  notifyOnCompletion: z.boolean(),
+  waitMode: z.enum(["short_wait", "background"]),
+  enqueuedAt: z.string(),
+  startedAt: z.string().nullable(),
+});
+
+const dashboardHostEntrySchema: z.ZodType<DashboardHostEntry> = z.object({
+  name: z.string(),
+  sshTarget: z.string(),
+  status: z.enum(["online", "offline", "auth_failed", "timeout", "probing"]),
+  probedAt: z.string().nullable(),
+  error: z.string().nullable(),
+  machine: machineInfoSchema.nullable(),
+  toolchains: z.array(toolchainInfoSchema),
+  capacity: z.object({
+    maxConcurrency: z.number().int(),
+    maxRepoConcurrency: z.number().int(),
+    runningCount: z.number().int(),
+    queuedCount: z.number().int(),
+  }),
+  activeJobs: z.array(hostActiveJobSummarySchema),
+  quarantinedResources: z.array(quarantinedResourceSchema),
+});
+
+export const remoteDashboardSnapshotSchema: z.ZodType<RemoteDashboardSnapshot> = z.object({
+  updatedAt: z.string(),
+  runnerAvailable: z.boolean(),
+  settingsError: z.string().nullable(),
+  hosts: z.array(dashboardHostEntrySchema),
+  activeJobs: z.array(remoteJobSnapshotSchema),
+  historyJobs: z.array(remoteJobSnapshotSchema),
+  quarantined: z.array(quarantinedResourceSchema),
+});
+
+const managerErrorCodeSchema = z.enum([
+  "runner_unavailable",
+  "invalid_settings",
+  "host_not_found",
+  "queue_full",
+  "repo_quarantined",
+  "cwd_quarantined",
+  "job_not_found",
+  "invalid_input",
+]);
+
+export const remoteExecSubscribe = defineSubscription({
+  name: "remote-exec.subscribe",
+  input: z.object({}),
+  event: remoteDashboardSnapshotSchema,
+});
+
+export const remoteExecRefreshRpc = defineRpc({
+  name: "remote-exec.refresh",
+  input: z.object({}),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), snapshot: remoteDashboardSnapshotSchema }),
+    z.object({ ok: z.literal(false), code: managerErrorCodeSchema, message: z.string() }),
+  ]),
+});
+
+export const remoteExecKillRpc = defineRpc({
+  name: "remote-exec.kill",
+  input: z.object({ jobId: z.string().min(1) }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), job: remoteJobSnapshotSchema }),
+    z.object({ ok: z.literal(false), code: managerErrorCodeSchema, message: z.string() }),
+  ]),
+});
+
+export const remoteExecLogsRpc = defineRpc({
+  name: "remote-exec.logs",
+  input: z.object({
+    jobId: z.string().min(1),
+    offset: z.number().int().min(0).optional(),
+    maxBytes: z.number().int().min(256).max(262_144).optional(),
+    tail: z.boolean().optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      job: remoteJobSnapshotSchema,
+      content: z.string(),
+      offset: z.number().int(),
+      totalBytes: z.number().int(),
+      truncated: z.boolean(),
+    }),
+    z.object({ ok: z.literal(false), code: managerErrorCodeSchema, message: z.string() }),
+  ]),
+});
+
+export const remoteExecClearQuarantineRpc = defineRpc({
+  name: "remote-exec.clear-quarantine",
+  input: z.object({
+    hostName: z.string().min(1).optional(),
+    force: z.boolean().optional(),
+  }),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      cleared: z.number().int(),
+      remaining: z.number().int(),
+      details: z.array(
+        z.object({
+          jobId: z.string(),
+          hostName: z.string(),
+          outcome: z.string(),
+        }),
+      ),
+    }),
+    z.object({ ok: z.literal(false), code: managerErrorCodeSchema, message: z.string() }),
+  ]),
+});

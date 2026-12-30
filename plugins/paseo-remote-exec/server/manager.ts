@@ -1,6 +1,6 @@
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { createWriteStream, type WriteStream } from "node:fs";
+import { createWriteStream, unlinkSync, type WriteStream } from "node:fs";
 import {
   mkdir,
   open,
@@ -37,6 +37,8 @@ import {
   remoteExecSettingsSchema,
   safeEnvMapSchema,
   sanitizeRemoteUrl,
+  type DashboardHostEntry,
+  type HostActiveJobSummary,
   type HostConfig,
   type HostInventoryEntry,
   type HostProbeResult,
@@ -44,10 +46,20 @@ import {
   type JobStatus,
   type ManagerErrorCode,
   type QuarantinedResource,
+  type RemoteDashboardSnapshot,
   type RemoteExecSettings,
   type RemoteJobSnapshot,
 } from "../shared/contracts.ts";
 import { formatDevCloudProbeError } from "./devcloud.ts";
+import {
+  ensureDriverScript,
+  isLocalProcessAliveWithIdentity,
+  readLocalProcessStartTimeSync,
+  type DetachedDriverExit,
+  type DetachedDriverMeta,
+  type DetachedDriverPhase,
+  type DetachedDriverSpec,
+} from "./driver-script.ts";
 import { deriveRepoKey } from "./git-sync.ts";
 import {
   isEsrch,
@@ -80,12 +92,21 @@ import {
   OpenSshTransport,
   type SshTransport,
 } from "./ssh-transport.ts";
-import type { TarEntryInput } from "./tar.ts";
+import { buildUstarTar, type TarEntryInput } from "./tar.ts";
 
 export type NotificationPaseoApi = Pick<PluginServerPaseoApi, "agents">;
 
+export interface RemoteExecActivityEntry {
+  readonly id: string;
+  readonly agentId: string;
+  readonly label: string;
+  readonly wakesAgent: boolean;
+}
+
 const MAX_NOTIFY_RETRIES = 5;
 const NOTIFY_FLUSH_INTERVAL_MS = 10_000;
+const FAILED_PROBE_COOLDOWN_MS = 30_000;
+const DRIVER_POLL_INTERVAL_MS = 250;
 const DEFAULT_REMOTE_CACHE_DIR = "~/.cache/paseo-remote-exec";
 
 type JobSyncSpec =
@@ -131,6 +152,9 @@ interface PersistedJob {
   owner: JobOwner;
   notifyOnCompletion: boolean;
   waitMode: "short_wait" | "background";
+  driverMode: "in_process" | "detached";
+  driverPid: number | null;
+  driverStartTime: string | null;
   enqueuedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -204,6 +228,9 @@ const persistedJobSchema: z.ZodType<PersistedJob> = z.object({
   }),
   notifyOnCompletion: z.boolean(),
   waitMode: z.enum(["short_wait", "background"]),
+  driverMode: z.enum(["in_process", "detached"]).optional().default("in_process"),
+  driverPid: z.number().int().positive().nullable().optional().default(null),
+  driverStartTime: z.string().nullable().optional().default(null),
   enqueuedAt: z.string(),
   startedAt: z.string().nullable(),
   finishedAt: z.string().nullable(),
@@ -285,6 +312,8 @@ export interface RemoteExecManagerOptions {
   disposeRemoteKillBudgetMs?: number;
   postExitEofGraceMs?: number;
   notifyFlushIntervalMs?: number;
+  driverPollIntervalMs?: number;
+  nodeBinary?: string;
 }
 
 function isAgentNotFoundError(err: unknown): boolean {
@@ -360,6 +389,8 @@ export class RemoteExecManager {
   private readonly disposeRemoteKillBudgetMs: number;
   private readonly postExitEofGraceMs: number;
   private readonly notifyFlushIntervalMs: number;
+  private readonly driverPollIntervalMs: number;
+  private readonly nodeBinary: string;
 
   private paseo: NotificationPaseoApi | null;
   private daemonReadyResolved = false;
@@ -379,15 +410,33 @@ export class RemoteExecManager {
   private disposed = false;
   private settingsUnsub: (() => void) | null = null;
   private notifyTimer: ReturnType<typeof setInterval> | null = null;
+  private driverPollTimer: ReturnType<typeof setInterval> | null = null;
 
   private readonly pendingJobEnvs = new Map<string, Record<string, string>>();
   private readonly liveExecutions = new Map<string, LiveExecution>();
-  private readonly probeCache = new Map<string, { result: HostProbeResult; cachedAtMs: number }>();
-  private readonly probeInFlight = new Map<string, Promise<HostProbeResult>>();
+  private readonly pendingDetachedSpawnByJob = new Map<string, Promise<void>>();
+  private readonly canceledDetachedJobs = new Set<string>();
+  private readonly reconcilingDetachedJobs = new Map<string, Promise<boolean>>();
+  private readonly killingDetachedJobs = new Map<string, Promise<void>>();
+  private readonly probeCache = new Map<
+    string,
+    { result: HostProbeResult; cachedAtMs: number; fingerprint: string }
+  >();
+  private readonly lastProbeOutcome = new Map<
+    string,
+    { result: HostProbeResult; probedAtMs: number; fingerprint: string }
+  >();
+  private readonly probeInFlight = new Map<
+    string,
+    { promise: Promise<HostProbeResult>; fingerprint: string }
+  >();
   private readonly lastIdlePruneMs = new Map<string, number>();
   private readonly settledSnapshots = new Map<string, RemoteJobSnapshot>();
   private readonly settlementWaiters = new Map<string, Set<(snap: RemoteJobSnapshot | null) => void>>();
   private readonly notifyingJobIds = new Set<string>();
+  private readonly changeListeners = new Set<() => void>();
+  private readonly activityListeners = new Set<() => void>();
+  private changeTimer: ReturnType<typeof setTimeout> | null = null;
 
   readonly startupPromise: Promise<void>;
 
@@ -406,6 +455,8 @@ export class RemoteExecManager {
     this.disposeRemoteKillBudgetMs = options.disposeRemoteKillBudgetMs ?? 900;
     this.postExitEofGraceMs = options.postExitEofGraceMs ?? 5_000;
     this.notifyFlushIntervalMs = options.notifyFlushIntervalMs ?? NOTIFY_FLUSH_INTERVAL_MS;
+    this.driverPollIntervalMs = options.driverPollIntervalMs ?? DRIVER_POLL_INTERVAL_MS;
+    this.nodeBinary = options.nodeBinary ?? process.execPath;
     this.lock = new RunnerLock(this.stateDir);
 
     const readyPromise = options.daemonReady ?? Promise.resolve();
@@ -437,6 +488,197 @@ export class RemoteExecManager {
     }
   }
 
+  subscribe(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  subscribeActivities(listener: () => void): () => void {
+    this.activityListeners.add(listener);
+    return () => {
+      this.activityListeners.delete(listener);
+    };
+  }
+
+  getAgentActivityEntries(): RemoteExecActivityEntry[] {
+    const entries: RemoteExecActivityEntry[] = [];
+    const seenJobIds = new Set<string>();
+
+    for (const job of this.state.activeJobs) {
+      const agentId = job.owner.agentId?.trim();
+      if (!agentId) continue;
+      seenJobIds.add(job.jobId);
+      const shortName = job.name.trim() || job.command.trim() || job.jobId;
+      entries.push({
+        id: job.jobId,
+        agentId,
+        label: `${job.hostName}: ${shortName}`,
+        wakesAgent: job.notifyOnCompletion && job.waitMode === "background",
+      });
+    }
+
+    // Hold wakesAgent=true for terminal jobs still awaiting completion prompt enqueue
+    for (const item of this.state.pendingNotifications) {
+      if (seenJobIds.has(item.jobId)) continue;
+      const agentId = item.agentId.trim();
+      if (!agentId) continue;
+      seenJobIds.add(item.jobId);
+      const hist = this.state.historyJobs.find((j) => j.jobId === item.jobId);
+      const label = hist
+        ? `${hist.hostName}: ${hist.name.trim() || hist.command.trim() || hist.jobId}`
+        : `remote-exec: ${item.jobId}`;
+      entries.push({
+        id: item.jobId,
+        agentId,
+        label,
+        wakesAgent: true,
+      });
+    }
+
+    return entries;
+  }
+
+  private notifyActivityListeners(): void {
+    if (this.isStopped || this.activityListeners.size === 0) return;
+    for (const listener of [...this.activityListeners]) {
+      try {
+        listener();
+      } catch {
+        // Never let one activity subscriber break others
+      }
+    }
+  }
+
+  private emitChange(): void {
+    this.notifyActivityListeners();
+    if (this.isStopped || this.changeListeners.size === 0) return;
+    if (this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      if (this.isStopped) return;
+      for (const listener of [...this.changeListeners]) {
+        try {
+          listener();
+        } catch {
+          // Never let one subscriber break others
+        }
+      }
+    }, 25);
+    this.changeTimer.unref?.();
+  }
+
+  private toActiveJobSummary(job: PersistedJob): HostActiveJobSummary {
+    const snap = this.toSnapshot(job);
+    return {
+      jobId: snap.jobId,
+      name: snap.name,
+      command: snap.command,
+      syncMode: snap.syncMode,
+      cwd: snap.cwd,
+      status: snap.status,
+      queuePosition: snap.queuePosition,
+      repoName: snap.repoName,
+      slotId: snap.slotId,
+      owner: snap.owner,
+      notifyOnCompletion: snap.notifyOnCompletion,
+      waitMode: snap.waitMode,
+      enqueuedAt: snap.enqueuedAt,
+      startedAt: snap.startedAt,
+    };
+  }
+
+  private hostProbeFingerprint(host: HostConfig): string {
+    return JSON.stringify({
+      sshTarget: host.sshTarget,
+      user: host.user ?? null,
+      port: host.port ?? null,
+      identityFile: host.identityFile ?? null,
+      preset: host.preset ?? null,
+      forwardAgent: host.forwardAgent,
+      remoteCacheDir: this.hostRemoteCacheDir(host),
+      extraPath: host.extraPath ?? [],
+      extraToolchains: host.extraToolchains ?? [],
+      globalToolchains: this.currentSettings.extraToolchains ?? [],
+    });
+  }
+
+  getDashboardSnapshot(options?: { triggerBackgroundProbe?: boolean }): RemoteDashboardSnapshot {
+    const nowMs = this.now();
+    const configuredHosts = [...this.currentSettings.hosts];
+    const staleHosts: HostConfig[] = [];
+
+    const hosts: DashboardHostEntry[] = configuredHosts.map((host) => {
+      const fp = this.hostProbeFingerprint(host);
+      const lastRaw = this.lastProbeOutcome.get(host.name);
+      const last = lastRaw && lastRaw.fingerprint === fp ? lastRaw : undefined;
+      const cachedRaw = this.probeCache.get(host.name);
+      const cached = cachedRaw && cachedRaw.fingerprint === fp ? cachedRaw : undefined;
+      const isOnlineFresh = cached && nowMs - cached.cachedAtMs < PROBE_CACHE_TTL_MS;
+      const isFailedCooldown =
+        last && last.result.status !== "online" && nowMs - last.probedAtMs < FAILED_PROBE_COOLDOWN_MS;
+      if (options?.triggerBackgroundProbe && !isOnlineFresh && !isFailedCooldown) {
+        staleHosts.push(host);
+      }
+
+      const hostActive = this.state.activeJobs.filter((j) => j.hostName === host.name);
+      const runningCount = hostActive.filter(
+        (j) => j.status === "syncing" || j.status === "running",
+      ).length;
+      const queuedCount = hostActive.filter((j) => j.status === "queued").length;
+
+      const probe = isOnlineFresh ? cached.result : last?.result ?? null;
+      return {
+        name: host.name,
+        sshTarget: host.sshTarget,
+        status: probe ? probe.status : "probing",
+        probedAt: probe ? probe.probedAt : null,
+        error: probe ? probe.error : null,
+        machine: probe ? probe.machine : null,
+        toolchains: probe ? probe.toolchains : [],
+        capacity: {
+          maxConcurrency: this.effectiveMaxConcurrency(host),
+          maxRepoConcurrency: this.effectiveMaxRepoConcurrency(host),
+          runningCount,
+          queuedCount,
+        },
+        activeJobs: hostActive.map((j) => this.toActiveJobSummary(j)),
+        quarantinedResources: this.state.quarantined.filter((q) => q.hostName === host.name),
+      };
+    });
+
+    if (staleHosts.length > 0 && this.runnerAvailable && !this.isStopped) {
+      void this.probeHostsBounded(staleHosts, false);
+    }
+
+    return {
+      updatedAt: new Date(nowMs).toISOString(),
+      runnerAvailable: this.runnerAvailable,
+      settingsError: this.settingsHealthy ? null : this.settingsError,
+      hosts,
+      activeJobs: this.state.activeJobs.map((j) => this.toSnapshot(j)),
+      historyJobs: this.state.historyJobs.slice(0, 30).map((j) => this.toSnapshot(j)),
+      quarantined: [...this.state.quarantined],
+    };
+  }
+
+  private async probeHostsBounded(hosts: readonly HostConfig[], refresh: boolean): Promise<Map<string, HostProbeResult>> {
+    const probes = new Map<string, HostProbeResult>();
+    const queue = [...hosts];
+    const workerCount = Math.min(4, queue.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0 && !this.isStopped) {
+          const host = queue.shift()!;
+          const res = await this.probeHost(host, refresh);
+          probes.set(host.name, res);
+        }
+      }),
+    );
+    return probes;
+  }
+
   private jobDir(jobId: string): string {
     return path.join(this.jobsDir, jobId);
   }
@@ -447,6 +689,54 @@ export class RemoteExecManager {
 
   private jobPatchPath(jobId: string): string {
     return path.join(this.jobDir(jobId), "patch.gz");
+  }
+
+  private jobEnvPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "env.json");
+  }
+
+  private jobPayloadTarPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "payload.tar");
+  }
+
+  private jobDriverSpecPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "driver-spec.json");
+  }
+
+  private jobDriverMetaPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "driver.json");
+  }
+
+  private jobDriverPhasePath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "phase.json");
+  }
+
+  private jobDriverExitPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "exit.json");
+  }
+
+  private jobDriverCancelPath(jobId: string): string {
+    return path.join(this.jobDir(jobId), "cancel.req");
+  }
+
+  private cleanupTransientJobFiles(jobId: string): void {
+    const files = [
+      this.jobPatchPath(jobId),
+      this.jobEnvPath(jobId),
+      this.jobPayloadTarPath(jobId),
+      this.jobDriverSpecPath(jobId),
+      this.jobDriverMetaPath(jobId),
+      this.jobDriverPhasePath(jobId),
+      this.jobDriverExitPath(jobId),
+      this.jobDriverCancelPath(jobId),
+    ];
+    for (const file of files) {
+      try {
+        unlinkSync(file);
+      } catch {
+        // Ignore ENOENT or already-removed transient files
+      }
+    }
   }
 
   private toSnapshot(job: PersistedJob): RemoteJobSnapshot {
@@ -472,6 +762,8 @@ export class RemoteExecManager {
       status: job.status,
       queuePosition,
       owner: { ...job.owner },
+      notifyOnCompletion: job.notifyOnCompletion,
+      waitMode: job.waitMode,
       enqueuedAt: job.enqueuedAt,
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
@@ -510,7 +802,15 @@ export class RemoteExecManager {
       void this.onSettingsUpdated();
     });
 
-    const recoveryKills: Array<{ host: HostConfig; jobId: string; remoteCacheDir: string; resourceKey: string; slotId: number | null }> = [];
+    const recoveryKills: Array<{
+      host: HostConfig;
+      jobId: string;
+      remoteCacheDir: string;
+      resourceKey: string;
+      slotId: number | null;
+    }> = [];
+    const detachedToReconcile: string[] = [];
+    let startupPlans: DispatchPlan[] = [];
 
     await this.mutex.run(async () => {
       if (this.isStopped) return;
@@ -528,12 +828,60 @@ export class RemoteExecManager {
         };
       }
 
-      // Cold-start recovery: promote short_wait -> background, fail surviving queued & running jobs
+      // Cold-start / reload recovery:
+      // - Detached-driver jobs survive reload: queued jobs stay queued and resume dispatch;
+      //   syncing/running jobs re-attach if driver is alive (or finalize cleanly if exit.json appeared).
+      // - Legacy / in-process jobs are crash-recovered as before.
       const surviving = [...this.state.activeJobs];
       for (const job of surviving) {
         if (job.waitMode === "short_wait") {
           job.waitMode = "background";
         }
+
+        if (job.driverMode === "detached") {
+          if (job.status === "queued") {
+            continue;
+          }
+          // Check exit sentinel first (job may have finished during reload)
+          const exitData = await readJsonIfExists<DetachedDriverExit>(
+            this.jobDriverExitPath(job.jobId),
+          ).catch(() => null);
+          if (exitData) {
+            detachedToReconcile.push(job.jobId);
+            continue;
+          }
+
+          // Check driver metadata & live PID identity
+          const meta = await readJsonIfExists<DetachedDriverMeta>(
+            this.jobDriverMetaPath(job.jobId),
+          ).catch(() => null);
+          if (meta && Number.isInteger(meta.driverPid) && meta.driverPid > 0) {
+            job.driverPid = meta.driverPid;
+            if (meta.driverStartTime) job.driverStartTime = meta.driverStartTime;
+          }
+
+          const alive = await isLocalProcessAliveWithIdentity(job.driverPid, job.driverStartTime);
+          if (alive) {
+            const phase = await readJsonIfExists<DetachedDriverPhase>(
+              this.jobDriverPhasePath(job.jobId),
+            ).catch(() => null);
+            if (phase?.phase === "running" && job.status === "syncing") {
+              job.status = "running";
+            }
+            detachedToReconcile.push(job.jobId);
+            continue;
+          }
+
+          // Re-check exit sentinel AFTER dead PID confirmation to avoid write-then-exit TOCTOU race
+          const exitAfterDead = await readJsonIfExists<DetachedDriverExit>(
+            this.jobDriverExitPath(job.jobId),
+          ).catch(() => null);
+          if (exitAfterDead) {
+            detachedToReconcile.push(job.jobId);
+            continue;
+          }
+        }
+
         const wasRunning = job.status === "syncing" || job.status === "running";
         const errorMsg = wasRunning ? "interrupted_by_runner_crash" : "interrupted_by_restart";
         this.finalizeJobLocked(job, {
@@ -541,7 +889,7 @@ export class RemoteExecManager {
           error: errorMsg,
           quarantineReason: wasRunning ? "interrupted_by_runner_crash" : undefined,
         });
-        void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+        this.cleanupTransientJobFiles(job.jobId);
 
         if (wasRunning) {
           const host = this.findHostByName(job.hostName);
@@ -557,6 +905,7 @@ export class RemoteExecManager {
         }
       }
 
+      startupPlans = this.drainQueueLocked();
       await this.enforceTerminalLogBudgetLocked();
       await this.cleanupOrphanJobDirsLocked();
       await this.persistStateLocked();
@@ -569,6 +918,16 @@ export class RemoteExecManager {
       void this.flushPendingNotifications();
     }, this.notifyFlushIntervalMs);
     this.notifyTimer.unref?.();
+
+    if (startupPlans.length > 0) {
+      this.launchDispatchPlans(startupPlans);
+    }
+
+    // Reconcile any detached jobs that finished during reload or re-attached live
+    for (const jobId of detachedToReconcile) {
+      await this.reconcileDetachedJob(jobId);
+    }
+    this.ensureDriverPolling();
 
     if (this.daemonReadyResolved && this.paseo) {
       void this.flushPendingNotifications();
@@ -584,6 +943,7 @@ export class RemoteExecManager {
         item.slotId,
       );
     }
+    this.emitChange();
   }
 
   private applySettingsState(state: PluginSettingsState<typeof remoteExecSettingsSchema>): void {
@@ -610,17 +970,33 @@ export class RemoteExecManager {
   }
 
   private async onSettingsUpdated(): Promise<void> {
-    if (!this.settingsHealthy || this.isStopped) return;
+    if (this.isStopped) return;
+    if (!this.settingsHealthy) {
+      this.emitChange();
+      return;
+    }
+    const hostsByName = new Map(this.currentSettings.hosts.map((h) => [h.name, h]));
     const plans = await this.mutex.run(async () => {
-      const hostNames = new Set(this.currentSettings.hosts.map((h) => h.name));
+      for (const [name, entry] of [...this.probeCache.entries()]) {
+        const host = hostsByName.get(name);
+        if (!host || this.hostProbeFingerprint(host) !== entry.fingerprint) {
+          this.probeCache.delete(name);
+        }
+      }
+      for (const [name, entry] of [...this.lastProbeOutcome.entries()]) {
+        const host = hostsByName.get(name);
+        if (!host || this.hostProbeFingerprint(host) !== entry.fingerprint) {
+          this.lastProbeOutcome.delete(name);
+        }
+      }
       let mutated = false;
       for (const job of [...this.state.activeJobs]) {
-        if (job.status === "queued" && !hostNames.has(job.hostName)) {
+        if (job.status === "queued" && !hostsByName.has(job.hostName)) {
           this.finalizeJobLocked(job, {
             status: "failed",
             error: "host_removed_from_settings",
           });
-          void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+          this.cleanupTransientJobFiles(job.jobId);
           mutated = true;
         }
       }
@@ -632,6 +1008,30 @@ export class RemoteExecManager {
     });
     if (plans.length > 0) {
       this.launchDispatchPlans(plans);
+    }
+    this.emitChange();
+    if (this.changeListeners.size > 0 && this.runnerAvailable && !this.isStopped) {
+      const nowMs = this.now();
+      const unprobed = this.currentSettings.hosts.filter((host) => {
+        const fp = this.hostProbeFingerprint(host);
+        const cached = this.probeCache.get(host.name);
+        if (cached && cached.fingerprint === fp && nowMs - cached.cachedAtMs < PROBE_CACHE_TTL_MS) {
+          return false;
+        }
+        const last = this.lastProbeOutcome.get(host.name);
+        if (
+          last &&
+          last.fingerprint === fp &&
+          last.result.status !== "online" &&
+          nowMs - last.probedAtMs < FAILED_PROBE_COOLDOWN_MS
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (unprobed.length > 0) {
+        void this.probeHostsBounded(unprobed, false);
+      }
     }
     void this.flushPendingNotifications();
   }
@@ -743,6 +1143,8 @@ export class RemoteExecManager {
     },
   ): RemoteJobSnapshot {
     this.pendingJobEnvs.delete(job.jobId);
+    this.canceledDetachedJobs.delete(job.jobId);
+    this.cleanupTransientJobFiles(job.jobId);
 
     job.status = outcome.status;
     if (outcome.exitCode !== undefined) job.exitCode = outcome.exitCode;
@@ -829,7 +1231,7 @@ export class RemoteExecManager {
           status: "failed",
           error: "host_removed_from_settings",
         });
-        void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+        this.cleanupTransientJobFiles(job.jobId);
         continue;
       }
 
@@ -846,6 +1248,7 @@ export class RemoteExecManager {
             status: "failed",
             error: "cwd_quarantined: target directory is quarantined",
           });
+          this.cleanupTransientJobFiles(job.jobId);
           continue;
         }
       } else if (job.repoKey) {
@@ -855,7 +1258,7 @@ export class RemoteExecManager {
             status: "failed",
             error: "repo_quarantined: all worktree slots for this repository are quarantined",
           });
-          void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+          this.cleanupTransientJobFiles(job.jobId);
           continue;
         }
       }
@@ -902,12 +1305,33 @@ export class RemoteExecManager {
 
   private launchDispatchPlans(plans: readonly DispatchPlan[]): void {
     for (const plan of plans) {
-      void this.executePlan(plan).catch(() => undefined);
+      const promise = this.executePlan(plan).catch(() => undefined);
+      if (plan.job.driverMode === "detached" && this.transport.buildDetachedExec) {
+        this.pendingDetachedSpawnByJob.set(plan.job.jobId, promise);
+        void promise.finally(() => {
+          if (this.pendingDetachedSpawnByJob.get(plan.job.jobId) === promise) {
+            this.pendingDetachedSpawnByJob.delete(plan.job.jobId);
+          }
+        });
+      }
     }
   }
 
   private async executePlan(plan: DispatchPlan): Promise<void> {
     const { job, host, mergedEnv } = plan;
+    if (this.canceledDetachedJobs.has(job.jobId)) {
+      await this.completeJobExecution(job.jobId, {
+        status: "canceled",
+        exitCode: null,
+        error: null,
+        logBytes: 0,
+        logTruncated: false,
+        quarantineReason: undefined,
+        needRemoteKill: false,
+      });
+      return;
+    }
+
     const marker = `__PASEO_RE_${randomBytes(16).toString("hex")}__`;
     const dir = this.jobDir(job.jobId);
     await mkdir(dir, { recursive: true });
@@ -974,7 +1398,15 @@ export class RemoteExecManager {
       tarEntries.push({ name: `p_${String(i).padStart(3, "0")}`, data: extraPath[i]! });
     }
 
-    const envPairs = Object.entries(mergedEnv);
+    const persistedEnv = await readJsonIfExists<Record<string, string>>(
+      this.jobEnvPath(job.jobId),
+    ).catch(() => null);
+    const effectiveEnv: Record<string, string> =
+      persistedEnv && typeof persistedEnv === "object"
+        ? { ...mergedEnv, ...persistedEnv }
+        : mergedEnv;
+
+    const envPairs = Object.entries(effectiveEnv);
     tarEntries.push({ name: "e_count", data: String(envPairs.length) });
     for (let i = 0; i < envPairs.length; i++) {
       const idx = String(i).padStart(3, "0");
@@ -982,6 +1414,12 @@ export class RemoteExecManager {
       tarEntries.push({ name: `e_${idx}_v`, data: envPairs[i]![1] });
     }
 
+    if (job.driverMode === "detached" && this.transport.buildDetachedExec) {
+      await this.executeDetachedPlan(job, host, tarEntries, marker, persistedEnv);
+      return;
+    }
+
+    void unlink(this.jobEnvPath(job.jobId)).catch(() => undefined);
     if (this.isStopped) return;
 
     let child: ChildProcess;
@@ -1072,6 +1510,7 @@ export class RemoteExecManager {
             if (active && active.status === "syncing") {
               active.status = "running";
               await this.persistStateLocked();
+              this.emitChange();
             }
           });
         }
@@ -1198,6 +1637,525 @@ export class RemoteExecManager {
     });
   }
 
+  // ---------- Detached Local SSH Driver (Survives Plugin Reload & Restart) ----------
+
+  private async executeDetachedPlan(
+    job: PersistedJob,
+    host: HostConfig,
+    tarEntries: readonly TarEntryInput[],
+    marker: string,
+    persistedEnv: Record<string, string> | null,
+  ): Promise<void> {
+    const revertToQueuedOnStop = async () => {
+      await this.mutex.run(async () => {
+        const active = this.state.activeJobs.find((j) => j.jobId === job.jobId);
+        if (!active || active.driverPid !== null) return;
+        active.status = "queued";
+        active.slotId = null;
+        active.startedAt = null;
+        await this.persistStateLocked();
+      });
+    };
+
+    const abortCanceledBeforeSpawn = async () => {
+      void unlink(this.jobPayloadTarPath(job.jobId)).catch(() => undefined);
+      void unlink(this.jobDriverSpecPath(job.jobId)).catch(() => undefined);
+      await this.completeJobExecution(job.jobId, {
+        status: "canceled",
+        exitCode: null,
+        error: null,
+        logBytes: 0,
+        logTruncated: false,
+        quarantineReason: undefined,
+        needRemoteKill: false,
+      });
+    };
+
+    if (this.canceledDetachedJobs.has(job.jobId)) {
+      await abortCanceledBeforeSpawn();
+      return;
+    }
+    if (this.isStopped) {
+      await revertToQueuedOnStop();
+      return;
+    }
+
+    let driverScriptPath: string;
+    let driverCmd: { binary: string; argv: string[] };
+    const payloadTarPath = this.jobPayloadTarPath(job.jobId);
+    const specPath = this.jobDriverSpecPath(job.jobId);
+
+    try {
+      driverScriptPath = await ensureDriverScript(this.stateDir);
+      driverCmd = this.transport.buildDetachedExec!(host, { connectTimeoutSec: 10 });
+      const tarBuf = buildUstarTar(tarEntries);
+      if (this.canceledDetachedJobs.has(job.jobId)) {
+        await abortCanceledBeforeSpawn();
+        return;
+      }
+      await writeFile(payloadTarPath, tarBuf, { mode: 0o600 });
+      const spec: DetachedDriverSpec = {
+        jobId: job.jobId,
+        binary: driverCmd.binary,
+        argv: driverCmd.argv,
+        marker,
+        payloadTarPath,
+        logPath: this.jobLogPath(job.jobId),
+        metaPath: this.jobDriverMetaPath(job.jobId),
+        phasePath: this.jobDriverPhasePath(job.jobId),
+        exitPath: this.jobDriverExitPath(job.jobId),
+        cancelPath: this.jobDriverCancelPath(job.jobId),
+        timeoutSeconds: job.timeoutSeconds,
+        postExitEofGraceMs: this.postExitEofGraceMs,
+        maxLogBytes: MAX_JOB_LOG_BYTES,
+      };
+      await writeJsonAtomic(specPath, spec);
+    } catch (err) {
+      void unlink(payloadTarPath).catch(() => undefined);
+      void unlink(specPath).catch(() => undefined);
+      if (this.canceledDetachedJobs.has(job.jobId)) {
+        await abortCanceledBeforeSpawn();
+        return;
+      }
+      if (this.isStopped) {
+        await revertToQueuedOnStop();
+        return;
+      }
+      await this.completeJobExecution(job.jobId, {
+        status: "failed",
+        exitCode: 1,
+        error: `ssh_spawn_failed: ${err instanceof Error ? err.message : String(err)}`,
+        logBytes: 0,
+        logTruncated: false,
+        quarantineReason: undefined,
+        needRemoteKill: false,
+      });
+      return;
+    }
+
+    if (this.canceledDetachedJobs.has(job.jobId)) {
+      await abortCanceledBeforeSpawn();
+      return;
+    }
+
+    if (this.isStopped) {
+      void unlink(payloadTarPath).catch(() => undefined);
+      void unlink(specPath).catch(() => undefined);
+      if (persistedEnv) {
+        await writeJsonAtomic(this.jobEnvPath(job.jobId), persistedEnv).catch(() => undefined);
+      }
+      await revertToQueuedOnStop();
+      return;
+    }
+
+    const spawnOutcome = await new Promise<
+      { ok: true; pid: number } | { ok: false; error: string }
+    >((resolve) => {
+      let settled = false;
+      const done = (res: { ok: true; pid: number } | { ok: false; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+      let child: ChildProcess;
+      try {
+        child = spawn(this.nodeBinary, [driverScriptPath, specPath], {
+          detached: true,
+          stdio: "ignore",
+        });
+      } catch (err) {
+        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      child.once("error", (err) => {
+        done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      });
+      child.once("spawn", () => {
+        child.unref();
+        if (typeof child.pid === "number" && child.pid > 0) {
+          done({ ok: true, pid: child.pid });
+        } else {
+          done({ ok: false, error: "detached driver spawned without valid pid" });
+        }
+      });
+    });
+
+    if (!spawnOutcome.ok) {
+      void unlink(payloadTarPath).catch(() => undefined);
+      void unlink(specPath).catch(() => undefined);
+      await this.completeJobExecution(job.jobId, {
+        status: "failed",
+        exitCode: 1,
+        error: `ssh_spawn_failed: ${spawnOutcome.error}`,
+        logBytes: 0,
+        logTruncated: false,
+        quarantineReason: undefined,
+        needRemoteKill: false,
+      });
+      return;
+    }
+
+    // Driver now owns payload.tar (and will unlink it); clear queued env.json from disk
+    void unlink(this.jobEnvPath(job.jobId)).catch(() => undefined);
+
+    const driverPid = spawnOutcome.pid;
+    const driverStartTime = readLocalProcessStartTimeSync(driverPid);
+
+    await this.mutex.run(async () => {
+      const active = this.state.activeJobs.find((j) => j.jobId === job.jobId);
+      if (!active) return;
+      active.driverPid = driverPid;
+      active.driverStartTime = driverStartTime;
+      await this.persistStateLocked();
+    });
+
+    this.ensureDriverPolling();
+  }
+
+  private ensureDriverPolling(): void {
+    if (this.isStopped) return;
+    const hasDetachedRunning = this.state.activeJobs.some(
+      (j) => j.driverMode === "detached" && (j.status === "syncing" || j.status === "running"),
+    );
+    if (!hasDetachedRunning) {
+      if (this.driverPollTimer) {
+        clearInterval(this.driverPollTimer);
+        this.driverPollTimer = null;
+      }
+      return;
+    }
+    if (this.driverPollTimer) return;
+    this.driverPollTimer = setInterval(() => {
+      if (this.isStopped) return;
+      void this.pollDetachedJobs();
+    }, this.driverPollIntervalMs);
+    this.driverPollTimer.unref?.();
+  }
+
+  private async pollDetachedJobs(): Promise<void> {
+    if (this.isStopped) return;
+    const candidates = this.state.activeJobs
+      .filter(
+        (j) =>
+          j.driverMode === "detached" &&
+          (j.status === "syncing" || j.status === "running") &&
+          !this.killingDetachedJobs.has(j.jobId),
+      )
+      .map((j) => j.jobId);
+
+    if (candidates.length === 0) {
+      this.ensureDriverPolling();
+      return;
+    }
+
+    await Promise.all(candidates.map((jobId) => this.reconcileDetachedJob(jobId)));
+    this.ensureDriverPolling();
+  }
+
+  private async reconcileDetachedJob(
+    jobId: string,
+    override?: { remoteKillConfirmed?: boolean; cancelRequested?: boolean },
+  ): Promise<boolean> {
+    if (this.isStopped) return false;
+    // Never let background polling race with an active killDetachedJob() finalization
+    if (!override && this.killingDetachedJobs.has(jobId)) return false;
+
+    const inFlight = this.reconcilingDetachedJobs.get(jobId);
+    if (inFlight) {
+      if (!override) return inFlight;
+      await inFlight.catch(() => false);
+      if (this.isStopped) return false;
+    }
+
+    const run = this.reconcileDetachedJobInner(jobId, override);
+    this.reconcilingDetachedJobs.set(jobId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.reconcilingDetachedJobs.get(jobId) === run) {
+        this.reconcilingDetachedJobs.delete(jobId);
+      }
+    }
+  }
+
+  private async reconcileDetachedJobInner(
+    jobId: string,
+    override?: { remoteKillConfirmed?: boolean; cancelRequested?: boolean },
+  ): Promise<boolean> {
+    if (this.isStopped) return false;
+    if (!override && this.killingDetachedJobs.has(jobId)) return false;
+
+    const current = this.state.activeJobs.find((j) => j.jobId === jobId);
+    if (!current || current.driverMode !== "detached" || current.status === "queued") {
+      return true;
+    }
+
+    // 1. Check exit sentinel first
+    const exitData = await readJsonIfExists<DetachedDriverExit>(
+      this.jobDriverExitPath(jobId),
+    ).catch(() => null);
+    if (exitData) {
+      if (!override && this.killingDetachedJobs.has(jobId)) return false;
+      await this.finalizeFromDetachedExit(jobId, exitData, override);
+      return true;
+    }
+
+    // 2. Adopt driver metadata (PID + start time) if written
+    const meta = await readJsonIfExists<DetachedDriverMeta>(
+      this.jobDriverMetaPath(jobId),
+    ).catch(() => null);
+    let effectivePid = current.driverPid;
+    let effectiveStartTime = current.driverStartTime;
+    if (meta && Number.isInteger(meta.driverPid) && meta.driverPid > 0) {
+      effectivePid = meta.driverPid;
+      effectiveStartTime = meta.driverStartTime ?? effectiveStartTime;
+      if (
+        current.driverPid !== effectivePid ||
+        current.driverStartTime !== effectiveStartTime
+      ) {
+        await this.mutex.run(async () => {
+          const active = this.state.activeJobs.find((j) => j.jobId === jobId);
+          if (!active) return;
+          active.driverPid = effectivePid;
+          active.driverStartTime = effectiveStartTime;
+          await this.persistStateLocked();
+        });
+      }
+    }
+
+    // 3. Check phase transition (syncing -> running)
+    if (current.status === "syncing") {
+      const phase = await readJsonIfExists<DetachedDriverPhase>(
+        this.jobDriverPhasePath(jobId),
+      ).catch(() => null);
+      if (phase?.phase === "running") {
+        await this.mutex.run(async () => {
+          const active = this.state.activeJobs.find((j) => j.jobId === jobId);
+          if (active && active.status === "syncing") {
+            active.status = "running";
+            await this.persistStateLocked();
+          }
+        });
+        this.emitChange();
+      }
+    }
+
+    // 4. Wait if spawn hasn't recorded a PID yet
+    if (effectivePid === null) {
+      return false;
+    }
+
+    // 5. Verify driver PID + start-time identity
+    const alive = await isLocalProcessAliveWithIdentity(effectivePid, effectiveStartTime);
+    if (alive) {
+      return false;
+    }
+
+    // 6. Re-check exit sentinel AFTER confirming dead (eliminates write-then-exit TOCTOU race)
+    const exitAfterDead = await readJsonIfExists<DetachedDriverExit>(
+      this.jobDriverExitPath(jobId),
+    ).catch(() => null);
+    if (exitAfterDead) {
+      if (!override && this.killingDetachedJobs.has(jobId)) return false;
+      await this.finalizeFromDetachedExit(jobId, exitAfterDead, override);
+      return true;
+    }
+
+    if (!override && this.killingDetachedJobs.has(jobId)) return false;
+
+    // 7. Driver vanished without writing exit.json -> crash recovery
+    const st = await stat(this.jobLogPath(jobId)).catch(() => null);
+    const logBytes = st?.isFile() ? st.size : 0;
+    const canceled = Boolean(override?.cancelRequested);
+    const confirmedDead = Boolean(override?.remoteKillConfirmed);
+    await this.completeJobExecution(jobId, {
+      status: canceled ? "canceled" : "failed",
+      exitCode: null,
+      error: canceled ? null : "interrupted_by_driver_crash",
+      logBytes,
+      logTruncated: logBytes >= MAX_JOB_LOG_BYTES,
+      quarantineReason: confirmedDead ? undefined : "interrupted_by_driver_crash",
+      needRemoteKill: !confirmedDead,
+    });
+    return true;
+  }
+
+  private async finalizeFromDetachedExit(
+    jobId: string,
+    exitData: DetachedDriverExit,
+    override?: { remoteKillConfirmed?: boolean; cancelRequested?: boolean },
+  ): Promise<void> {
+    if (this.isStopped) return;
+    const job = this.state.activeJobs.find((j) => j.jobId === jobId);
+    if (!job) return;
+
+    const canceled = Boolean(exitData.cancelRequested || override?.cancelRequested);
+
+    if (exitData.spawnError) {
+      await this.completeJobExecution(jobId, {
+        status: "failed",
+        exitCode: 1,
+        error: `ssh_spawn_failed: ${exitData.spawnError}`,
+        logBytes: exitData.logBytes,
+        logTruncated: exitData.logTruncated,
+        quarantineReason: undefined,
+        needRemoteKill: false,
+      });
+      return;
+    }
+
+    if (exitData.parsedExit) {
+      const p = exitData.parsedExit;
+      const isCanceled = Boolean(p.canceled || canceled);
+      const isTimedOut = Boolean(p.timedOut || exitData.localTimedOut);
+      let finalStatus: "succeeded" | "failed" | "timed_out" | "canceled";
+      if (isCanceled) finalStatus = "canceled";
+      else if (isTimedOut) finalStatus = "timed_out";
+      else if (p.exitCode === 0 && !p.error) finalStatus = "succeeded";
+      else finalStatus = "failed";
+
+      const quarantineReason = p.ownershipUncertain
+        ? "remote_ownership_uncertain: remote process group did not terminate cleanly"
+        : undefined;
+
+      await this.completeJobExecution(jobId, {
+        status: finalStatus,
+        exitCode: p.exitCode,
+        error: p.error ?? (isTimedOut ? `Timed out after ${job.timeoutSeconds}s` : null),
+        logBytes: exitData.logBytes,
+        logTruncated: exitData.logTruncated,
+        quarantineReason,
+        needRemoteKill: false,
+      });
+      return;
+    }
+
+    // Exited without parsed EXIT= marker -> enforce quarantine unless remote kill was confirmed
+    const finalStatus: "failed" | "timed_out" | "canceled" = canceled
+      ? "canceled"
+      : exitData.localTimedOut
+        ? "timed_out"
+        : "failed";
+    const errText = canceled
+      ? null
+      : exitData.localTimedOut
+        ? `Timed out after ${job.timeoutSeconds}s (local fallback)`
+        : `ssh_connection_lost: ssh exited (${exitData.sshExitCode ?? "signal"}) before remote completion marker`;
+    const confirmedDead = Boolean(override?.remoteKillConfirmed);
+    const quarantineReason = confirmedDead
+      ? undefined
+      : "remote_outcome_unverified: ssh ended before remote completion marker";
+
+    await this.completeJobExecution(jobId, {
+      status: finalStatus,
+      exitCode: exitData.sshExitCode,
+      error: errText,
+      logBytes: exitData.logBytes,
+      logTruncated: exitData.logTruncated,
+      quarantineReason,
+      needRemoteKill: !confirmedDead,
+    });
+  }
+
+  private killDetachedJob(jobId: string): Promise<void> {
+    const existing = this.killingDetachedJobs.get(jobId);
+    if (existing) return existing;
+
+    const run = this.killDetachedJobInner(jobId);
+    this.killingDetachedJobs.set(jobId, run);
+    void run.finally(() => {
+      if (this.killingDetachedJobs.get(jobId) === run) {
+        this.killingDetachedJobs.delete(jobId);
+      }
+      this.ensureDriverPolling();
+    });
+    return run;
+  }
+
+  private async killDetachedJobInner(jobId: string): Promise<void> {
+    await mkdir(this.jobDir(jobId), { recursive: true }).catch(() => undefined);
+    await writeFile(this.jobDriverCancelPath(jobId), "1\n", { mode: 0o600 }).catch(
+      () => undefined,
+    );
+
+    // Wait for any in-flight pre-spawn executePlan/executeDetachedPlan to abort cleanly before spawning
+    const pendingSpawn = this.pendingDetachedSpawnByJob.get(jobId);
+    if (pendingSpawn) {
+      await pendingSpawn.catch(() => undefined);
+    }
+
+    // Drain any in-flight background poller reconciliation so our authoritative override is never dropped
+    const inFlightReconcile = this.reconcilingDetachedJobs.get(jobId);
+    if (inFlightReconcile) {
+      await inFlightReconcile.catch(() => undefined);
+    }
+
+    const job = this.state.activeJobs.find((j) => j.jobId === jobId);
+    if (!job) return;
+
+    let remoteKillConfirmed = false;
+    const host = this.findHostByName(job.hostName);
+    if (host) {
+      const outcome = await this.invokeRemoteKill(host, jobId, job.remoteCacheDir, {
+        timeoutMs: this.killTimeoutMs,
+        termTicks: Math.min(30, Math.max(3, Math.floor((this.killTimeoutMs * 0.4) / 100))),
+        killTicks: Math.min(20, Math.max(2, Math.floor((this.killTimeoutMs * 0.3) / 100))),
+      });
+      if (outcome === "killed" || outcome === "not_found") {
+        remoteKillConfirmed = true;
+      }
+    }
+
+    // Wait briefly for clean remote EXIT= to write exit.json
+    const waitForExit = async (maxMs: number): Promise<boolean> => {
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline && !this.isStopped) {
+        const ex = await readJsonIfExists<DetachedDriverExit>(
+          this.jobDriverExitPath(jobId),
+        ).catch(() => null);
+        if (ex) return true;
+        await sleep(50, this.teardownSignal);
+      }
+      return Boolean(
+        await readJsonIfExists<DetachedDriverExit>(this.jobDriverExitPath(jobId)).catch(
+          () => null,
+        ),
+      );
+    };
+
+    if (!(await waitForExit(350))) {
+      const meta = await readJsonIfExists<DetachedDriverMeta>(
+        this.jobDriverMetaPath(jobId),
+      ).catch(() => null);
+      const liveJob = this.state.activeJobs.find((j) => j.jobId === jobId);
+      const pid = meta?.driverPid ?? liveJob?.driverPid ?? null;
+      const startTime = meta?.driverStartTime ?? liveJob?.driverStartTime ?? null;
+
+      if (await isLocalProcessAliveWithIdentity(pid, startTime)) {
+        try {
+          process.kill(pid!, "SIGTERM");
+        } catch {
+          // Driver already exited
+        }
+        if (!(await waitForExit(1_200))) {
+          if (await isLocalProcessAliveWithIdentity(pid, startTime)) {
+            try {
+              process.kill(pid!, "SIGKILL");
+            } catch {
+              // Driver already exited
+            }
+            await waitForExit(300);
+          }
+        }
+      }
+    }
+
+    await this.reconcileDetachedJob(jobId, {
+      remoteKillConfirmed,
+      cancelRequested: true,
+    });
+  }
+
   private async abortLiveExecution(live: LiveExecution, remoteKillTimeoutMs: number): Promise<void> {
     const outcome = await this.invokeRemoteKill(live.host, live.jobId, live.remoteCacheDir, {
       timeoutMs: remoteKillTimeoutMs,
@@ -1231,9 +2189,8 @@ export class RemoteExecManager {
     },
   ): Promise<void> {
     if (this.isStopped) return;
-    void unlink(this.jobPatchPath(jobId)).catch(() => undefined);
-
     const tailSnippet = await this.readTailLogBestEffort(jobId, 4096);
+    this.cleanupTransientJobFiles(jobId);
 
     let hostForFollowup: HostConfig | null = null;
     let jobMetaForKill: { remoteCacheDir: string; resourceKey: string; slotId: number | null } | null = null;
@@ -1281,6 +2238,7 @@ export class RemoteExecManager {
     if (nextPlans.length > 0) {
       this.launchDispatchPlans(nextPlans);
     }
+    this.emitChange();
 
     void this.flushPendingNotifications();
 
@@ -1329,6 +2287,7 @@ export class RemoteExecManager {
         return nextPlans;
       });
       if (plans.length > 0) this.launchDispatchPlans(plans);
+      this.emitChange();
     }
     return outcome;
   }
@@ -1435,21 +2394,26 @@ export class RemoteExecManager {
   // ---------- Public Operations ----------
 
   async probeHost(host: HostConfig, refresh = false): Promise<HostProbeResult> {
+    const fingerprint = this.hostProbeFingerprint(host);
     if (!refresh) {
       const cached = this.probeCache.get(host.name);
-      if (cached && this.now() - cached.cachedAtMs < PROBE_CACHE_TTL_MS) {
+      if (
+        cached &&
+        cached.fingerprint === fingerprint &&
+        this.now() - cached.cachedAtMs < PROBE_CACHE_TTL_MS
+      ) {
         return cached.result;
       }
     }
 
     const existing = this.probeInFlight.get(host.name);
-    if (existing) return existing;
+    if (existing && existing.fingerprint === fingerprint) return existing.promise;
 
-    const run = this.executeHostProbe(host);
-    this.probeInFlight.set(host.name, run);
+    const run = this.executeHostProbe(host, fingerprint);
+    this.probeInFlight.set(host.name, { promise: run, fingerprint });
     void run
       .finally(() => {
-        if (this.probeInFlight.get(host.name) === run) {
+        if (this.probeInFlight.get(host.name)?.promise === run) {
           this.probeInFlight.delete(host.name);
         }
       })
@@ -1458,7 +2422,7 @@ export class RemoteExecManager {
     return run;
   }
 
-  private async executeHostProbe(host: HostConfig): Promise<HostProbeResult> {
+  private async executeHostProbe(host: HostConfig, fingerprint: string): Promise<HostProbeResult> {
     const marker = `__PASEO_RE_${randomBytes(16).toString("hex")}__`;
     const toolchains = mergeToolchainSpecs(
       this.currentSettings.extraToolchains,
@@ -1590,9 +2554,20 @@ export class RemoteExecManager {
       });
     });
 
-    if (result.status === "online") {
-      this.probeCache.set(host.name, { result, cachedAtMs: this.now() });
+    if (this.isStopped) return result;
+    const liveHost = this.findHostByName(host.name);
+    if (!liveHost || this.hostProbeFingerprint(liveHost) !== fingerprint) {
+      return result;
     }
+
+    const probedAtMs = this.now();
+    this.lastProbeOutcome.set(host.name, { result, probedAtMs, fingerprint });
+    if (result.status === "online") {
+      this.probeCache.set(host.name, { result, cachedAtMs: probedAtMs, fingerprint });
+    } else {
+      this.probeCache.delete(host.name);
+    }
+    this.emitChange();
     return result;
   }
 
@@ -1601,8 +2576,12 @@ export class RemoteExecManager {
     | { ok: false; code: ManagerErrorCode; message: string }
   > {
     await this.startupPromise;
-    if (!this.runnerAvailable) {
-      return { ok: false, code: "runner_unavailable", message: this.settingsError ?? "Runner unavailable" };
+    if (!this.runnerAvailable || this.isStopped) {
+      return {
+        ok: false,
+        code: "runner_unavailable",
+        message: this.isStopped ? "Runner is shutting down" : (this.settingsError ?? "Runner unavailable"),
+      };
     }
     if (!(await this.refreshSettings())) {
       return {
@@ -1610,6 +2589,9 @@ export class RemoteExecManager {
         code: "invalid_settings",
         message: `Settings are invalid: ${this.settingsError ?? "unknown error"}`,
       };
+    }
+    if (this.isStopped) {
+      return { ok: false, code: "runner_unavailable", message: "Runner is shutting down" };
     }
 
     const configuredHosts = [...this.currentSettings.hosts];
@@ -1622,22 +2604,20 @@ export class RemoteExecManager {
     }
 
     // Bounded parallel probing (max 4 concurrent probes)
-    const probes = new Map<string, HostProbeResult>();
-    const queue = [...configuredHosts];
-    const workerCount = Math.min(4, queue.length);
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (queue.length > 0) {
-          const host = queue.shift()!;
-          const res = await this.probeHost(host, options?.refresh === true);
-          probes.set(host.name, res);
-        }
-      }),
-    );
+    const probes = await this.probeHostsBounded(configuredHosts, options?.refresh === true);
+    if (this.isStopped) {
+      return { ok: false, code: "runner_unavailable", message: "Runner is shutting down" };
+    }
 
     const inventory = await this.mutex.run(() => {
       return configuredHosts.map((host): HostInventoryEntry => {
-        const probe = probes.get(host.name)!;
+        const probe: HostProbeResult = probes.get(host.name) ?? {
+          status: "offline",
+          machine: null,
+          toolchains: [],
+          probedAt: new Date(this.now()).toISOString(),
+          error: "Probe did not complete",
+        };
         const hostActive = this.state.activeJobs.filter((j) => j.hostName === host.name);
         const runningCount = hostActive.filter(
           (j) => j.status === "syncing" || j.status === "running",
@@ -1658,20 +2638,7 @@ export class RemoteExecManager {
             runningCount,
             queuedCount,
           },
-          activeJobs: hostActive.map((j) => {
-            const snap = this.toSnapshot(j);
-            return {
-              jobId: snap.jobId,
-              name: snap.name,
-              status: snap.status,
-              queuePosition: snap.queuePosition,
-              repoName: snap.repoName,
-              slotId: snap.slotId,
-              owner: snap.owner,
-              enqueuedAt: snap.enqueuedAt,
-              startedAt: snap.startedAt,
-            };
-          }),
+          activeJobs: hostActive.map((j) => this.toActiveJobSummary(j)),
           quarantinedResources: this.state.quarantined.filter((q) => q.hostName === host.name),
         };
       });
@@ -1792,11 +2759,23 @@ export class RemoteExecManager {
     }
 
     const jobId = `rjob_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const driverMode: "in_process" | "detached" = this.transport.buildDetachedExec
+      ? "detached"
+      : "in_process";
 
-    // Write local patch payload to disk BEFORE entering StateMutex
-    if (normalizedSync.mode === "git-patch" && normalizedSync.hasPatch && input.patchGz) {
+    // Write local patch payload & detached queued env to disk BEFORE entering StateMutex
+    const hasCustomEnv = Boolean(input.env && Object.keys(input.env).length > 0);
+    if (
+      (normalizedSync.mode === "git-patch" && normalizedSync.hasPatch && input.patchGz) ||
+      (driverMode === "detached" && hasCustomEnv)
+    ) {
       await mkdir(this.jobDir(jobId), { recursive: true });
-      await writeFile(this.jobPatchPath(jobId), input.patchGz, { mode: 0o600 });
+      if (normalizedSync.mode === "git-patch" && normalizedSync.hasPatch && input.patchGz) {
+        await writeFile(this.jobPatchPath(jobId), input.patchGz, { mode: 0o600 });
+      }
+      if (driverMode === "detached" && hasCustomEnv) {
+        await writeJsonAtomic(this.jobEnvPath(jobId), { ...input.env });
+      }
     }
 
     const outcome = await this.mutex.run(async (): Promise<
@@ -1858,6 +2837,9 @@ export class RemoteExecManager {
         notifyOnCompletion: input.notifyOnCompletion,
         // Always start in short_wait while synchronous remote_run caller is in-flight
         waitMode: input.notifyOnCompletion ? "short_wait" : "background",
+        driverMode,
+        driverPid: null,
+        driverStartTime: null,
         enqueuedAt: new Date(this.now()).toISOString(),
         startedAt: null,
         finishedAt: null,
@@ -1885,6 +2867,7 @@ export class RemoteExecManager {
     if (outcome.plans.length > 0) {
       this.launchDispatchPlans(outcome.plans);
     }
+    this.emitChange();
     return { ok: true, job: outcome.job, host };
   }
 
@@ -1937,6 +2920,7 @@ export class RemoteExecManager {
 
   async claimSynchronously(jobId: string): Promise<void> {
     if (this.isStopped) return;
+    let changed = false;
     await this.mutex.run(async () => {
       if (this.isStopped) return;
       const before = this.state.pendingNotifications.length;
@@ -1944,20 +2928,26 @@ export class RemoteExecManager {
         (n) => n.jobId !== jobId,
       );
       if (this.state.pendingNotifications.length !== before) {
+        changed = true;
         await this.persistStateLocked();
       }
     });
+    if (changed) this.emitChange();
   }
 
   async promoteToBackground(jobId: string): Promise<void> {
     if (this.isStopped) return;
     let settledJob: PersistedJob | null = null;
+    let promotedActive = false;
     await this.mutex.run(async () => {
       if (this.isStopped) return;
       const active = this.state.activeJobs.find((j) => j.jobId === jobId);
       if (active) {
-        active.waitMode = "background";
-        await this.persistStateLocked();
+        if (active.waitMode !== "background") {
+          active.waitMode = "background";
+          promotedActive = true;
+          await this.persistStateLocked();
+        }
         return;
       }
       const hist = this.state.historyJobs.find((j) => j.jobId === jobId);
@@ -1966,6 +2956,10 @@ export class RemoteExecManager {
         settledJob = hist;
       }
     });
+
+    if (promotedActive) {
+      this.emitChange();
+    }
 
     if (settledJob && !this.isStopped) {
       const tail = await this.readTailLogBestEffort(jobId, 4096);
@@ -1976,6 +2970,7 @@ export class RemoteExecManager {
         this.enqueueNotificationLocked(target, tail);
         await this.persistStateLocked();
       });
+      this.emitChange();
       void this.flushPendingNotifications();
     }
   }
@@ -2088,8 +3083,24 @@ export class RemoteExecManager {
   }
 
   private async readTailLogBestEffort(jobId: string, maxBytes: number): Promise<string> {
-    const res = await this.getJobLogs({ jobId, tail: true, maxBytes }).catch(() => null);
-    return res && res.ok ? res.content : "";
+    try {
+      const logPath = this.jobLogPath(jobId);
+      const st = await stat(logPath).catch(() => null);
+      if (!st || !st.isFile() || st.size === 0) return "";
+      const readOffset = Math.max(0, st.size - maxBytes);
+      const readLen = Math.min(maxBytes, st.size - readOffset);
+      if (readLen <= 0) return "";
+      const fh = await open(logPath, "r");
+      try {
+        const buf = Buffer.allocUnsafe(readLen);
+        const { bytesRead } = await fh.read(buf, 0, readLen, readOffset);
+        return buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      return "";
+    }
   }
 
   async killJob(jobId: string): Promise<
@@ -2097,6 +3108,7 @@ export class RemoteExecManager {
   > {
     await this.startupPromise;
     let liveToAbort: LiveExecution | null = null;
+    let detachedToKill = false;
     let earlyReturn:
       | { ok: true; job: RemoteJobSnapshot }
       | { ok: false; code: ManagerErrorCode; message: string }
@@ -2117,11 +3129,17 @@ export class RemoteExecManager {
 
       if (job.status === "queued") {
         const snap = this.finalizeJobLocked(job, { status: "canceled" });
-        void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+        this.cleanupTransientJobFiles(job.jobId);
         const plans = this.drainQueueLocked();
         await this.persistStateLocked();
         earlyReturn = { ok: true, job: snap };
         return plans;
+      }
+
+      if (job.driverMode === "detached") {
+        this.canceledDetachedJobs.add(jobId);
+        detachedToKill = true;
+        return [] as DispatchPlan[];
       }
 
       const live = this.liveExecutions.get(jobId);
@@ -2134,11 +3152,14 @@ export class RemoteExecManager {
 
     if (nextPlans.length > 0) this.launchDispatchPlans(nextPlans);
     if (earlyReturn) {
+      this.emitChange();
       void this.flushPendingNotifications();
       return earlyReturn;
     }
 
-    if (liveToAbort) {
+    if (detachedToKill) {
+      await this.killDetachedJob(jobId);
+    } else if (liveToAbort) {
       await this.abortLiveExecution(liveToAbort, this.killTimeoutMs);
     }
 
@@ -2202,6 +3223,7 @@ export class RemoteExecManager {
     });
 
     if (plans.length > 0) this.launchDispatchPlans(plans);
+    if (cleared > 0) this.emitChange();
     return { ok: true, cleared, remaining, details };
   }
 
@@ -2238,6 +3260,7 @@ export class RemoteExecManager {
         );
         await this.persistStateLocked();
       });
+      this.notifyActivityListeners();
     } catch (err) {
       // Preserve pending notification untouched on shutdown / teardown
       if (this.isStopped || isShutdownTransportError(err)) {
@@ -2251,9 +3274,11 @@ export class RemoteExecManager {
           );
           await this.persistStateLocked();
         });
+        this.notifyActivityListeners();
         return;
       }
 
+      let dropped = false;
       await this.mutex.run(async () => {
         const target = this.state.pendingNotifications.find((n) => n.jobId === jobId);
         if (!target) return;
@@ -2262,9 +3287,11 @@ export class RemoteExecManager {
           this.state.pendingNotifications = this.state.pendingNotifications.filter(
             (n) => n.jobId !== jobId,
           );
+          dropped = true;
         }
         await this.persistStateLocked();
       });
+      if (dropped) this.notifyActivityListeners();
     }
   }
 
@@ -2317,6 +3344,16 @@ export class RemoteExecManager {
       clearInterval(this.notifyTimer);
       this.notifyTimer = null;
     }
+    if (this.driverPollTimer) {
+      clearInterval(this.driverPollTimer);
+      this.driverPollTimer = null;
+    }
+    if (this.changeTimer) {
+      clearTimeout(this.changeTimer);
+      this.changeTimer = null;
+    }
+    this.changeListeners.clear();
+    this.activityListeners.clear();
 
     // Wake any in-flight short_wait callers with null so they never synchronously claim shutdown notifications
     for (const waiters of [...this.settlementWaiters.values()]) {
@@ -2324,7 +3361,7 @@ export class RemoteExecManager {
     }
     this.settlementWaiters.clear();
 
-    // 1. Synchronously send SIGTERM to all active local ssh pgroups and clear their timers
+    // 1. Synchronously send SIGTERM only to legacy in-process ssh pgroups (NEVER kill detached drivers!)
     const activeLives = [...this.liveExecutions.values()];
     for (const live of activeLives) {
       if (live.fallbackTimer) {
@@ -2339,15 +3376,34 @@ export class RemoteExecManager {
     }
 
     await this.startupPromise.catch(() => undefined);
+    if (this.pendingDetachedSpawnByJob.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.pendingDetachedSpawnByJob.values()]),
+        sleep(250),
+      ]);
+    }
+
     if (this.notifyTimer) {
       clearInterval(this.notifyTimer);
       this.notifyTimer = null;
     }
+    if (this.driverPollTimer) {
+      clearInterval(this.driverPollTimer);
+      this.driverPollTimer = null;
+    }
+    if (this.changeTimer) {
+      clearTimeout(this.changeTimer);
+      this.changeTimer = null;
+    }
+    this.changeListeners.clear();
+    this.activityListeners.clear();
     this.settingsUnsub?.();
     this.settingsUnsub = null;
 
-    // 2. Inside StateMutex: transition ALL active (queued|syncing|running) jobs, provisionally
-    //    quarantine syncing/running slots, enqueue ALL pending notifications, and persist FIRST!
+    // 2. Inside StateMutex:
+    //    - Detached-driver jobs (queued | syncing | running) SURVIVE reload untouched! Only promote
+    //      short_wait -> background so the reloaded plugin delivers completion notifications.
+    //    - Legacy in-process jobs fail cleanly with bounded remote kill & provisional quarantine.
     const remoteKills: Array<{
       host: HostConfig;
       jobId: string;
@@ -2360,17 +3416,44 @@ export class RemoteExecManager {
       const remaining = [...this.state.activeJobs];
       if (remaining.length === 0) return;
 
+      let stateMutated = false;
       for (const job of remaining) {
         if (job.waitMode === "short_wait") {
           job.waitMode = "background";
+          stateMutated = true;
         }
+
+        if (job.driverMode === "detached") {
+          // If reload hit before the detached driver was spawned, re-queue so the next process dispatches it
+          if (job.status === "syncing" && job.driverPid === null) {
+            const hasMeta = Boolean(
+              await readJsonIfExists<DetachedDriverMeta>(this.jobDriverMetaPath(job.jobId)).catch(
+                () => null,
+              ),
+            );
+            const hasExit = Boolean(
+              await readJsonIfExists<DetachedDriverExit>(this.jobDriverExitPath(job.jobId)).catch(
+                () => null,
+              ),
+            );
+            if (!hasMeta && !hasExit) {
+              job.status = "queued";
+              job.slotId = null;
+              job.startedAt = null;
+              stateMutated = true;
+            }
+          }
+          continue;
+        }
+
         const wasRunning = job.status === "syncing" || job.status === "running";
         this.finalizeJobLocked(job, {
           status: "failed",
           error: "interrupted_by_plugin_shutdown",
           quarantineReason: wasRunning ? "interrupted_by_plugin_shutdown" : undefined,
         });
-        void unlink(this.jobPatchPath(job.jobId)).catch(() => undefined);
+        this.cleanupTransientJobFiles(job.jobId);
+        stateMutated = true;
 
         if (wasRunning) {
           const host = this.findHostByName(job.hostName);
@@ -2385,47 +3468,51 @@ export class RemoteExecManager {
           }
         }
       }
-      await this.persistStateLocked();
+      if (stateMutated) {
+        await this.persistStateLocked();
+      }
     });
 
-    // 3. Parallel fast remote kill (<= disposeRemoteKillBudgetMs, default 900ms) + local SIGKILL escalation at 300ms
-    const localEscalation = (async () => {
-      if (activeLives.length === 0) return;
-      await sleep(300);
-      for (const live of activeLives) {
-        if (isLocalPgroupAlive(live.child.pid)) {
-          signalLocalPgroup(live.child.pid, "SIGKILL");
+    // 3. Parallel fast remote kill (only for legacy in-process jobs!)
+    if (activeLives.length > 0 || remoteKills.length > 0) {
+      const localEscalation = (async () => {
+        if (activeLives.length === 0) return;
+        await sleep(300);
+        for (const live of activeLives) {
+          if (isLocalPgroupAlive(live.child.pid)) {
+            signalLocalPgroup(live.child.pid, "SIGKILL");
+          }
         }
-      }
-    })();
+      })();
 
-    const confirmedDeadJobIds = new Set<string>();
-    const remoteKillAll = Promise.all(
-      remoteKills.map(async (item) => {
-        const outcome = await this.invokeRemoteKill(item.host, item.jobId, item.remoteCacheDir, {
-          timeoutMs: this.disposeRemoteKillBudgetMs,
-          termTicks: 3,
-          killTicks: 2,
+      const confirmedDeadJobIds = new Set<string>();
+      const remoteKillAll = Promise.all(
+        remoteKills.map(async (item) => {
+          const outcome = await this.invokeRemoteKill(item.host, item.jobId, item.remoteCacheDir, {
+            timeoutMs: this.disposeRemoteKillBudgetMs,
+            termTicks: 3,
+            killTicks: 2,
+          });
+          if (outcome === "killed" || outcome === "not_found") {
+            confirmedDeadJobIds.add(item.jobId);
+          }
+        }),
+      );
+
+      await Promise.all([localEscalation, remoteKillAll]);
+
+      // 4. Lift provisional quarantine for jobs confirmed dead within the budget
+      if (confirmedDeadJobIds.size > 0) {
+        await this.mutex.run(async () => {
+          const before = this.state.quarantined.length;
+          this.state.quarantined = this.state.quarantined.filter(
+            (q) => !confirmedDeadJobIds.has(q.jobId),
+          );
+          if (this.state.quarantined.length !== before) {
+            await this.persistStateLocked();
+          }
         });
-        if (outcome === "killed" || outcome === "not_found") {
-          confirmedDeadJobIds.add(item.jobId);
-        }
-      }),
-    );
-
-    await Promise.all([localEscalation, remoteKillAll]);
-
-    // 4. Lift provisional quarantine for jobs confirmed dead within the budget
-    if (confirmedDeadJobIds.size > 0) {
-      await this.mutex.run(async () => {
-        const before = this.state.quarantined.length;
-        this.state.quarantined = this.state.quarantined.filter(
-          (q) => !confirmedDeadJobIds.has(q.jobId),
-        );
-        if (this.state.quarantined.length !== before) {
-          await this.persistStateLocked();
-        }
-      });
+      }
     }
 
     this.liveExecutions.clear();

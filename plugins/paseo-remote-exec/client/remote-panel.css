@@ -1,0 +1,870 @@
+/* ── Paseo Remote Exec Dashboard (3-tier surface hierarchy, host token strict) ── */
+.re-root {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--paseo-surface-0);
+  color: var(--paseo-fg);
+  font: 400 var(--paseo-font-size-ui) / 1.45 var(--paseo-ui-font);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.re-root *, .re-root *::before, .re-root *::after { box-sizing: border-box; }
+
+/* ── Tier 1: Sticky Top Bar (surface-1) ───────────────────────────────── */
+.re-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 22px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.re-header-left, .re-header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.re-title {
+  margin: 0;
+  font-size: var(--paseo-font-size-base);
+  font-weight: 600;
+  color: var(--paseo-fg);
+  letter-spacing: -0.01em;
+}
+.re-fleet-meta {
+  font-family: var(--paseo-mono-font);
+  font-size: var(--paseo-font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--paseo-fg-subtle);
+  white-space: nowrap;
+}
+
+/* ── Tier 2: Resizable Split Body (surface-0) ─────────────────────────── */
+.re-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.re-body[data-dragging="true"] {
+  user-select: none;
+  cursor: row-resize;
+}
+.re-state-pad {
+  flex: 1 1 auto;
+  padding: 20px 22px;
+  overflow-y: auto;
+}
+.re-hosts-pane {
+  flex: 1 1 0;
+  min-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 22px 14px;
+}
+
+.re-splitter {
+  flex: 0 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+  background: var(--paseo-surface-0);
+  border-top: 1px solid var(--paseo-border);
+  transition-property: background-color, border-color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+.re-splitter-grip {
+  width: 44px;
+  height: 4px;
+  border-radius: var(--paseo-radius-pill);
+  background: var(--paseo-border-strong);
+  transition-property: width, background-color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+@media (hover: hover) {
+  .re-splitter:hover {
+    background: var(--paseo-surface-hover);
+    border-top-color: var(--paseo-border-strong);
+  }
+  .re-splitter:hover .re-splitter-grip {
+    width: 58px;
+    background: var(--paseo-accent-text);
+  }
+}
+.re-splitter[data-dragging="true"] {
+  background: var(--paseo-surface-hover);
+  border-top-color: var(--paseo-accent-text);
+}
+.re-splitter[data-dragging="true"] .re-splitter-grip {
+  width: 64px;
+  background: var(--paseo-accent-text);
+}
+.re-splitter:focus-visible {
+  outline: 2px solid var(--paseo-ring);
+  outline-offset: -2px;
+}
+.re-splitter:focus-visible .re-splitter-grip {
+  width: 58px;
+  background: var(--paseo-accent-text);
+}
+
+.re-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.re-section-title {
+  margin: 0;
+  font-size: var(--paseo-font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--paseo-fg-muted);
+}
+
+/* ── Host Occupancy Grid & Raised Cards (surface-1) ───────────────────── */
+.re-host-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(348px, 1fr));
+  gap: 12px;
+}
+
+.re-host-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px 15px;
+  border-radius: var(--paseo-radius-panel);
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  border-top: 2px solid color-mix(in srgb, var(--re-host-accent, var(--paseo-border-strong)) 72%, transparent);
+  box-shadow: var(--paseo-shadow-sm), inset 0 1px var(--paseo-top-edge);
+  cursor: pointer;
+  transition-property: border-color, box-shadow;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+.re-host-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    240px circle at var(--re-mx, 50%) var(--re-my, 0%),
+    color-mix(in srgb, var(--re-host-accent, var(--paseo-accent-text)) 7%, transparent),
+    transparent 70%
+  );
+  transition-property: opacity;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+@media (hover: hover) {
+  .re-host-card:hover {
+    border-color: var(--paseo-border-strong);
+  }
+  .re-host-card:hover::before {
+    opacity: 1;
+  }
+}
+.re-host-card[data-state="busy"] { --re-host-accent: var(--paseo-accent-text); }
+.re-host-card[data-state="idle"] { --re-host-accent: var(--paseo-status-success); }
+.re-host-card[data-state="warn"] { --re-host-accent: var(--paseo-status-warning); }
+.re-host-card[data-state="danger"] { --re-host-accent: var(--paseo-status-danger); }
+
+.re-host-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.re-host-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.re-host-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.re-host-name {
+  font-size: var(--paseo-font-size-ui);
+  font-weight: 600;
+  color: var(--paseo-fg);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.re-host-target {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.re-host-capacity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.re-slot-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.re-slot-pip {
+  width: 10px;
+  height: 5px;
+  border-radius: var(--paseo-radius-pill);
+  background: var(--paseo-surface-2);
+  border: 1px solid var(--paseo-border);
+}
+.re-slot-pip[data-slot="running"] {
+  background: var(--paseo-accent-text);
+  border-color: var(--paseo-accent-text);
+}
+
+/* ── Vitals & Toolchains ──────────────────────────────────────────────── */
+.re-vitals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-family: var(--paseo-mono-font);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--paseo-fg-muted);
+}
+.re-vitals-dim { color: var(--paseo-fg-subtle); }
+
+.re-toolchains {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.re-tc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--paseo-radius-sm);
+  background: var(--paseo-surface-0);
+  border: 1px solid var(--paseo-border);
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-muted);
+  white-space: nowrap;
+}
+.re-tc-ver {
+  color: var(--paseo-fg-subtle);
+}
+
+/* ── Occupied Jobs Inside Host Card ───────────────────────────────────── */
+.re-host-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.re-host-jobs:empty {
+  display: none;
+}
+.re-host-idle {
+  padding: 8px 10px;
+  border-radius: var(--paseo-radius-control);
+  background: var(--paseo-surface-0);
+  border: 1px solid color-mix(in srgb, var(--paseo-border) 70%, transparent);
+  font-size: var(--paseo-font-size-xs);
+  color: var(--paseo-fg-subtle);
+}
+.re-host-err {
+  padding: 8px 10px;
+  border-radius: var(--paseo-radius-control);
+  background: var(--paseo-status-danger-tint);
+  border: 1px solid color-mix(in srgb, var(--paseo-status-danger) 30%, transparent);
+  font-size: var(--paseo-font-size-xs);
+  color: var(--paseo-status-danger);
+  overflow-wrap: anywhere;
+}
+
+.re-job-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--paseo-radius-control);
+  background: var(--paseo-surface-0);
+  border: 1px solid var(--paseo-border);
+  border-left: 2px solid var(--paseo-accent-text);
+  min-width: 0;
+}
+.re-job-card[data-status="queued"] {
+  border-left-color: var(--paseo-status-warning);
+}
+.re-job-card[data-status="syncing"] {
+  border-left-color: var(--paseo-status-info);
+}
+
+.re-job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.re-job-top-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.re-job-elapsed {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--paseo-fg-subtle);
+  flex-shrink: 0;
+}
+
+.re-job-cmd-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.re-job-name-tag {
+  flex-shrink: 0;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 6px;
+  border-radius: var(--paseo-radius-sm);
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--paseo-fg-muted);
+}
+.re-job-cmd {
+  font-family: var(--paseo-mono-font);
+  font-size: 11.5px;
+  color: var(--paseo-fg);
+  background: var(--paseo-surface-code);
+  border: 1px solid color-mix(in srgb, var(--paseo-border) 60%, transparent);
+  border-radius: var(--paseo-radius-sm);
+  padding: 3px 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.re-job-cmd-multi {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  line-height: 1.45;
+  padding: 6px 8px;
+}
+
+.re-job-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.re-job-scope {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.re-job-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* ── Clickable Occupying Agent Pill (surface-2 -> surface-3 hover!) ──── */
+.re-agent-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: var(--paseo-radius-pill);
+  border: 1px solid var(--paseo-border);
+  background: var(--paseo-surface-2);
+  color: var(--paseo-fg);
+  font: 500 11.5px / 1.35 var(--paseo-ui-font);
+  cursor: pointer;
+  transition-property: background-color, border-color, color;
+  transition-duration: var(--paseo-dur-fast);
+  transition-timing-function: var(--paseo-ease-silk);
+}
+.re-agent-pill:disabled {
+  cursor: default;
+  background: var(--paseo-surface-disabled);
+  border-color: var(--paseo-border-disabled);
+  color: var(--paseo-fg-disabled);
+}
+@media (hover: hover) {
+  .re-agent-pill:hover:not(:disabled) {
+    background: var(--paseo-surface-3);
+    border-color: var(--paseo-border-strong);
+  }
+}
+.re-agent-pill:focus-visible {
+  outline: 2px solid var(--paseo-ring);
+  outline-offset: 1px;
+}
+.re-agent-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.re-agent-ws {
+  font-size: 10.5px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 110px;
+}
+
+/* ── Quarantine Callout ───────────────────────────────────────────────── */
+.re-quarantine-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--paseo-radius-control);
+  background: var(--paseo-status-warning-tint);
+  border: 1px solid color-mix(in srgb, var(--paseo-status-warning) 35%, transparent);
+  font-size: var(--paseo-font-size-xs);
+  color: var(--paseo-status-warning);
+}
+.re-quarantine-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Recent Jobs Docked Resizable Pane (surface-1 + sticky thead) ─────── */
+.re-jobs-panel {
+  flex: 0 0 auto;
+  height: clamp(160px, var(--re-jobs-pct, 34%), calc(100% - 192px));
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  background: var(--paseo-surface-1);
+  border-top: 1px solid var(--paseo-border);
+  overflow: hidden;
+}
+.re-jobs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.re-jobs-tools-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.re-search-wrap {
+  width: 220px;
+  max-width: 100%;
+  min-width: 150px;
+}
+
+.re-table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.re-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--paseo-font-size-xs);
+}
+.re-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 8px 12px;
+  font-weight: 500;
+  color: var(--paseo-fg-subtle);
+  background: var(--paseo-surface-0);
+  border-bottom: 1px solid var(--paseo-border);
+  white-space: nowrap;
+}
+.re-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--paseo-border) 60%, transparent);
+  vertical-align: middle;
+  color: var(--paseo-fg);
+}
+.re-table tbody tr:last-child td {
+  border-bottom: none;
+}
+@media (hover: hover) {
+  .re-table tbody tr:hover td {
+    background: color-mix(in srgb, var(--paseo-fg) 4%, transparent);
+  }
+}
+.re-cell-mono {
+  font-family: var(--paseo-mono-font);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.re-cell-cmd {
+  max-width: 340px;
+  min-width: 180px;
+}
+.re-cell-cmd-main {
+  font-family: var(--paseo-mono-font);
+  font-size: 11.5px;
+  color: var(--paseo-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.re-cell-cmd-sub {
+  font-family: var(--paseo-mono-font);
+  font-size: 10.5px;
+  color: var(--paseo-fg-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.re-cell-err {
+  color: var(--paseo-status-danger);
+}
+.re-jobs-empty {
+  padding: 26px 16px;
+  text-align: center;
+  font-size: var(--paseo-font-size-xs);
+  color: var(--paseo-fg-subtle);
+}
+
+/* ── Host Detail Modal & Log Inspector Modal (3-tier sheet inside <Modal>) ── */
+/* Host <Modal> clamps desktop cards to 520px; expand detail & log modals so hardware, toolchains, and logs stay readable. */
+[role="dialog"]:has(.re-detail-sheet) {
+  width: 100% !important;
+  max-width: min(980px, calc(100vw - 48px)) !important;
+  height: min(86vh, calc(100vh - 48px)) !important;
+  max-height: calc(100vh - 48px) !important;
+}
+[role="dialog"]:has(.re-log-sheet) {
+  width: 100% !important;
+  max-width: min(1080px, calc(100vw - 48px)) !important;
+  height: min(86vh, calc(100vh - 48px)) !important;
+  max-height: calc(100vh - 48px) !important;
+}
+
+.re-detail-sheet {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--paseo-surface-0);
+  color: var(--paseo-fg);
+  font: 400 var(--paseo-font-size-ui) / 1.45 var(--paseo-ui-font);
+  box-sizing: border-box;
+}
+.re-detail-sheet *,
+.re-detail-sheet *::before,
+.re-detail-sheet *::after {
+  box-sizing: border-box;
+}
+.re-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.re-detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.re-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--paseo-radius-panel);
+  background: var(--paseo-surface-1);
+  border: 1px solid var(--paseo-border);
+  box-shadow: var(--paseo-shadow-sm), inset 0 1px var(--paseo-top-edge);
+}
+.re-detail-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.re-detail-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+.re-stat-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--paseo-radius-control);
+  background: var(--paseo-surface-0);
+  border: 1px solid var(--paseo-border);
+  min-width: 0;
+}
+.re-stat-label {
+  font-size: 11px;
+  color: var(--paseo-fg-subtle);
+}
+.re-stat-val {
+  font-family: var(--paseo-mono-font);
+  font-size: var(--paseo-font-size-ui);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--paseo-fg);
+}
+.re-stat-sub {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.re-meter {
+  height: 5px;
+  border-radius: var(--paseo-radius-pill);
+  background: var(--paseo-surface-2);
+  overflow: hidden;
+  margin-top: 2px;
+}
+.re-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--paseo-accent-text);
+}
+.re-tc-table .re-tc-name-col {
+  font-weight: 600;
+  color: var(--paseo-fg);
+}
+.re-tc-table .re-tc-path-col {
+  color: var(--paseo-fg-muted);
+}
+.re-tc-table .re-tc-ver-col {
+  font-family: var(--paseo-mono-font);
+  font-size: 11px;
+  color: var(--paseo-fg-subtle);
+  overflow-wrap: anywhere;
+}
+.re-detail-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  background: var(--paseo-surface-1);
+  border-top: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+
+.re-log-sheet {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--paseo-surface-0);
+  color: var(--paseo-fg);
+  font: 400 var(--paseo-font-size-ui) / 1.45 var(--paseo-ui-font);
+  box-sizing: border-box;
+}
+.re-log-sheet *,
+.re-log-sheet *::before,
+.re-log-sheet *::after {
+  box-sizing: border-box;
+}
+.re-log-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.re-log-meta-left, .re-log-meta-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.re-log-cmd-banner {
+  padding: 7px 14px;
+  background: var(--paseo-surface-1);
+  border-bottom: 1px solid var(--paseo-border);
+  font-family: var(--paseo-mono-font);
+  font-size: 11.5px;
+  color: var(--paseo-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.re-log-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--paseo-surface-0);
+  border-bottom: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+.re-log-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.re-log-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 14px;
+  background: var(--paseo-surface-code);
+  font-family: var(--paseo-mono-font);
+  font-size: var(--paseo-font-size-code);
+  line-height: 1.5;
+  tab-size: 4;
+  color: var(--paseo-fg);
+}
+.re-log-line {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+}
+.re-log-ln {
+  flex-shrink: 0;
+  user-select: none;
+  text-align: right;
+  color: var(--paseo-fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.re-log-txt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.re-log-empty {
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--paseo-fg-subtle);
+  font-family: var(--paseo-ui-font);
+  font-size: var(--paseo-font-size-xs);
+}
+.re-log-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--paseo-surface-1);
+  border-top: 1px solid var(--paseo-border);
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .re-header { padding: 10px 14px; }
+  .re-body { overflow-y: auto; overscroll-behavior: contain; }
+  .re-hosts-pane { flex: 0 0 auto; min-height: auto; overflow-y: visible; padding: 12px 14px; }
+  .re-splitter { display: none; }
+  .re-jobs-panel { height: auto; min-height: 0; overflow: visible; }
+  .re-jobs-toolbar { padding: 10px 14px; }
+  .re-host-grid { grid-template-columns: 1fr; }
+}

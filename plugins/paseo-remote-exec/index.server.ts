@@ -2,7 +2,15 @@ import { mkdirSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { remoteExecSettings } from "./shared/contracts.ts";
+import {
+  remoteExecClearQuarantineRpc,
+  remoteExecKillRpc,
+  remoteExecLogsRpc,
+  remoteExecRefreshRpc,
+  remoteExecSettings,
+  remoteExecSubscribe,
+} from "./shared/contracts.ts";
+import { bindRemoteExecActivities } from "./server/activity-sync.ts";
 import { RemoteExecManager, type NotificationPaseoApi } from "./server/manager.ts";
 import { createRemoteExecTools } from "./server/tools.ts";
 
@@ -29,9 +37,10 @@ export default function contribute(server: PluginServerContext) {
     daemonReady: server.daemonReady,
   });
 
+  const stopActivitySync = bindRemoteExecActivities(manager, server.activities);
   const tools = createRemoteExecTools({ manager });
 
-  server.addHook("agent.open.before", async ({ request }, ctx) => {
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, ctx) => {
     manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
     if (request.background) return;
     const meta = (request as { metadata?: Record<string, unknown> }).metadata;
@@ -42,7 +51,51 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
+  // Synchronous subscription handler (never async — returning a resolved Promise closes subscriptions!)
+  server.handle(remoteExecSubscribe, (_input, { paseo, push, signal }) => {
+    if (signal.aborted) return;
+    manager.bindPaseo(paseo as NotificationPaseoApi | undefined);
+    const send = (triggerBackgroundProbe: boolean) => {
+      if (signal.aborted) return;
+      void push(manager.getDashboardSnapshot({ triggerBackgroundProbe })).catch(() => {});
+    };
+    const unsub = manager.subscribe(() => send(false));
+    signal.addEventListener("abort", () => unsub(), { once: true });
+
+    void manager.startupPromise
+      .then(() => {
+        if (!signal.aborted) send(true);
+      })
+      .catch(() => {
+        if (!signal.aborted) send(false);
+      });
+  });
+
+  server.handle(remoteExecRefreshRpc, async (_input, { paseo }) => {
+    manager.bindPaseo(paseo as NotificationPaseoApi | undefined);
+    const res = await manager.listHosts({ refresh: true });
+    if (!res.ok) return res;
+    return { ok: true as const, snapshot: manager.getDashboardSnapshot() };
+  });
+
+  server.handle(remoteExecKillRpc, async ({ jobId }, { paseo }) => {
+    manager.bindPaseo(paseo as NotificationPaseoApi | undefined);
+    return manager.killJob(jobId);
+  });
+
+  server.handle(remoteExecLogsRpc, async (input, { paseo }) => {
+    manager.bindPaseo(paseo as NotificationPaseoApi | undefined);
+    return manager.getJobLogs(input);
+  });
+
+  server.handle(remoteExecClearQuarantineRpc, async (input, { paseo }) => {
+    manager.bindPaseo(paseo as NotificationPaseoApi | undefined);
+    return manager.clearQuarantine(input);
+  });
+
   return async () => {
+    removeOpenHook();
+    stopActivitySync();
     teardownController.abort();
     await manager.dispose().catch(() => undefined);
   };

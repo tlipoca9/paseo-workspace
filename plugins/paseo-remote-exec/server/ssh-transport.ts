@@ -31,8 +31,18 @@ export interface SshSpawnOptions {
   tarEntries: readonly TarEntryInput[];
 }
 
+export interface SshDriverCommand {
+  binary: string;
+  argv: string[];
+}
+
 export interface SshTransport {
   spawnRemote(host: HostConfig, options: SshSpawnOptions): ChildProcess;
+  /**
+   * Optional command builder for detached local driver execution so running SSH jobs
+   * survive Paseo plugin reloads and daemon restarts uninterrupted.
+   */
+  buildDetachedExec?(host: HostConfig, options?: { connectTimeoutSec?: number }): SshDriverCommand;
 }
 
 export function buildOpenSshArgs(
@@ -164,6 +174,13 @@ export class OpenSshTransport implements SshTransport {
 
   constructor(sshBinary = "ssh") {
     this.sshBinary = sshBinary;
+  }
+
+  buildDetachedExec(host: HostConfig, options?: { connectTimeoutSec?: number }): SshDriverCommand {
+    return {
+      binary: this.sshBinary,
+      argv: buildOpenSshArgs(host, { connectTimeoutSec: options?.connectTimeoutSec }),
+    };
   }
 
   spawnRemote(host: HostConfig, options: SshSpawnOptions): ChildProcess {

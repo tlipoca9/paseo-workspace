@@ -16,6 +16,12 @@ import {
   type RemoteExecSettings,
   type RemoteJobSnapshot,
 } from "../shared/contracts.ts";
+import { bindRemoteExecActivities } from "./activity-sync.ts";
+import {
+  isLocalPidAlive,
+  isLocalProcessAliveWithIdentity,
+  readLocalProcessStartTimeSync,
+} from "./driver-script.ts";
 import { RemoteExecManager, type NotificationPaseoApi } from "./manager.ts";
 import { MarkerLineScanner } from "./remote-scripts.ts";
 import { SSH_TAR_BOOTSTRAP_CMD, type SshSpawnOptions, type SshTransport } from "./ssh-transport.ts";
@@ -1040,6 +1046,831 @@ test("Queuing, host removal, dispose() < 1.5s under hanging SSH preserving queue
 
     td3.abort();
     await mgr3.dispose();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Dashboard snapshot & subscribe(): real-time occupancy, background probe transition, failed probe cooldown, and host pruning", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-dash-")));
+  const workDir = path.join(root, "work");
+  const remoteCacheDir = path.join(root, "rcache");
+  await mkdir(workDir, { recursive: true });
+  const stateDir = path.join(root, "state");
+  const td = new AbortController();
+
+  let failSecondHost = true;
+  let secondHostProbeCount = 0;
+  const hostA: HostConfig = {
+    name: "dev-a",
+    sshTarget: "dev-a.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+  };
+  const hostB: HostConfig = {
+    name: "dev-b",
+    sshTarget: "dev-b.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+  };
+
+  const { settings, update } = makeSettingsController({ hosts: [hostA, hostB] });
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings,
+    teardownSignal: td.signal,
+    transport: makeLocalShTransport((host) => {
+      if (host.name === "dev-b" && failSecondHost) {
+        secondHostProbeCount += 1;
+        const child = spawn("/bin/sh", ["-c", "echo 'Permission denied (publickey)' >&2; exit 255"], {
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+        });
+        child.stdin?.on("error", () => {});
+        child.stdin?.end();
+        return child;
+      }
+      return null;
+    }),
+  });
+
+  try {
+    await manager.startupPromise;
+
+    const events: ReturnType<RemoteExecManager["getDashboardSnapshot"]>[] = [];
+    const unsubscribe = manager.subscribe(() => {
+      events.push(manager.getDashboardSnapshot({ triggerBackgroundProbe: false }));
+    });
+
+    // Synchronous initial snapshot must not block on SSH and reports "probing" before first probe settles
+    const initial = manager.getDashboardSnapshot({ triggerBackgroundProbe: true });
+    assert.equal(initial.runnerAvailable, true);
+    assert.equal(initial.hosts.length, 2);
+    assert.equal(initial.hosts[0]!.status, "probing");
+    assert.equal(initial.hosts[1]!.status, "probing");
+
+    // Background probe pushes updated snapshot: dev-a online, dev-b auth_failed
+    await waitUntil(() => {
+      const latest = events.at(-1);
+      if (!latest) return false;
+      const a = latest.hosts.find((h) => h.name === "dev-a");
+      const b = latest.hosts.find((h) => h.name === "dev-b");
+      return a?.status === "online" && b?.status === "auth_failed";
+    }, 10_000, "background probe must converge dev-a=online and dev-b=auth_failed");
+
+    // Failed probe cooldown prevents spamming SSH on subsequent passive snapshot reads
+    const countAfterFirstProbe = secondHostProbeCount;
+    const cooled = manager.getDashboardSnapshot({ triggerBackgroundProbe: true });
+    assert.equal(cooled.hosts.find((h) => h.name === "dev-b")?.status, "auth_failed");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(secondHostProbeCount, countAfterFirstProbe, "failed probe cooldown must suppress immediate re-probe");
+
+    // Submit a job with rich owner metadata and observe active occupancy -> terminal transition in pushed snapshots
+    const sub = await manager.submitJob({
+      host: "dev-a",
+      name: "lint-job",
+      command: "echo RUNNING_DASH; sleep 0.25; echo DONE_DASH",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: false,
+      owner: {
+        agentId: "ag_occupier_1",
+        agentTitle: "Fix sandstorm lint",
+        workspaceId: "ws_sandstorm",
+      },
+    });
+    assert.equal(sub.ok, true);
+    if (!sub.ok) return;
+
+    await waitUntil(() => {
+      return events.some((snap) => {
+        const a = snap.hosts.find((h) => h.name === "dev-a");
+        const j = a?.activeJobs.find((x) => x.jobId === sub.job.jobId);
+        return (
+          j?.owner.agentId === "ag_occupier_1" &&
+          j.owner.agentTitle === "Fix sandstorm lint" &&
+          j.command.includes("RUNNING_DASH") &&
+          j.cwd === workDir
+        );
+      });
+    }, 10_000, "dashboard subscription must publish active job occupancy with owner and command");
+
+    await waitTerminal(manager, sub.job.jobId, 10_000);
+    await waitUntil(() => {
+      const latest = events.at(-1);
+      if (!latest) return false;
+      const a = latest.hosts.find((h) => h.name === "dev-a");
+      return (
+        a?.activeJobs.length === 0 &&
+        latest.historyJobs.some((j) => j.jobId === sub.job.jobId && j.status === "succeeded")
+      );
+    }, 10_000, "dashboard subscription must move completed job from active to history");
+
+    // Reconfiguring dev-b's sshTarget invalidates stale failed cache and triggers fresh background probe -> online
+    failSecondHost = false;
+    update({
+      status: "ready",
+      revision: "2",
+      values: remoteExecSettingsSchema.parse({
+        hosts: [hostA, { ...hostB, sshTarget: "dev-b-new.devcloud.woa.com" }],
+      }),
+    });
+    await waitUntil(() => {
+      const latest = events.at(-1);
+      const b = latest?.hosts.find((h) => h.name === "dev-b");
+      return Boolean(b && b.sshTarget === "dev-b-new.devcloud.woa.com" && b.status === "online");
+    }, 10_000, "reconfigured host must invalidate stale failed cache and auto-probe to online");
+
+    // Removing dev-b from settings immediately pushes updated host list and prunes cached probe state
+    update({
+      status: "ready",
+      revision: "3",
+      values: remoteExecSettingsSchema.parse({ hosts: [hostA] }),
+    });
+    await waitUntil(() => {
+      const latest = events.at(-1);
+      return Boolean(latest && latest.hosts.length === 1 && latest.hosts[0]!.name === "dev-a");
+    }, 5_000, "settings update must prune removed host from dashboard snapshots");
+
+    // Invalid settings update immediately surfaces settingsError to active dashboard subscribers
+    update({
+      status: "invalid",
+      revision: "4",
+      error: "hosts[0].sshTarget is invalid",
+    });
+    await waitUntil(() => {
+      const latest = events.at(-1);
+      return latest?.settingsError === "hosts[0].sshTarget is invalid";
+    }, 5_000, "invalid settings update must push settingsError to subscribers");
+
+    unsubscribe();
+  } finally {
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("listHosts() returns runner_unavailable cleanly without throwing if teardown fires mid-probe (>4 hosts)", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-stop-probe-")));
+  const stateDir = path.join(root, "state");
+  const remoteCacheDir = path.join(root, "rcache");
+  const td = new AbortController();
+
+  const hosts: HostConfig[] = Array.from({ length: 5 }, (_, i) => ({
+    name: `node-${i + 1}`,
+    sshTarget: `node-${i + 1}.devcloud.woa.com`,
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+  }));
+
+  let started = 0;
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings: makeSettingsController({ hosts }).settings,
+    teardownSignal: td.signal,
+    transport: makeLocalShTransport(() => {
+      started += 1;
+      if (started === 4) {
+        td.abort();
+      }
+      const child = spawn("/bin/sh", ["-c", "sleep 0.05; exit 1"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: true,
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end();
+      return child;
+    }),
+  });
+
+  try {
+    await manager.startupPromise;
+    const res = await manager.listHosts({ refresh: true });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.code, "runner_unavailable");
+    }
+    // Only the first 4 probes started; the 5th host was skipped on teardown without throwing TypeError
+    assert.equal(started, 4);
+  } finally {
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function makeDetachedLocalShTransport(): SshTransport {
+  return {
+    ...makeLocalShTransport(),
+    buildDetachedExec() {
+      return {
+        binary: "/bin/sh",
+        argv: ["-c", SSH_TAR_BOOTSTRAP_CMD],
+      };
+    },
+  };
+}
+
+test("Reload-safe detached SSH driver survives dispose() for running + queued jobs (with custom env), mid-reload finish, and explicit kill", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-reload-")));
+  const workDir1 = path.join(root, "work1");
+  const workDir2 = path.join(root, "work2");
+  const remoteCacheDir = path.join(root, "rcache");
+  const stateDir = path.join(root, "state");
+  await Promise.all([mkdir(workDir1, { recursive: true }), mkdir(workDir2, { recursive: true })]);
+
+  const host: HostConfig = {
+    name: "reload-box",
+    sshTarget: "reload-box.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 1,
+    maxRepoConcurrency: 1,
+  };
+
+  const delivered: Array<{ agentId: string; prompt: string; messageId?: string }> = [];
+  const fakePaseo: NotificationPaseoApi = {
+    agents: {
+      ref: (agentId: string) =>
+        ({
+          send: async (prompt: string, opts?: { messageId?: string }) => {
+            delivered.push({ agentId, prompt, messageId: opts?.messageId });
+            return {};
+          },
+        }) as never,
+    } as never,
+  };
+
+  try {
+    // 1. Start mgr1 with detached transport, launch running job1 + queued job2 (both with custom env!)
+    const td1 = new AbortController();
+    const mgr1 = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: td1.signal,
+      paseo: fakePaseo,
+      driverPollIntervalMs: 50,
+      transport: makeDetachedLocalShTransport(),
+    });
+    await mgr1.startupPromise;
+
+    const sub1 = await mgr1.submitJob({
+      host: "reload-box",
+      name: "running-across-reload",
+      command: "sleep 1.2; echo SURVIVED_RELOAD_1:$RELOAD_TOKEN",
+      sync: { mode: "none", cwd: workDir1 },
+      env: { RELOAD_TOKEN: "alpha" },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_reload", agentTitle: "Reload Tester", workspaceId: "wks_1" },
+    });
+    assert.equal(sub1.ok, true);
+    if (!sub1.ok) return;
+    await mgr1.promoteToBackground(sub1.job.jobId);
+
+    const sub2 = await mgr1.submitJob({
+      host: "reload-box",
+      name: "queued-across-reload",
+      command: "echo SURVIVED_QUEUE_2:$QUEUE_TOKEN",
+      sync: { mode: "none", cwd: workDir2 },
+      env: { QUEUE_TOKEN: "beta" },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_reload", agentTitle: "Reload Tester", workspaceId: "wks_1" },
+    });
+    assert.equal(sub2.ok, true);
+    if (!sub2.ok) return;
+    await mgr1.promoteToBackground(sub2.job.jobId);
+
+    // Wait until job1 reaches running phase and persists driverPid
+    await waitUntil(async () => {
+      const st = await mgr1.getJobStatus(sub1.job.jobId);
+      if (!st.ok || st.job.status !== "running") return false;
+      const disk = JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")) as {
+        activeJobs: Array<{ jobId: string; driverPid?: number | null }>;
+      };
+      return Boolean(disk.activeJobs.find((j) => j.jobId === sub1.job.jobId)?.driverPid);
+    }, 8_000, "job1 must reach running with persisted driverPid before reload");
+
+    const beforeReloadState = JSON.parse(
+      await readFile(path.join(stateDir, "state.json"), "utf8"),
+    ) as {
+      activeJobs: Array<{ jobId: string; driverPid: number | null }>;
+    };
+    const driverPid1 = beforeReloadState.activeJobs.find((j) => j.jobId === sub1.job.jobId)?.driverPid;
+    assert.ok(driverPid1 && isLocalPidAlive(driverPid1), "detached driver must be alive before reload");
+
+    // Simulate plugin reload: dispose() MUST return quickly without killing job1 or job2!
+    const t0 = Date.now();
+    td1.abort();
+    await mgr1.dispose();
+    assert.ok(Date.now() - t0 < 500, "reload-safe dispose() must be fast (< 500ms)");
+    assert.equal(isLocalPidAlive(driverPid1), true, "detached driver must survive plugin reload dispose()");
+
+    const afterDisposeState = JSON.parse(
+      await readFile(path.join(stateDir, "state.json"), "utf8"),
+    ) as {
+      activeJobs: Array<{ jobId: string; status: string }>;
+    };
+    assert.equal(afterDisposeState.activeJobs.length, 2, "running + queued detached jobs must remain active across reload");
+
+    // 2. Start mgr2 (the reloaded plugin instance) -> re-attaches job1, then drains & runs queued job2!
+    const td2 = new AbortController();
+    const mgr2 = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: td2.signal,
+      paseo: fakePaseo,
+      driverPollIntervalMs: 50,
+      transport: makeDetachedLocalShTransport(),
+    });
+    await mgr2.startupPromise;
+
+    const done1 = await waitTerminal(mgr2, sub1.job.jobId, 10_000);
+    assert.equal(done1.status, "succeeded", `job1 failed after reload: ${done1.error}`);
+    const logs1 = await mgr2.getJobLogs({ jobId: sub1.job.jobId });
+    assert.equal(logs1.ok, true);
+    if (logs1.ok) assert.match(logs1.content, /SURVIVED_RELOAD_1:alpha/);
+
+    const done2 = await waitTerminal(mgr2, sub2.job.jobId, 10_000);
+    assert.equal(done2.status, "succeeded", `queued job2 failed after reload: ${done2.error}`);
+    const logs2 = await mgr2.getJobLogs({ jobId: sub2.job.jobId });
+    assert.equal(logs2.ok, true);
+    if (logs2.ok) assert.match(logs2.content, /SURVIVED_QUEUE_2:beta/);
+
+    await waitUntil(
+      () =>
+        delivered.some((d) => d.messageId === `remote-exec:notify:${sub1.job.jobId}`) &&
+        delivered.some((d) => d.messageId === `remote-exec:notify:${sub2.job.jobId}`),
+      5_000,
+      "both reloaded jobs must deliver wake-up notifications",
+    );
+    assert.equal((await mgr2.listJobs()).quarantined.length, 0);
+
+    // 3. Mid-reload finish: job3 finishes while NO plugin process is running -> mgr3 finalizes & notifies!
+    const sub3 = await mgr2.submitJob({
+      host: "reload-box",
+      name: "finish-during-reload",
+      command: "sleep 0.35; echo FINISHED_DURING_DOWNTIME",
+      sync: { mode: "none", cwd: workDir1 },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_reload", agentTitle: "Reload Tester", workspaceId: "wks_1" },
+    });
+    assert.equal(sub3.ok, true);
+    if (!sub3.ok) return;
+    await waitUntil(async () => {
+      const disk = JSON.parse(await readFile(path.join(stateDir, "state.json"), "utf8")) as {
+        activeJobs: Array<{ jobId: string; driverPid?: number | null }>;
+      };
+      return Boolean(disk.activeJobs.find((j) => j.jobId === sub3.job.jobId)?.driverPid);
+    }, 5_000, "job3 driverPid must persist before reload");
+
+    // Note: intentionally still short_wait when reload hits -> dispose() promotes it to background!
+    td2.abort();
+    await mgr2.dispose();
+
+    // Wait while NO manager is running until exit.json appears on disk
+    await waitUntil(async () => {
+      try {
+        await readFile(path.join(stateDir, "jobs", sub3.job.jobId, "exit.json"), "utf8");
+        return true;
+      } catch {
+        return false;
+      }
+    }, 8_000, "detached job3 must complete and write exit.json during plugin downtime");
+
+    const td3 = new AbortController();
+    const mgr3 = new RemoteExecManager({
+      stateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: td3.signal,
+      paseo: fakePaseo,
+      driverPollIntervalMs: 50,
+      transport: makeDetachedLocalShTransport(),
+    });
+    await mgr3.startupPromise;
+
+    const done3 = await waitTerminal(mgr3, sub3.job.jobId, 5_000);
+    assert.equal(done3.status, "succeeded");
+    const logs3 = await mgr3.getJobLogs({ jobId: sub3.job.jobId });
+    assert.equal(logs3.ok, true);
+    if (logs3.ok) assert.match(logs3.content, /FINISHED_DURING_DOWNTIME/);
+    await waitUntil(
+      () => delivered.some((d) => d.messageId === `remote-exec:notify:${sub3.job.jobId}`),
+      5_000,
+      "job3 finished during reload downtime must still deliver wake-up notification",
+    );
+
+    // 4. Explicit kill on detached job cancels cleanly with zero quarantine
+    const sub4 = await mgr3.submitJob({
+      host: "reload-box",
+      name: "cancel-detached",
+      command: "sleep 30",
+      sync: { mode: "none", cwd: workDir1 },
+      notifyOnCompletion: false,
+      owner: { agentId: "ag_reload", agentTitle: "Reload Tester", workspaceId: "wks_1" },
+    });
+    assert.equal(sub4.ok, true);
+    if (!sub4.ok) return;
+    await waitUntil(async () => {
+      const st = await mgr3.getJobStatus(sub4.job.jobId);
+      return st.ok && st.job.status === "running";
+    }, 8_000, "job4 must reach running before kill");
+
+    const killed4 = await mgr3.killJob(sub4.job.jobId);
+    assert.equal(killed4.ok, true);
+    if (killed4.ok) assert.equal(killed4.job.status, "canceled");
+    assert.equal((await mgr3.listJobs()).quarantined.length, 0);
+
+    td3.abort();
+    await mgr3.dispose();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bindRemoteExecActivities holds wakesAgent=true until ref.send() settles and wires onStop to killJob", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-act-")));
+  const workDir = path.join(root, "work");
+  const remoteCacheDir = path.join(root, "rcache");
+  const stateDir = path.join(root, "state");
+  await mkdir(workDir, { recursive: true });
+  const td = new AbortController();
+
+  const host: HostConfig = {
+    name: "act-box",
+    sshTarget: "act-box.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+  };
+
+  let releaseSend!: () => void;
+  let sendCalled = false;
+  const sendGate = new Promise<void>((resolve) => {
+    releaseSend = resolve;
+  });
+
+  const upserts: Array<{
+    id: string;
+    agentId: string;
+    label: string;
+    wakesAgent?: boolean;
+    onStop?: () => void | Promise<void>;
+  }> = [];
+  const removals: Array<{ agentId: string; id: string }> = [];
+  const liveActivities = new Map<string, { wakesAgent?: boolean; onStop?: () => void | Promise<void> }>();
+
+  const fakeActivities = {
+    upsert(input: {
+      id: string;
+      agentId: string;
+      state: "running" | "needs_input";
+      label: string;
+      wakesAgent?: boolean;
+      countsAsRunning?: boolean;
+      onStop?: () => void | Promise<void>;
+    }) {
+      upserts.push(input);
+      liveActivities.set(input.id, { wakesAgent: input.wakesAgent, onStop: input.onStop });
+      return {
+        update() {},
+        remove() {
+          liveActivities.delete(input.id);
+          removals.push({ agentId: input.agentId, id: input.id });
+        },
+      };
+    },
+    remove(agentId: string, id: string) {
+      liveActivities.delete(id);
+      removals.push({ agentId, id });
+    },
+    clearAgent() {},
+  };
+
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings: makeSettingsController({ hosts: [host] }).settings,
+    teardownSignal: td.signal,
+    driverPollIntervalMs: 40,
+    transport: makeDetachedLocalShTransport(),
+    paseo: {
+      agents: {
+        ref: () =>
+          ({
+            send: async () => {
+              sendCalled = true;
+              await sendGate;
+              return {};
+            },
+          }) as never,
+      } as never,
+    },
+  });
+
+  const stopSync = bindRemoteExecActivities(manager, fakeActivities as never);
+
+  try {
+    await manager.startupPromise;
+
+    const sub = await manager.submitJob({
+      host: "act-box",
+      name: "gate-test",
+      command: "sleep 0.2; echo ACT_DONE",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: true,
+      owner: { agentId: "ag_waiter", agentTitle: "Waiter", workspaceId: "wks_1" },
+    });
+    assert.equal(sub.ok, true);
+    if (!sub.ok) return;
+
+    // Starts in short_wait -> wakesAgent is false
+    assert.equal(liveActivities.get(sub.job.jobId)?.wakesAgent, false);
+
+    // Promote to background -> wakesAgent flips to true immediately
+    await manager.promoteToBackground(sub.job.jobId);
+    assert.equal(liveActivities.get(sub.job.jobId)?.wakesAgent, true);
+
+    // Wait for job to finish and hit ref.send(), which is still blocked on sendGate
+    await waitTerminal(manager, sub.job.jobId, 8_000);
+    await waitUntil(() => sendCalled, 5_000, "ref.send() must be invoked on terminal background job");
+
+    // STRICT ORDERING INVARIANT: activity MUST stay published with wakesAgent=true until ref.send() resolves!
+    assert.equal(
+      liveActivities.get(sub.job.jobId)?.wakesAgent,
+      true,
+      "wakesAgent activity must remain up while ref.send() is still in flight",
+    );
+    assert.equal(removals.some((r) => r.id === sub.job.jobId), false);
+
+    // Release ref.send() -> activity must be removed immediately afterwards
+    releaseSend();
+    await waitUntil(
+      () => !liveActivities.has(sub.job.jobId) && removals.some((r) => r.id === sub.job.jobId),
+      5_000,
+      "activity must be removed after ref.send() settles",
+    );
+
+    // Verify onStop cancels a running detached job cleanly
+    const subStop = await manager.submitJob({
+      host: "act-box",
+      name: "stoppable-job",
+      command: "sleep 30",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: false,
+      owner: { agentId: "ag_waiter", agentTitle: "Waiter", workspaceId: "wks_1" },
+    });
+    assert.equal(subStop.ok, true);
+    if (!subStop.ok) return;
+    await waitUntil(async () => {
+      const st = await manager.getJobStatus(subStop.job.jobId);
+      return st.ok && st.job.status === "running";
+    }, 8_000, "stoppable job must reach running");
+
+    const onStop = liveActivities.get(subStop.job.jobId)?.onStop;
+    assert.ok(onStop, "published activity must expose onStop handler");
+    await onStop();
+
+    const stoppedSnap = await waitTerminal(manager, subStop.job.jobId, 8_000);
+    assert.equal(stoppedSnap.status, "canceled");
+    assert.equal(liveActivities.has(subStop.job.jobId), false);
+  } finally {
+    stopSync();
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Detached driver edge cases: pre-spawn kill prevents execution, overlapping killJob converges, cwd_quarantined cleans env.json, TZ-stable start time, and async spawn ENOENT fails closed", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-edge-")));
+  const workDir = path.join(root, "work");
+  const remoteCacheDir = path.join(root, "rcache");
+  await mkdir(workDir, { recursive: true });
+
+  const host: HostConfig = {
+    name: "edge-box",
+    sshTarget: "edge-box.devcloud.woa.com",
+    forwardAgent: false,
+    remoteCacheDir,
+    maxConcurrency: 1,
+    maxRepoConcurrency: 1,
+  };
+
+  try {
+    // 1. TZ-stable process start time identity (UTC vs Asia/Shanghai must match!)
+    const prevTz = process.env.TZ;
+    try {
+      process.env.TZ = "UTC";
+      const stUtc = readLocalProcessStartTimeSync(process.pid);
+      process.env.TZ = "Asia/Shanghai";
+      const stCst = readLocalProcessStartTimeSync(process.pid);
+      assert.ok(stUtc, "start time must be readable for live self PID");
+      assert.equal(stUtc, stCst, "start time must be invariant across TZ changes");
+      assert.equal(
+        await isLocalProcessAliveWithIdentity(process.pid, stUtc),
+        true,
+        "identity check must succeed across TZ changes",
+      );
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+
+    // 2. Pre-spawn killJob() on detached job with large patchGz MUST NOT execute remote command
+    const stateDir1 = path.join(root, "state-prespawn");
+    const td1 = new AbortController();
+    const mgr1 = new RemoteExecManager({
+      stateDir: stateDir1,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: td1.signal,
+      driverPollIntervalMs: 40,
+      transport: makeDetachedLocalShTransport(),
+    });
+    await mgr1.startupPromise;
+
+    const proofFile = path.join(root, "should-not-exist.txt");
+    const bigPatch = Buffer.alloc(12 * 1024 * 1024, 0x41);
+    const preSub = await mgr1.submitJob({
+      host: "edge-box",
+      name: "prespawn-cancel",
+      command: `echo EXECUTED > "${proofFile}"`,
+      sync: {
+        mode: "git-patch",
+        remoteUrl: "https://example.com/org/big.git",
+        repoName: "big",
+        objectFormat: "sha1",
+        baseSha: "1111111111111111111111111111111111111111",
+        fetchRef: null,
+        subdir: ".",
+        hasPatch: true,
+      },
+      patchGz: bigPatch,
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(preSub.ok, true);
+    if (!preSub.ok) return;
+
+    const preKill = await mgr1.killJob(preSub.job.jobId);
+    assert.equal(preKill.ok, true);
+    if (preKill.ok) assert.equal(preKill.job.status, "canceled");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(
+      await readFile(proofFile, "utf8").then(() => true, () => false),
+      false,
+      "pre-spawn canceled job must never execute remote command",
+    );
+
+    // 3. Overlapping concurrent killJob() calls MUST both return terminal "canceled" with 0 quarantine
+    const overlapSub = await mgr1.submitJob({
+      host: "edge-box",
+      name: "overlap-kill",
+      command: "sleep 30",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(overlapSub.ok, true);
+    if (!overlapSub.ok) return;
+    await waitUntil(async () => {
+      const st = await mgr1.getJobStatus(overlapSub.job.jobId);
+      return st.ok && st.job.status === "running";
+    }, 8_000, "overlap-kill job must reach running");
+
+    const [k1, k2] = await Promise.all([
+      mgr1.killJob(overlapSub.job.jobId),
+      mgr1.killJob(overlapSub.job.jobId),
+    ]);
+    assert.equal(k1.ok, true);
+    assert.equal(k2.ok, true);
+    if (k1.ok) assert.equal(k1.job.status, "canceled");
+    if (k2.ok) assert.equal(k2.job.status, "canceled");
+    assert.equal((await mgr1.listJobs()).quarantined.length, 0);
+
+    // 4. Queued sync="none" job with secret env failed by cwd_quarantined MUST delete env.json immediately
+    const qStateDir = path.join(root, "state-cwd-q");
+    const tdQ = new AbortController();
+    const mgrQ = new RemoteExecManager({
+      stateDir: qStateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: tdQ.signal,
+      driverPollIntervalMs: 40,
+      transport: {
+        ...makeLocalShTransport((_h, opts) => {
+          const cmdEntry = opts.tarEntries.find((e) => e.name === "cmd.sh");
+          const markerEntry = opts.tarEntries.find((e) => e.name === "m_marker");
+          if (cmdEntry && String(cmdEntry.data) === "__QUARANTINE_CWD__" && markerEntry) {
+            const m = String(markerEntry.data);
+            const child = spawn(
+              "/bin/sh",
+              [
+                "-c",
+                `sleep 0.2; printf '\\n%s EXIT=0 TIMED_OUT=0 CANCELED=0 OWNERSHIP_UNCERTAIN=1 ERROR_B64=\\n' "$1" >&2`,
+                "_",
+                m,
+              ],
+              { stdio: ["pipe", "pipe", "pipe"], detached: true },
+            );
+            child.stdin?.on("error", () => {});
+            child.stdin?.end();
+            return child;
+          }
+          return null;
+        }),
+        buildDetachedExec() {
+          return {
+            binary: "/bin/sh",
+            argv: [
+              "-c",
+              'd=$(mktemp -d "${TMPDIR:-/tmp}/paseo-re-q.XXXXXX") && tar -xf - -C "$d" && m=$(cat "$d/m_marker") && sleep 0.2 && printf "\\n%s EXIT=0 TIMED_OUT=0 CANCELED=0 OWNERSHIP_UNCERTAIN=1 ERROR_B64=\\n" "$m" >&2 && rm -rf "$d"',
+            ],
+          };
+        },
+      },
+    });
+    await mgrQ.startupPromise;
+
+    const q1 = await mgrQ.submitJob({
+      host: "edge-box",
+      name: "quarantine-trigger",
+      command: "__QUARANTINE_CWD__",
+      sync: { mode: "none", cwd: workDir },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(q1.ok, true);
+    const q2 = await mgrQ.submitJob({
+      host: "edge-box",
+      name: "queued-secret-env",
+      command: "echo never",
+      sync: { mode: "none", cwd: workDir },
+      env: { SUPER_SECRET_API_KEY: "sk-live-secret" },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(q2.ok, true);
+    if (q2.ok) {
+      const q2Done = await waitTerminal(mgrQ, q2.job.jobId, 8_000);
+      assert.equal(q2Done.status, "failed");
+      assert.match(q2Done.error ?? "", /cwd_quarantined/);
+      const envStillExists = await readFile(
+        path.join(qStateDir, "jobs", q2.job.jobId, "env.json"),
+        "utf8",
+      ).then(() => true, () => false);
+      assert.equal(envStillExists, false, "cwd_quarantined queued job must delete env.json immediately");
+    }
+    tdQ.abort();
+    await mgrQ.dispose();
+
+    // 5. Async detached driver spawn ENOENT MUST fail closed, clean payload.tar/driver-spec.json/env.json, and release slot
+    const badStateDir = path.join(root, "state-enoent");
+    const tdBad = new AbortController();
+    const mgrBad = new RemoteExecManager({
+      stateDir: badStateDir,
+      settings: makeSettingsController({ hosts: [host] }).settings,
+      teardownSignal: tdBad.signal,
+      driverPollIntervalMs: 40,
+      nodeBinary: "/nonexistent-paseo-node-binary-xyz",
+      transport: makeDetachedLocalShTransport(),
+    });
+    await mgrBad.startupPromise;
+
+    const badSub = await mgrBad.submitJob({
+      host: "edge-box",
+      name: "bad-node-spawn",
+      command: "echo hi",
+      sync: { mode: "none", cwd: workDir },
+      env: { SECRET_X: "topsecret" },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(badSub.ok, true);
+    if (badSub.ok) {
+      const badDone = await waitTerminal(mgrBad, badSub.job.jobId, 5_000);
+      assert.equal(badDone.status, "failed");
+      assert.match(badDone.error ?? "", /ssh_spawn_failed/);
+      for (const fname of ["payload.tar", "driver-spec.json", "env.json"]) {
+        const fileExists: boolean = await readFile(
+          path.join(badStateDir, "jobs", badSub.job.jobId, fname),
+        ).then(
+          () => true,
+          () => false,
+        );
+        assert.equal(fileExists, false, `transient secret file ${fname} must be cleaned after async spawn error`);
+      }
+      assert.equal((await mgrBad.listJobs()).active.length, 0, "slot must be released after async spawn error");
+    }
+    tdBad.abort();
+    await mgrBad.dispose();
+
+    td1.abort();
+    await mgr1.dispose();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -225,8 +225,8 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         notifyOnCompletion,
         owner: {
           agentId: ctx.agent.id,
-          agentTitle: (ctx.agent as { title?: string | null }).title ?? null,
-          workspaceId: (ctx.agent as { workspaceId?: string | null }).workspaceId ?? null,
+          agentTitle: ctx.agent.title ?? null,
+          workspaceId: ctx.agent.workspaceId ?? null,
         },
       });
 
