@@ -1,0 +1,8 @@
+{
+  "id": "repo-skill-shield",
+  "name": "Repo Skill Shield",
+  "description": "Applies per-worktree Git sparse-checkout allowlists to hide unwanted repository skills and agent instructions based on Git remote matching.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

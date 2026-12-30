@@ -1,0 +1,24 @@
+{
+  "name": "paseo-repo-skill-shield",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Applies per-worktree Git sparse-checkout allowlists to hide unwanted repository skills and agent instructions based on Git remote matching",
+  "license": "MIT",
+  "files": [
+    "paseo-plugin.json",
+    "tsconfig.json",
+    "index.server.ts",
+    "server/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test server/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "file:../../../../github.com/tlipoca9/paseo/packages/plugin",
+    "@types/node": "^22.15.3",
+    "typescript": "^5.9.3",
+    "zod": "4.4.3"
+  }
+}
