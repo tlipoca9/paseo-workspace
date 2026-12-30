@@ -100,9 +100,13 @@ function formatHostsCompact(hosts: HostInventoryEntry[], hint?: string): string 
       h.capacity.queuedCount > 0 ? ` (+${h.capacity.queuedCount} queued)` : ""
     }`;
     const hwText = m
-      ? `${m.cpus}c ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)}GB free | load ${m.loadAvg[0].toFixed(1)}${
-          m.diskFreeBytes !== null ? ` | disk ${formatGb(m.diskFreeBytes)}GB` : ""
-        }`
+      ? m.cpuUsedCores != null && Number.isFinite(m.cpuUsedCores)
+        ? `${m.cpuUsedCores.toFixed(1)}/${m.cpus}c ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)}GB free | host load ${m.loadAvg[0].toFixed(1)}${
+            m.diskFreeBytes !== null ? ` | disk ${formatGb(m.diskFreeBytes)}GB` : ""
+          }`
+        : `${m.cpus}c ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)}GB free | load ${m.loadAvg[0].toFixed(1)}${
+            m.diskFreeBytes !== null ? ` | disk ${formatGb(m.diskFreeBytes)}GB` : ""
+          }`
       : "metrics n/a";
     const shownTc = h.toolchains.slice(0, 6).map(shortToolchainVersion);
     const extraTc = h.toolchains.length > 6 ? ` (+${h.toolchains.length - 6})` : "";
@@ -145,8 +149,14 @@ function formatHostsVerbose(hosts: HostInventoryEntry[], hint?: string): string 
     if (h.error) lines.push(`error: ${h.error}`);
     if (h.machine) {
       const m = h.machine;
+      const cpuPart =
+        m.cpuUsedCores != null && Number.isFinite(m.cpuUsedCores)
+          ? `${m.cpus} vCPU (container ${m.cpuUsedCores.toFixed(2)}c)`
+          : `${m.cpus} vCPU`;
+      const loadLabel =
+        m.cpuUsedCores != null && Number.isFinite(m.cpuUsedCores) ? "host load" : "load";
       lines.push(
-        `machine: ${m.hostname} (${m.platform}/${m.arch}) | ${m.cpus} vCPU | RAM ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)} GB free | load ${m.loadAvg.map((x) => x.toFixed(2)).join("/")} | disk ${m.diskFreeBytes !== null ? `${formatGb(m.diskFreeBytes)} GB free` : "n/a"}`,
+        `machine: ${m.hostname} (${m.platform}/${m.arch}) | ${cpuPart} | RAM ${formatGb(m.memoryFreeBytes)}/${formatGb(m.memoryTotalBytes)} GB free | ${loadLabel} ${m.loadAvg.map((x) => x.toFixed(2)).join("/")} | disk ${m.diskFreeBytes !== null ? `${formatGb(m.diskFreeBytes)} GB free` : "n/a"}`,
       );
     }
     if (h.toolchains.length > 0) {

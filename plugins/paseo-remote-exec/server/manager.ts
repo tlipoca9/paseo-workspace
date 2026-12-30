@@ -355,6 +355,7 @@ interface DispatchPlan {
   job: PersistedJob;
   host: HostConfig;
   mergedEnv: Record<string, string>;
+  cpuDivisor: number;
 }
 
 export interface SubmitJobInput {
@@ -1504,7 +1505,19 @@ export class RemoteExecManager {
         ...(host.env ?? {}),
         ...jobEnv,
       };
-      plans.push({ job, host, mergedEnv });
+      plans.push({ job, host, mergedEnv, cpuDivisor: 1 });
+    }
+
+    if (plans.length > 0) {
+      const runningByHost = new Map<string, number>();
+      for (const active of this.state.activeJobs) {
+        if (active.status === "syncing" || active.status === "running") {
+          runningByHost.set(active.hostName, (runningByHost.get(active.hostName) ?? 0) + 1);
+        }
+      }
+      for (const plan of plans) {
+        plan.cpuDivisor = Math.max(1, runningByHost.get(plan.host.name) ?? 1);
+      }
     }
 
     return plans;
@@ -1573,6 +1586,7 @@ export class RemoteExecManager {
       { name: "m_remote_root", data: job.remoteCacheDir },
       { name: "m_sync_mode", data: job.sync.mode },
       { name: "m_timeout_sec", data: String(job.timeoutSeconds) },
+      { name: "m_cpu_divisor", data: String(plan.cpuDivisor) },
     ];
 
     if (job.sync.mode === "none") {
@@ -3112,7 +3126,8 @@ export class RemoteExecManager {
           sync: Extract<ReturnType<typeof resolveSyncForHost>, { ok: true }>;
           canStartNow: boolean;
           utilization: number;
-          normLoad: number;
+          cpuPressureBucket: number;
+          hostLoadRatio: number;
           freeMemRatio: number;
         }
         const eligible: RankedCandidate[] = [];
@@ -3187,10 +3202,21 @@ export class RemoteExecManager {
           const canStartNow = runningCount < maxConc && hasFreeResourceSlot;
           const utilization = (runningCount + queuedOnHost) / Math.max(1, maxConc);
           const machine = probe.machine;
-          const normLoad =
+          const hostLoadRatio =
             machine && machine.cpus > 0 && Number.isFinite(machine.loadAvg[0])
               ? machine.loadAvg[0] / machine.cpus
               : Number.POSITIVE_INFINITY;
+          const rawCpuPressure =
+            machine &&
+            machine.cpus > 0 &&
+            machine.cpuUsedCores !== null &&
+            machine.cpuUsedCores !== undefined &&
+            Number.isFinite(machine.cpuUsedCores)
+              ? machine.cpuUsedCores / machine.cpus
+              : hostLoadRatio;
+          const cpuPressureBucket = Number.isFinite(rawCpuPressure)
+            ? Math.round(rawCpuPressure * 20) / 20
+            : Number.POSITIVE_INFINITY;
           const freeMemRatio =
             machine &&
             machine.memoryTotalBytes > 0 &&
@@ -3203,7 +3229,8 @@ export class RemoteExecManager {
             sync: syncTarget,
             canStartNow,
             utilization,
-            normLoad,
+            cpuPressureBucket,
+            hostLoadRatio,
             freeMemRatio,
           });
         }
@@ -3219,7 +3246,10 @@ export class RemoteExecManager {
         eligible.sort((a, b) => {
           if (a.canStartNow !== b.canStartNow) return a.canStartNow ? -1 : 1;
           if (a.utilization !== b.utilization) return a.utilization - b.utilization;
-          if (a.normLoad !== b.normLoad) return a.normLoad - b.normLoad;
+          if (a.cpuPressureBucket !== b.cpuPressureBucket) {
+            return a.cpuPressureBucket - b.cpuPressureBucket;
+          }
+          if (a.hostLoadRatio !== b.hostLoadRatio) return a.hostLoadRatio - b.hostLoadRatio;
           if (a.freeMemRatio !== b.freeMemRatio) return b.freeMemRatio - a.freeMemRatio;
           return a.host.name.localeCompare(b.host.name);
         });

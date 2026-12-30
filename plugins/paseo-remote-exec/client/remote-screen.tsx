@@ -51,6 +51,7 @@ import {
   MAX_SPLIT_RATIO,
   MIN_SPLIT_RATIO,
   clampSplitRatio,
+  computeCpuUsedPct,
   computeJobDurationMs,
   computeMemoryUsedPct,
   computeSplitRatioFromDelta,
@@ -415,12 +416,26 @@ function HostCard({
 
       {host.machine && (
         <div className="re-vitals">
-          <span>{host.machine.cpus}c</span>
+          {host.machine.cpuUsedCores != null && Number.isFinite(host.machine.cpuUsedCores) ? (
+            <span
+              title={`容器实耗 ${host.machine.cpuUsedCores.toFixed(2)} / ${host.machine.cpus} vCPU`}
+            >
+              CPU {host.machine.cpuUsedCores.toFixed(1)}/{host.machine.cpus}c
+            </span>
+          ) : (
+            <span>{host.machine.cpus}c</span>
+          )}
           <span>
             {formatBytes(host.machine.memoryTotalBytes)}{" "}
             <span className="re-vitals-dim">(可用 {formatBytes(host.machine.memoryFreeBytes)})</span>
           </span>
-          <span>load {host.machine.loadAvg[0].toFixed(2)}</span>
+          {host.machine.cpuUsedCores != null && Number.isFinite(host.machine.cpuUsedCores) ? (
+            <span className="re-vitals-dim" title="物理宿主机 1 分钟平均负载（共享参考）">
+              宿主机 load {host.machine.loadAvg[0].toFixed(1)}
+            </span>
+          ) : (
+            <span>load {host.machine.loadAvg[0].toFixed(2)}</span>
+          )}
           {host.machine.diskFreeBytes !== null && (
             <span>磁盘可用 {formatBytes(host.machine.diskFreeBytes)}</span>
           )}
@@ -524,6 +539,9 @@ function HostDetailModal({
     () => (host ? sortToolchains(host.toolchains) : []),
     [host],
   );
+  const cpuPct = computeCpuUsedPct(host?.machine ?? null);
+  const hasContainerCpu =
+    host?.machine?.cpuUsedCores != null && Number.isFinite(host.machine.cpuUsedCores);
   const memPct = computeMemoryUsedPct(host?.machine ?? null);
   const memUsedBytes =
     host?.machine ? Math.max(0, host.machine.memoryTotalBytes - host.machine.memoryFreeBytes) : 0;
@@ -640,10 +658,23 @@ function HostDetailModal({
                     </div>
                     <div className="re-detail-stats">
                       <div className="re-stat-box">
-                        <span className="re-stat-label">CPU</span>
-                        <span className="re-stat-val">{host.machine.cpus} vCPU</span>
+                        <span className="re-stat-label">
+                          {hasContainerCpu ? "容器 CPU" : "CPU"}
+                        </span>
+                        <span className="re-stat-val">
+                          {hasContainerCpu
+                            ? `${host.machine.cpuUsedCores!.toFixed(2)} / ${host.machine.cpus} vCPU`
+                            : `${host.machine.cpus} vCPU`}
+                        </span>
+                        {cpuPct !== null && (
+                          <div className="re-meter" aria-label={`容器 CPU 使用率 ${cpuPct}%`}>
+                            <div className="re-meter-fill" style={{ width: `${cpuPct}%` }} />
+                          </div>
+                        )}
                         <span className="re-stat-sub">
-                          {host.machine.platform} / {host.machine.arch}
+                          {cpuPct !== null
+                            ? `容器实耗 ${cpuPct}% · ${host.machine.platform} / ${host.machine.arch}`
+                            : `${host.machine.platform} / ${host.machine.arch}`}
                         </span>
                       </div>
                       <div className="re-stat-box">
@@ -662,11 +693,17 @@ function HostDetailModal({
                         </span>
                       </div>
                       <div className="re-stat-box">
-                        <span className="re-stat-label">系统负载 (1m / 5m / 15m)</span>
+                        <span className="re-stat-label">
+                          {hasContainerCpu
+                            ? "宿主机负载 (1m / 5m / 15m)"
+                            : "系统负载 (1m / 5m / 15m)"}
+                        </span>
                         <span className="re-stat-val">
                           {host.machine.loadAvg.map((v) => v.toFixed(2)).join(" / ")}
                         </span>
-                        <span className="re-stat-sub">实时平均负载</span>
+                        <span className="re-stat-sub">
+                          {hasContainerCpu ? "物理宿主机平均负载（共享参考）" : "实时平均负载"}
+                        </span>
                       </div>
                       <div className="re-stat-box">
                         <span className="re-stat-label">工作磁盘可用</span>

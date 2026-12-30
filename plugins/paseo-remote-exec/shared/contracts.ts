@@ -473,6 +473,7 @@ export interface MachineInfo {
   platform: string;
   arch: string;
   cpus: number;
+  cpuUsedCores?: number | null;
   memoryTotalBytes: number;
   memoryFreeBytes: number;
   loadAvg: [number, number, number];
@@ -617,6 +618,7 @@ const machineInfoSchema = z.object({
   platform: z.string(),
   arch: z.string(),
   cpus: z.number(),
+  cpuUsedCores: z.number().nullable().optional(),
   memoryTotalBytes: z.number(),
   memoryFreeBytes: z.number(),
   loadAvg: z.tuple([z.number(), z.number(), z.number()]),

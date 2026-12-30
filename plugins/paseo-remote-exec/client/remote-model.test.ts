@@ -9,6 +9,7 @@ import {
   clampJobsPaneHeight,
   clampSplitRatio,
   collectAgentComposerPills,
+  computeCpuUsedPct,
   computeJobDurationMs,
   computeMemoryUsedPct,
   computeSplitRatioFromDelta,
@@ -215,6 +216,14 @@ test("filterJobs, formatCommandPreview, computeJobDurationMs, and filterLogLines
   assert.equal(formatJobNameTag("verify0", "set -e\ngo test ./..."), "verify0");
   assert.equal(formatJobNameTag("go test ./...", "go test ./... -v"), null);
   assert.equal(formatJobNameTag("   ", "go test ./..."), null);
+
+  assert.equal(computeCpuUsedPct({ cpus: 32, cpuUsedCores: 8 }), 25);
+  assert.equal(computeCpuUsedPct({ cpus: 32, cpuUsedCores: 44.75 }), 100);
+  assert.equal(computeCpuUsedPct({ cpus: 32, cpuUsedCores: 0 }), 0);
+  assert.equal(computeCpuUsedPct({ cpus: 32, cpuUsedCores: null }), null);
+  assert.equal(computeCpuUsedPct({ cpus: 32 }), null);
+  assert.equal(computeCpuUsedPct({ cpus: 0, cpuUsedCores: 2 }), null);
+  assert.equal(computeCpuUsedPct(null), null);
 
   assert.equal(
     computeMemoryUsedPct({ memoryTotalBytes: 64_000_000_000, memoryFreeBytes: 48_000_000_000 }),

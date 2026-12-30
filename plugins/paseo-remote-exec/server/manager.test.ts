@@ -2838,3 +2838,180 @@ test("Host mutation safety, queued target binding, mid-probe invalid settings, l
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Dynamic m_cpu_divisor scales across concurrent jobs and container-aware auto-selection beats noisy physical host loadAvg", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-cpu-sched-")));
+  const workDirA = path.join(root, "work-a");
+  const workDirB = path.join(root, "work-b");
+  const workDirC = path.join(root, "work-c");
+  const remoteCacheDir = path.join(root, "rcache");
+  await mkdir(workDirA, { recursive: true });
+  await mkdir(workDirB, { recursive: true });
+  await mkdir(workDirC, { recursive: true });
+
+  const hostA: HostConfig = {
+    name: "any-busy-host-idle-ctr",
+    sshTarget: "any-a.example.com",
+    forwardAgent: false,
+    remoteCacheDir: path.join(remoteCacheDir, "a"),
+    maxConcurrency: 4,
+    maxRepoConcurrency: 4,
+  };
+  const hostB: HostConfig = {
+    name: "any-quiet-host-busy-ctr",
+    sshTarget: "any-b.example.com",
+    forwardAgent: false,
+    remoteCacheDir: path.join(remoteCacheDir, "b"),
+    maxConcurrency: 4,
+    maxRepoConcurrency: 4,
+  };
+  const hostC: HostConfig = {
+    name: "any-quiet-host-idle-ctr",
+    sshTarget: "any-c.example.com",
+    forwardAgent: false,
+    remoteCacheDir: path.join(remoteCacheDir, "c"),
+    maxConcurrency: 4,
+    maxRepoConcurrency: 4,
+  };
+
+  const divisorsByJobName = new Map<string, string>();
+  const { settings } = makeSettingsController({ hosts: [hostA, hostB, hostC] });
+
+  const transport = makeLocalShTransport((host, opts) => {
+    const isProbe = opts.tarEntries.some((e) => e.name === "tc_count");
+    if (!isProbe) {
+      const cmdEntry = opts.tarEntries.find((e) => e.name === "cmd.sh");
+      const divEntry = opts.tarEntries.find((e) => e.name === "m_cpu_divisor");
+      const cmdText = cmdEntry ? String(cmdEntry.data) : "";
+      const m = /TAG=([a-z0-9_-]+)/.exec(cmdText);
+      if (m?.[1] && divEntry) {
+        divisorsByJobName.set(m[1], String(divEntry.data));
+      }
+      return null;
+    }
+    const marker = String(opts.tarEntries.find((e) => e.name === "m_marker")?.data ?? "");
+    const metricsByHost: Record<string, { cpuUsed: string; load: string }> = {
+      // Quiet physical host (load 10), but container is busy (16/32c = 50%)
+      "any-quiet-host-busy-ctr": { cpuUsed: "16.00", load: "10.00 10.00 10.00" },
+      // Noisy physical host (load 86), container is idle (0.20/32c -> bucket 0.00)
+      "any-busy-host-idle-ctr": { cpuUsed: "0.20", load: "86.00 80.00 75.00" },
+      // Quiet physical host (load 14), container is idle (0.50/32c -> bucket 0.00)
+      "any-quiet-host-idle-ctr": { cpuUsed: "0.50", load: "14.00 15.00 15.00" },
+    };
+    const m = metricsByHost[host.name]!;
+    const lines = [
+      `HOSTNAME=${host.name}`,
+      `PLATFORM=linux`,
+      `ARCH=x86_64`,
+      `CPUS=32`,
+      `CPU_USED=${m.cpuUsed}`,
+      `MEM_TOTAL=64000000000`,
+      `MEM_FREE=50000000000`,
+      `LOAD_AVG=${m.load}`,
+      `DISK_FREE=500000000000`,
+      `TOOLCHAIN=go\t/data/toolchains/go/bin/go\tgo version go1.25.7 linux/amd64`,
+    ];
+    const script = lines.map((l) => `printf '%s %s\\n' "$1" '${l}' >&2`).join("; ");
+    const child = spawn("/bin/sh", ["-c", script, "_", marker], {
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+    return child;
+  });
+
+  const td = new AbortController();
+  const stateDir = path.join(root, "state");
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings,
+    teardownSignal: td.signal,
+    transport,
+  });
+
+  try {
+    await manager.startupPromise;
+    const tools = createRemoteExecTools({ manager });
+    const hostsTool = tools.find((t) => t.name === "remote_hosts")!;
+    const toolCtx = {
+      agent: {
+        id: "ag_cpu",
+        title: "CPU Test",
+        workspaceId: "wks_cpu",
+        cwd: workDirA,
+        parentAgentId: null,
+        provider: "codex",
+        background: false,
+        metadata: {},
+      },
+      paseo: undefined as never,
+      signal: td.signal,
+    };
+
+    // 1. remote_hosts renders container CPU + host load distinctly in compact and verbose modes
+    const compactHosts = await hostsTool.execute({ refresh: true }, toolCtx);
+    assert.equal(compactHosts.isError, false);
+    assert.match(compactHosts.text ?? "", /0\.2\/32c .*host load 86\.0/);
+    assert.match(compactHosts.text ?? "", /16\.0\/32c .*host load 10\.0/);
+
+    const verboseHost = await hostsTool.execute({ host: "any-busy-host-idle-ctr" }, toolCtx);
+    assert.equal(verboseHost.isError, false);
+    assert.match(verboseHost.text ?? "", /32 vCPU \(container 0\.20c\)/);
+    assert.match(verboseHost.text ?? "", /host load 86\.00\/80\.00\/75\.00/);
+
+    // 2. First auto-select: both idle containers (0.20c & 0.50c) fall into bucket 0.00 -> tie-break by quieter physical host (hostC: load 14 over hostA: load 86), NEVER picking busy container hostB (16.00c despite load 10)!
+    // Hold j1 & j2 via a test-controlled release gate file (no wall-clock sleep window race).
+    const releaseGate = path.join(root, "release.gate");
+    const j1 = await manager.submitJob({
+      name: "auto-1",
+      command: `TAG=auto1; while [ ! -f "${releaseGate}" ]; do sleep 0.05; done`,
+      sync: { mode: "none", cwd: workDirA },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(j1.ok, true);
+    assert.equal(j1.ok && j1.host.name, "any-quiet-host-idle-ctr");
+
+    // 3. Second auto-select: remaining 0/4 hosts are hostA (container 0.20c, host load 86) and hostB (container 16.00c, host load 10) -> container CPU wins over noisy host load, picking hostA!
+    const j2 = await manager.submitJob({
+      name: "auto-2",
+      command: `TAG=auto2; while [ ! -f "${releaseGate}" ]; do sleep 0.05; done`,
+      sync: { mode: "none", cwd: workDirB },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(j2.ok, true);
+    assert.equal(j2.ok && j2.host.name, "any-busy-host-idle-ctr");
+
+    // 4. Third job pinned to hostA (which already has 1 active job): receives m_cpu_divisor=2 while solo jobs received m_cpu_divisor=1!
+    const j3 = await manager.submitJob({
+      host: "any-busy-host-idle-ctr",
+      name: "co-sched-2",
+      command: "TAG=cosched2; echo ok",
+      sync: { mode: "none", cwd: workDirC },
+      notifyOnCompletion: false,
+      owner: EMPTY_OWNER,
+    });
+    assert.equal(j3.ok, true);
+    if (j3.ok) {
+      const done3 = await waitTerminal(manager, j3.job.jobId, 5_000);
+      assert.equal(done3.status, "succeeded");
+    }
+
+    await waitUntil(() => divisorsByJobName.has("auto1") && divisorsByJobName.has("auto2") && divisorsByJobName.has("cosched2"), 5_000);
+    assert.equal(divisorsByJobName.get("auto1"), "1");
+    assert.equal(divisorsByJobName.get("auto2"), "1");
+    assert.equal(divisorsByJobName.get("cosched2"), "2");
+
+    // Release gate so j1 & j2 finish cleanly without waiting on kill
+    await writeFile(releaseGate, "go\n");
+    if (j1.ok) await waitTerminal(manager, j1.job.jobId, 5_000);
+    if (j2.ok) await waitTerminal(manager, j2.job.jobId, 5_000);
+  } finally {
+    await writeFile(path.join(root, "release.gate"), "go\n").catch(() => undefined);
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});

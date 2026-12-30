@@ -122,6 +122,22 @@ export function formatJobNameTag(name: string, command: string): string | null {
   return trimmedName;
 }
 
+export function computeCpuUsedPct(
+  machine: { cpus: number; cpuUsedCores?: number | null } | null,
+): number | null {
+  if (
+    !machine ||
+    !Number.isFinite(machine.cpus) ||
+    machine.cpus <= 0 ||
+    machine.cpuUsedCores === null ||
+    machine.cpuUsedCores === undefined ||
+    !Number.isFinite(machine.cpuUsedCores)
+  ) {
+    return null;
+  }
+  return Math.min(100, Math.max(0, Math.round((machine.cpuUsedCores / machine.cpus) * 100)));
+}
+
 export function computeMemoryUsedPct(
   machine: { memoryTotalBytes: number; memoryFreeBytes: number } | null,
 ): number | null {
