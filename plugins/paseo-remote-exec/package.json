@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Offload command execution to connected Paseo hosts with zero-push Git working-tree sync, concurrency queuing, and distributed host inventory",
+  "description": "Offload command execution to authorized SSH hosts with zero remote installation, zero-push Git working-tree sync, concurrency queuing, and host toolchain inventory",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",

@@ -1,431 +1,50 @@
-import { randomUUID } from "node:crypto";
-import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import {
-  encodePatchChunk,
-  EnvMapSchema,
-  isTerminalJobStatus,
-  type JobOwner,
-  MAX_PATCH_CHUNK_BYTES,
-  REMOTE_EXEC_PLUGIN_ID,
-  REMOTE_EXEC_PROTOCOL_VERSION,
-  type RemoteJobSnapshot,
-  type RunnerInfo,
-} from "../shared/contracts.ts";
+import { isTerminalJobStatus, safeEnvMapSchema } from "../shared/contracts.ts";
 import {
   createGitBranchSnapshot,
   createGitPatchSnapshot,
   GitSyncError,
   isInsideGitWorkTree,
 } from "./git-sync.ts";
-import {
-  HostClientPool,
-  HostConnectTimeoutError,
-  RouteBudgetError,
-  type SchedulerPaseoApi,
-} from "./host-pool.ts";
-import type { LocalJobTracker } from "./local-tracker.ts";
-import { sleep } from "./process-utils.ts";
+import type { NotificationPaseoApi, RemoteExecManager } from "./manager.ts";
 
-const DISCOVERY_DEADLINE_MS = 20_000;
-const DISCOVERY_CONCURRENCY = 4;
-const PER_HOST_PROBE_TIMEOUT_MS = 5_000;
-
-export type HostRunnerStatus =
-  | "ready"
-  | "unavailable"
-  | "permission_denied"
-  | "plugin_missing"
-  | "rpc_error"
-  | "route_budget_exhausted"
-  | "offline"
-  | "unreachable";
-
-export function classifyRemoteError(err: unknown): {
-  runnerStatus: HostRunnerStatus;
-  error: string;
-} {
-  if (err instanceof RouteBudgetError) {
-    return { runnerStatus: "route_budget_exhausted", error: err.message };
-  }
-  if (err instanceof HostConnectTimeoutError) {
-    return { runnerStatus: "unreachable", error: err.message };
-  }
-  const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
-  const msg = err instanceof Error ? err.message : String(err);
-
-  if (code === "access_denied" || code === "permission_denied") {
-    return { runnerStatus: "permission_denied", error: msg };
-  }
-  if (code === "resource_limit") {
-    return { runnerStatus: "route_budget_exhausted", error: msg };
-  }
-  if (code === "host_offline") {
-    return { runnerStatus: "offline", error: msg };
-  }
-  if (code === "handler_error") {
-    if (/Plugin is not available|does not contribute RPC/i.test(msg)) {
-      return { runnerStatus: "plugin_missing", error: msg };
-    }
-    return { runnerStatus: "rpc_error", error: msg };
-  }
-  return { runnerStatus: "unreachable", error: msg };
+export interface CreateRemoteExecToolsOptions {
+  manager: RemoteExecManager;
 }
 
-interface HostListRecord {
-  serverId: string | null;
-  label: string;
-  status: string;
-}
-
-async function listConnectedHosts(paseo: SchedulerPaseoApi): Promise<{
-  selfServerId: string | null;
-  selfLabel: string | null;
-  hosts: HostListRecord[];
-}> {
-  const listed = (await paseo.hosts.list()) as {
-    self?: { serverId?: string | null; label?: string | null };
-    hosts?: Array<{ serverId?: string | null; label?: string; status?: string }>;
-  };
-  return {
-    selfServerId: listed.self?.serverId ?? null,
-    selfLabel: listed.self?.label ?? null,
-    hosts: (listed.hosts ?? []).map((h) => ({
-      serverId: h.serverId ?? null,
-      label: h.label ?? h.serverId ?? "unknown",
-      status: h.status ?? "unknown",
-    })),
-  };
-}
-
-async function probeHostRunner(
-  pool: HostClientPool,
-  host: HostListRecord,
-  refreshToolchains: boolean,
-  deadlineMs: number,
-): Promise<{
-  serverId: string | null;
-  label: string;
-  connectionStatus: string;
-  runnerStatus: HostRunnerStatus;
-  error: string | null;
-  info: RunnerInfo | null;
-}> {
-  if (!host.serverId || host.status !== "online") {
-    return {
-      serverId: host.serverId,
-      label: host.label,
-      connectionStatus: host.status,
-      runnerStatus: "offline",
-      error: host.serverId ? `Host status is ${host.status}` : "Host has no resolved serverId",
-      info: null,
-    };
-  }
-
-  try {
-    const res = await pool.withEphemeralClient(
-      host.serverId,
-      deadlineMs,
-      async (client, remainingMs) => {
-        const timeout = Math.min(PER_HOST_PROBE_TIMEOUT_MS, remainingMs);
-        return (await client.plugins.invokeRpc(
-          REMOTE_EXEC_PLUGIN_ID,
-          "runner.info",
-          { refreshToolchains },
-          { timeout },
-        )) as
-          | { ok: true; info: RunnerInfo }
-          | { ok: false; code: string; message: string };
-      },
-    );
-    if (!res.ok) {
-      return {
-        serverId: host.serverId,
-        label: host.label,
-        connectionStatus: host.status,
-        runnerStatus: res.code === "runner_unavailable" ? "unavailable" : "rpc_error",
-        error: `${res.code}: ${res.message}`,
-        info: null,
-      };
-    }
-    pool.setCachedProtocolVersion(host.serverId, res.info.protocolVersion);
-    return {
-      serverId: host.serverId,
-      label: host.label,
-      connectionStatus: host.status,
-      runnerStatus: res.info.runnerStatus === "ready" ? "ready" : "unavailable",
-      error: res.info.settingsStatus === "invalid" ? res.info.settingsError : null,
-      info: res.info,
-    };
-  } catch (err) {
-    const classified = classifyRemoteError(err);
-    return {
-      serverId: host.serverId,
-      label: host.label,
-      connectionStatus: host.status,
-      runnerStatus: classified.runnerStatus,
-      error: classified.error,
-      info: null,
-    };
-  }
-}
-
-async function discoverAllHosts(
-  paseo: SchedulerPaseoApi,
-  pool: HostClientPool,
-  refreshToolchains: boolean,
-) {
-  const { hosts } = await listConnectedHosts(paseo);
-  const deadlineMs = Date.now() + DISCOVERY_DEADLINE_MS;
-  const results = new Array<Awaited<ReturnType<typeof probeHostRunner>>>(hosts.length);
-  let nextIdx = 0;
-
-  const workers = Array.from(
-    { length: Math.min(DISCOVERY_CONCURRENCY, Math.max(1, hosts.length)) },
-    async () => {
-      while (nextIdx < hosts.length) {
-        const idx = nextIdx++;
-        if (Date.now() >= deadlineMs) {
-          const h = hosts[idx]!;
-          results[idx] = {
-            serverId: h.serverId,
-            label: h.label,
-            connectionStatus: h.status,
-            runnerStatus: "unreachable",
-            error: "Global host discovery deadline (20s) exceeded",
-            info: null,
-          };
-          continue;
-        }
-        results[idx] = await probeHostRunner(pool, hosts[idx]!, refreshToolchains, deadlineMs);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return results;
-}
-
-async function resolveTargetHost(
-  paseo: SchedulerPaseoApi,
-  pool: HostClientPool,
-  hostQuery?: string,
-): Promise<
-  | { ok: true; serverId: string; label: string; selfServerId: string | null; selfLabel: string | null }
-  | { ok: false; message: string }
-> {
-  const { selfServerId, selfLabel, hosts } = await listConnectedHosts(paseo);
-  const onlineHosts = hosts.filter((h): h is HostListRecord & { serverId: string } => Boolean(h.serverId));
-
-  if (hostQuery && hostQuery.trim()) {
-    const q = hostQuery.trim();
-    const byId = onlineHosts.find((h) => h.serverId === q);
-    if (byId) {
-      return { ok: true, serverId: byId.serverId, label: byId.label, selfServerId, selfLabel };
-    }
-    const lower = q.toLowerCase();
-    const byLabel = onlineHosts.filter((h) => h.label.toLowerCase() === lower);
-    if (byLabel.length === 1) {
-      return {
-        ok: true,
-        serverId: byLabel[0]!.serverId,
-        label: byLabel[0]!.label,
-        selfServerId,
-        selfLabel,
-      };
-    }
-    if (byLabel.length > 1) {
-      return {
-        ok: false,
-        message: `Ambiguous host label "${q}". Matching serverIds: ${byLabel.map((h) => h.serverId).join(", ")}`,
-      };
-    }
-    const available = onlineHosts.map((h) => `${h.label} (${h.serverId}, ${h.status})`).join(", ");
-    return {
-      ok: false,
-      message: `Unknown host "${q}". Connected hosts: ${available || "none"}`,
-    };
-  }
-
-  // Omitted host: select sole ready remote runner; otherwise fail closed listing candidates
-  const discovered = await discoverAllHosts(paseo, pool, false);
-  const ready = discovered.filter(
-    (h): h is typeof h & { serverId: string } => h.runnerStatus === "ready" && Boolean(h.serverId),
-  );
-  if (ready.length === 1) {
-    return {
-      ok: true,
-      serverId: ready[0]!.serverId,
-      label: ready[0]!.label,
-      selfServerId,
-      selfLabel,
-    };
-  }
-  const summary = discovered
-    .map((h) => `${h.label} (${h.serverId ?? "no-id"}: ${h.runnerStatus})`)
-    .join(", ");
-  return {
-    ok: false,
-    message:
-      ready.length === 0
-        ? `No ready remote runner hosts found. Hosts: ${summary || "none"}`
-        : `Multiple ready remote hosts found; specify "host" explicitly. Ready: ${ready.map((h) => `${h.label} (${h.serverId})`).join(", ")}`,
-  };
-}
-
-async function verifyRemoteProtocolVersion(
-  pool: HostClientPool,
-  serverId: string,
-  client: SchedulerPaseoApi,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const cached = pool.getCachedProtocolVersion(serverId);
-  if (cached !== null) {
-    if (cached !== REMOTE_EXEC_PROTOCOL_VERSION) {
-      return {
-        ok: false,
-        message: `protocol_version_mismatch: remote runner protocolVersion=${cached}, local scheduler expects ${REMOTE_EXEC_PROTOCOL_VERSION}`,
-      };
-    }
-    return { ok: true };
-  }
-
-  const res = (await client.plugins.invokeRpc(
-    REMOTE_EXEC_PLUGIN_ID,
-    "runner.info",
-    { refreshToolchains: false },
-    { timeout: PER_HOST_PROBE_TIMEOUT_MS },
-  )) as
-    | { ok: true; info: RunnerInfo }
-    | { ok: false; code: string; message: string };
-
-  if (!res.ok) {
-    return { ok: false, message: `${res.code}: ${res.message}` };
-  }
-  pool.setCachedProtocolVersion(serverId, res.info.protocolVersion);
-  if (res.info.protocolVersion !== REMOTE_EXEC_PROTOCOL_VERSION) {
-    return {
-      ok: false,
-      message: `protocol_version_mismatch: remote runner protocolVersion=${res.info.protocolVersion}, local scheduler expects ${REMOTE_EXEC_PROTOCOL_VERSION}`,
-    };
-  }
-  if (res.info.runnerStatus !== "ready") {
-    return {
-      ok: false,
-      message: `runner_unavailable: target runner is unavailable (${res.info.settingsError ?? "locked"})`,
-    };
-  }
-  return { ok: true };
-}
-
-async function uploadPatchIfNeeded(
-  client: SchedulerPaseoApi,
-  sha256: string,
-  gzBytes: Buffer,
-): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
-  const hasRes = (await client.plugins.invokeRpc(
-    REMOTE_EXEC_PLUGIN_ID,
-    "patch.has",
-    { sha256 },
-    { timeout: 10_000 },
-  )) as { ok: true; exists: boolean } | { ok: false; code: string; message: string };
-
-  if (!hasRes.ok) return hasRes;
-  if (hasRes.exists) return { ok: true };
-
-  const uploadId = `upl_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-  const totalChunks = Math.max(1, Math.ceil(gzBytes.byteLength / MAX_PATCH_CHUNK_BYTES));
-  for (let i = 0; i < totalChunks; i++) {
-    const start = i * MAX_PATCH_CHUNK_BYTES;
-    const end = Math.min(gzBytes.byteLength, start + MAX_PATCH_CHUNK_BYTES);
-    const slice = new Uint8Array(gzBytes.buffer, gzBytes.byteOffset + start, end - start);
-    const frame = encodePatchChunk(
-      { uploadId, sha256, index: i, total: totalChunks },
-      slice,
-    );
-    const res = (await client.plugins.invokeRpc(
-      REMOTE_EXEC_PLUGIN_ID,
-      "patch.upload-chunk",
-      frame,
-      { timeout: 25_000 },
-    )) as { ok: true; complete: boolean } | { ok: false; code: string; message: string };
-    if (!res.ok) return res;
-  }
-  return { ok: true };
-}
-
-async function fetchTailLogsBestEffort(
-  client: SchedulerPaseoApi,
-  jobId: string,
-  maxBytes = 16384,
-): Promise<{ content: string; truncated: boolean; totalBytes: number }> {
-  try {
-    const res = (await client.plugins.invokeRpc(
-      REMOTE_EXEC_PLUGIN_ID,
-      "job.logs",
-      { jobId, tail: true, maxBytes },
-      { timeout: 10_000 },
-    )) as
-      | { ok: true; content: string; truncated: boolean; totalBytes: number }
-      | { ok: false };
-    if (res.ok) {
-      return { content: res.content, truncated: res.truncated, totalBytes: res.totalBytes };
-    }
-  } catch {
-    // Best-effort
-  }
-  return { content: "", truncated: false, totalBytes: 0 };
-}
-
-async function waitInMemoryWithoutPersistence(
-  client: SchedulerPaseoApi,
-  jobId: string,
-  waitMs: number,
-  signal: AbortSignal,
-): Promise<RemoteJobSnapshot | null> {
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline && !signal.aborted) {
-    try {
-      const res = (await client.plugins.invokeRpc(
-        REMOTE_EXEC_PLUGIN_ID,
-        "job.status",
-        { jobId },
-        { timeout: Math.min(5_000, Math.max(500, deadline - Date.now())) },
-      )) as { ok: true; jobs: RemoteJobSnapshot[] } | { ok: false };
-      if (res.ok && res.jobs[0] && isTerminalJobStatus(res.jobs[0].status)) {
-        return res.jobs[0];
-      }
-    } catch {
-      // Retry within wait budget
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    await sleep(Math.min(1_000, remaining), signal);
-  }
-  return null;
-}
-
-export function createRemoteExecTools(deps: {
-  paseo: SchedulerPaseoApi;
-  pool: HostClientPool;
-  tracker: LocalJobTracker;
-  isStateLockHeld: () => boolean;
-}): AgentToolDefinition[] {
-  const { paseo, pool, tracker, isStateLockHeld } = deps;
+export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
+  const { manager } = options;
 
   const remoteHostsTool = defineAgentTool({
     name: "remote_hosts",
     description:
-      "Inspect connected Paseo hosts and their remote-exec runner status, machine hardware (OS/arch/CPU/memory/disk), detected toolchains & versions, cached repos, quarantined resources, and live running/queued job occupancy.",
+      "Inspect configured remote SSH hosts: live connectivity, hardware (arch, CPUs, memory, load, free disk), installed toolchains and versions (go, golangci-lint, git, node, etc.), concurrency capacity, active/queued jobs and occupying agents, and quarantined resources.",
     input: z.object({
-      refreshToolchains: z
+      refresh: z
         .boolean()
         .optional()
-        .describe("Force a fresh toolchain version probe on each ready host instead of using the 5-minute cache."),
+        .describe("Bypass the 5-minute probe cache and re-probe SSH hosts immediately."),
     }),
-    async execute(input) {
-      const hosts = await discoverAllHosts(paseo, pool, input.refreshToolchains === true);
+    execute: async (input, ctx) => {
+      manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
+      const res = await manager.listHosts({ refresh: input.refresh });
+      if (!res.ok) {
+        return {
+          isError: true,
+          text: JSON.stringify({ error: res.code, message: res.message }, null, 2),
+        };
+      }
       return {
         isError: false,
-        text: JSON.stringify({ hosts }, null, 2),
+        text: JSON.stringify(
+          {
+            hosts: res.hosts,
+            ...(res.hint ? { hint: res.hint } : {}),
+          },
+          null,
+          2,
+        ),
       };
     },
   });
@@ -433,82 +52,81 @@ export function createRemoteExecTools(deps: {
   const remoteRunTool = defineAgentTool({
     name: "remote_run",
     description:
-      'Execute a shell command on a connected remote Paseo host. Supports zero-push Git working-tree sync ("git-patch", default when inside a Git repo), remote branch checkout ("branch"), or direct remote directory execution ("none"). Queues cleanly under per-host and per-repo concurrency limits.',
+      "Run a shell command on an authorized remote SSH host with optional zero-push Git working-tree sync (git-patch), branch checkout, or raw remote directory execution, subject to per-host and per-repo concurrency queuing.",
     input: z.object({
-      host: z
-        .string()
-        .min(1)
-        .max(256)
+      host: z.string().min(1).describe("Configured remote host name (or unique sshTarget)."),
+      command: z.string().min(1).describe("Shell command to execute on the remote host."),
+      name: z.string().min(1).max(120).optional().describe("Short label for this job."),
+      sync: z
+        .enum(["git-patch", "branch", "none"])
         .optional()
-        .describe("Target host serverId or unique label. Omit only when exactly one remote host is ready."),
-      command: z.string().min(1).max(16_384).describe("Shell command to execute on the remote host."),
-      name: z.string().min(1).max(256).optional().describe("Short label for the remote job."),
+        .describe(
+          "Code sync strategy: 'git-patch' (default inside a Git repo; syncs unpushed commits + uncommitted changes without pushing), 'branch' (remote checkout of a ref), or 'none' (run directly in remote cwd).",
+        ),
       cwd: z
         .string()
         .min(1)
-        .max(4096)
         .optional()
-        .describe('Local directory for Git sync, or remote directory path when sync="none".'),
-      sync: z
-        .enum(["auto", "git-patch", "branch", "none"])
-        .optional()
-        .describe('Code synchronization mode (default "auto": "git-patch" inside a Git worktree, else "none").'),
+        .describe(
+          "Local directory for git-patch/branch detection, or required absolute remote directory when sync='none'.",
+        ),
       repoUrl: z
         .string()
         .min(1)
-        .max(2048)
         .optional()
-        .describe('Explicit repository URL for sync="branch" when running outside a local clone.'),
+        .describe("Explicit Git remote URL (used with sync='branch' outside a local Git repo)."),
       ref: z
         .string()
         .min(1)
-        .max(256)
         .optional()
-        .describe('Branch, tag, or ref for sync="branch".'),
-      env: EnvMapSchema.optional().describe("Transient per-job environment variables (never persisted in runner state)."),
-      timeoutSeconds: z.number().int().min(1).max(14400).optional().describe("Command timeout in seconds."),
+        .describe("Git branch, tag, or commit ref for sync='branch'."),
+      env: safeEnvMapSchema
+        .optional()
+        .describe("Extra environment variables exported inside the remote command."),
+      timeoutSeconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(14400)
+        .optional()
+        .describe("Command timeout in seconds (clamped to host maxTimeoutSeconds)."),
       waitSeconds: z
         .number()
         .int()
         .min(0)
-        .max(60)
+        .max(120)
         .optional()
-        .describe("Seconds to wait synchronously for fast completion before returning (default 15, 0..60)."),
+        .describe("Seconds to wait synchronously for completion before returning (default 15)."),
       notifyOnCompletion: z
         .boolean()
         .optional()
-        .describe("Send a queued completion notification back to this agent if the job continues in background (default true)."),
+        .describe("Deliver a completion notification to this agent when a background job finishes (default true)."),
     }),
-    async execute(input, ctx) {
+    execute: async (input, ctx) => {
+      manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
+
       const notifyOnCompletion = input.notifyOnCompletion ?? true;
       const waitSeconds = input.waitSeconds ?? 15;
-
-      if (notifyOnCompletion && !isStateLockHeld()) {
-        return {
-          isError: true,
-          text: JSON.stringify({
-            error: "runner_unavailable",
-            message: "Local remote-exec state lock is unavailable; cannot safely persist tracked job state.",
-          }),
-        };
-      }
-
-      const resolvedHost = await resolveTargetHost(paseo, pool, input.host);
-      if (!resolvedHost.ok) {
-        return { isError: true, text: JSON.stringify({ error: "host_resolution_failed", message: resolvedHost.message }) };
-      }
-
-      // 1. Determine sync mode and prepare snapshot locally BEFORE persisting tracker intent
-      const requestedSync = input.sync ?? "auto";
       const localCwd = input.cwd ?? ctx.agent.cwd;
-      let effectiveSync: "git-patch" | "branch" | "none";
-      if (requestedSync === "auto") {
-        effectiveSync = localCwd && (await isInsideGitWorkTree(localCwd)) ? "git-patch" : "none";
-      } else {
-        effectiveSync = requestedSync;
+
+      // Determine sync mode
+      let syncMode = input.sync;
+      if (!syncMode) {
+        if (localCwd && (await isInsideGitWorkTree(localCwd))) {
+          syncMode = "git-patch";
+        } else {
+          return {
+            isError: true,
+            text: JSON.stringify({
+              error: "sync_required",
+              message:
+                "Current directory is not inside a Git repository. Specify sync='branch' (with repoUrl) or sync='none' (with absolute remote cwd).",
+            }),
+          };
+        }
       }
 
-      let syncPayload:
+      let syncSpec:
         | {
             mode: "git-patch";
             remoteUrl: string;
@@ -517,7 +135,7 @@ export function createRemoteExecTools(deps: {
             baseSha: string;
             fetchRef: string | null;
             subdir: string;
-            patchSha256: string | null;
+            hasPatch: boolean;
           }
         | {
             mode: "branch";
@@ -531,16 +149,19 @@ export function createRemoteExecTools(deps: {
       let patchGz: Buffer | null = null;
 
       try {
-        if (effectiveSync === "git-patch") {
+        if (syncMode === "git-patch") {
           if (!localCwd) {
             return {
               isError: true,
-              text: JSON.stringify({ error: "invalid_input", message: "No local working directory available for git-patch sync" }),
+              text: JSON.stringify({
+                error: "invalid_input",
+                message: "sync='git-patch' requires a local Git repository working directory",
+              }),
             };
           }
           const snap = await createGitPatchSnapshot(localCwd);
           patchGz = snap.patchGz;
-          syncPayload = {
+          syncSpec = {
             mode: "git-patch",
             remoteUrl: snap.remoteUrl,
             repoName: snap.repoName,
@@ -548,15 +169,15 @@ export function createRemoteExecTools(deps: {
             baseSha: snap.baseSha,
             fetchRef: snap.fetchRef,
             subdir: snap.subdir,
-            patchSha256: snap.patchSha256,
+            hasPatch: snap.patchGz !== null,
           };
-        } else if (effectiveSync === "branch") {
+        } else if (syncMode === "branch") {
           const snap = await createGitBranchSnapshot({
             cwd: localCwd,
             repoUrl: input.repoUrl,
             ref: input.ref,
           });
-          syncPayload = {
+          syncSpec = {
             mode: "branch",
             remoteUrl: snap.remoteUrl,
             repoName: snap.repoName,
@@ -570,281 +191,113 @@ export function createRemoteExecTools(deps: {
               isError: true,
               text: JSON.stringify({
                 error: "invalid_input",
-                message: 'sync="none" requires an explicit remote "cwd" path (will not guess from local cwd)',
+                message: "sync='none' requires an explicit absolute remote cwd",
               }),
             };
           }
-          syncPayload = { mode: "none", cwd: input.cwd };
+          syncSpec = { mode: "none", cwd: input.cwd };
         }
       } catch (err) {
         if (err instanceof GitSyncError) {
-          return { isError: true, text: JSON.stringify({ error: err.code, message: err.message }) };
-        }
-        return {
-          isError: true,
-          text: JSON.stringify({ error: "git_sync_failed", message: err instanceof Error ? err.message : String(err) }),
-        };
-      }
-
-      const handle = await pool.acquirePooled(resolvedHost.serverId).catch((err) => {
-        const classified = classifyRemoteError(err);
-        return { error: classified };
-      });
-      if ("error" in handle) {
-        return {
-          isError: true,
-          text: JSON.stringify({ error: handle.error.runnerStatus, message: handle.error.error }),
-        };
-      }
-
-      try {
-        // 2. Verify runner protocolVersion before upload/submit (fail fast!)
-        const protoCheck = await verifyRemoteProtocolVersion(
-          pool,
-          resolvedHost.serverId,
-          handle.client,
-        );
-        if (!protoCheck.ok) {
           return {
             isError: true,
-            text: JSON.stringify({ error: "protocol_check_failed", message: protoCheck.message }),
+            text: JSON.stringify({ error: err.code, message: err.message }),
           };
         }
+        return {
+          isError: true,
+          text: JSON.stringify({
+            error: "git_sync_failed",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        };
+      }
 
-        // 3. Upload patch BEFORE creating submitting tracker entry
-        if (syncPayload.mode === "git-patch" && syncPayload.patchSha256 && patchGz) {
-          const uploadRes = await uploadPatchIfNeeded(handle.client, syncPayload.patchSha256, patchGz);
-          if (!uploadRes.ok) {
-            return {
-              isError: true,
-              text: JSON.stringify({ error: uploadRes.code, message: uploadRes.message }),
-            };
-          }
-        }
-
-        const submitId = `sub_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-        const jobName = input.name ?? input.command.slice(0, 80);
-        const owner: JobOwner = {
-          clientServerId: resolvedHost.selfServerId,
-          clientLabel: resolvedHost.selfLabel,
+      const jobName = input.name ?? input.command.slice(0, 80);
+      const submitRes = await manager.submitJob({
+        host: input.host,
+        name: jobName,
+        command: input.command,
+        sync: syncSpec,
+        patchGz,
+        env: input.env,
+        timeoutSeconds: input.timeoutSeconds,
+        notifyOnCompletion,
+        owner: {
           agentId: ctx.agent.id,
           agentTitle: (ctx.agent as { title?: string | null }).title ?? null,
           workspaceId: (ctx.agent as { workspaceId?: string | null }).workspaceId ?? null,
-          workspaceTitle: null,
+        },
+      });
+
+      if (!submitRes.ok) {
+        return {
+          isError: true,
+          text: JSON.stringify({ error: submitRes.code, message: submitRes.message }),
         };
+      }
 
-        // 4. Persist "submitting" intent immediately before job.submit (only when notifyOnCompletion: true).
-        // Always start in "short_wait" while the synchronous remote_run call is still in-flight so no
-        // concurrent watch/fence event can emit a duplicate async notification before we hand off to background.
-        let beganSubmit = false;
-        let trackerHandled = false;
-        let alreadyAttached = false;
-        if (notifyOnCompletion) {
-          await tracker.beginSubmit({
-            submitId,
-            serverId: resolvedHost.serverId,
-            hostLabel: resolvedHost.label,
-            agentId: ctx.agent.id,
-            name: jobName,
-            waitMode: "short_wait",
+      const { job: initialJob, host } = submitRes;
+      let handled = false;
+      try {
+        let finalJob = initialJob;
+
+        if (!isTerminalJobStatus(finalJob.status) && waitSeconds > 0) {
+          const settled = await manager.waitForShortSettlement(
+            finalJob.jobId,
+            waitSeconds * 1_000,
+            ctx.signal,
+          );
+          if (settled) finalJob = settled;
+        }
+
+        if (isTerminalJobStatus(finalJob.status)) {
+          const logsRes = await manager.getJobLogs({
+            jobId: finalJob.jobId,
+            tail: true,
+            maxBytes: 16_384,
           });
-          beganSubmit = true;
-        }
-
-        try {
-          const invokeSubmit = async () =>
-            (await handle.client.plugins.invokeRpc(
-              REMOTE_EXEC_PLUGIN_ID,
-              "job.submit",
-              {
-                submitId,
-                name: jobName,
-                command: input.command,
-                sync: syncPayload,
-                ...(input.env ? { env: input.env } : {}),
-                ...(input.timeoutSeconds !== undefined ? { timeoutSeconds: input.timeoutSeconds } : {}),
-                owner,
-              },
-              { timeout: 25_000 },
-            )) as
-              | { ok: true; job: RemoteJobSnapshot }
-              | { ok: false; code: string; message: string };
-
-          let submitRes:
-            | { ok: true; job: RemoteJobSnapshot }
-            | { ok: false; code: string; message: string };
-
-          try {
-            submitRes = await invokeSubmit();
-            // Auto-retry once if patch was evicted between patch.has/upload and job.submit
-            if (
-              !submitRes.ok &&
-              submitRes.code === "patch_missing" &&
-              syncPayload.mode === "git-patch" &&
-              syncPayload.patchSha256 &&
-              patchGz
-            ) {
-              const reupload = await uploadPatchIfNeeded(handle.client, syncPayload.patchSha256, patchGz);
-              if (reupload.ok) {
-                submitRes = await invokeSubmit();
-              }
-            }
-          } catch (err) {
-            // Transport/timeout uncertainty: run deterministic job.fence synchronously if reachable
-            if (notifyOnCompletion) {
-              const reconciled = await tracker.reconcileSubmitting(submitId, { synchronousCaller: true });
-              if (reconciled.outcome === "attached") {
-                alreadyAttached = true;
-                submitRes = { ok: true, job: reconciled.job };
-              } else if (reconciled.outcome === "fenced") {
-                trackerHandled = true;
-                return {
-                  isError: true,
-                  text: JSON.stringify({
-                    error: "not_submitted",
-                    submitId,
-                    message: `Submission timed out or disconnected and was fenced on runner (${err instanceof Error ? err.message : String(err)}); safe to retry.`,
-                  }),
-                };
-              } else {
-                await tracker.promoteToBackground(submitId);
-                trackerHandled = true;
-                return {
-                  isError: false,
-                  text: JSON.stringify({
-                    status: "submitting_reconciling",
-                    host: resolvedHost.label,
-                    serverId: resolvedHost.serverId,
-                    submitId,
-                    message: `Submission outcome is pending reconciliation (${err instanceof Error ? err.message : String(err)}). Background tracker will reconcile via job.fence and notify when resolved.`,
-                  }),
-                };
-              }
-            } else {
-              return {
-                isError: true,
-                text: JSON.stringify({
-                  status: "outcome_unknown",
-                  host: resolvedHost.label,
-                  serverId: resolvedHost.serverId,
-                  submitId,
-                  error: err instanceof Error ? err.message : String(err),
-                  message: `Submission timed out or disconnected; inspect via remote_job({ host: "${resolvedHost.serverId}", submitId: "${submitId}", action: "status" }).`,
-                }),
-              };
-            }
-          }
-
-          if (!submitRes.ok) {
-            if (notifyOnCompletion) {
-              await tracker.markRejected(submitId);
-              trackerHandled = true;
-            }
-            return {
-              isError: true,
-              text: JSON.stringify({ error: submitRes.code, message: submitRes.message }),
-            };
-          }
-
-          let job = submitRes.job;
-
           if (notifyOnCompletion) {
-            if (isTerminalJobStatus(job.status)) {
-              const logs = await fetchTailLogsBestEffort(handle.client, job.jobId, 16384);
-              await tracker.claimSynchronously(submitId);
-              trackerHandled = true;
-              return {
-                isError: job.status !== "succeeded",
-                text: JSON.stringify({
-                  host: resolvedHost.label,
-                  serverId: resolvedHost.serverId,
-                  job,
-                  output: logs.content,
-                  outputTruncated: logs.truncated,
-                }, null, 2),
-              };
-            }
-
-            if (!alreadyAttached) {
-              await tracker.markSubmitted(submitId, job);
-            }
-
-            if (waitSeconds > 0) {
-              const settled = await tracker.waitForShortSettlement(
-                submitId,
-                waitSeconds * 1_000,
-                ctx.signal,
-              );
-              if (settled) {
-                const logs = await fetchTailLogsBestEffort(handle.client, settled.jobId, 16384);
-                await tracker.claimSynchronously(submitId);
-                trackerHandled = true;
-                return {
-                  isError: settled.status !== "succeeded",
-                  text: JSON.stringify({
-                    host: resolvedHost.label,
-                    serverId: resolvedHost.serverId,
-                    job: settled,
-                    output: logs.content,
-                    outputTruncated: logs.truncated,
-                  }, null, 2),
-                };
-              }
-            }
-
-            await tracker.promoteToBackground(submitId);
-            trackerHandled = true;
-
-            return {
-              isError: false,
-              text: JSON.stringify({
-                host: resolvedHost.label,
-                serverId: resolvedHost.serverId,
-                job,
-                notifyOnCompletion: true,
-              }, null, 2),
-            };
+            await manager.claimSynchronously(finalJob.jobId);
           }
-
-          // notifyOnCompletion === false: zero tracker persistence; optional in-memory short wait
-          if (!isTerminalJobStatus(job.status) && waitSeconds > 0) {
-            const settled = await waitInMemoryWithoutPersistence(
-              handle.client,
-              job.jobId,
-              waitSeconds * 1_000,
-              ctx.signal,
-            );
-            if (settled) job = settled;
-          }
-          if (isTerminalJobStatus(job.status)) {
-            const logs = await fetchTailLogsBestEffort(handle.client, job.jobId, 16384);
-            return {
-              isError: job.status !== "succeeded",
-              text: JSON.stringify({
-                host: resolvedHost.label,
-                serverId: resolvedHost.serverId,
-                job,
-                output: logs.content,
-                outputTruncated: logs.truncated,
-              }, null, 2),
-            };
-          }
+          handled = true;
           return {
-            isError: false,
-            text: JSON.stringify({
-              host: resolvedHost.label,
-              serverId: resolvedHost.serverId,
-              job,
-              notifyOnCompletion: false,
-            }, null, 2),
+            isError: finalJob.status !== "succeeded",
+            text: JSON.stringify(
+              {
+                host: host.name,
+                sshTarget: host.sshTarget,
+                job: finalJob,
+                output: logsRes.ok ? logsRes.content : "",
+                outputTruncated: logsRes.ok ? logsRes.truncated : false,
+              },
+              null,
+              2,
+            ),
           };
-        } finally {
-          if (beganSubmit && !trackerHandled) {
-            await tracker.promoteToBackground(submitId).catch(() => undefined);
-          }
         }
+
+        if (notifyOnCompletion) {
+          await manager.promoteToBackground(finalJob.jobId);
+        }
+        handled = true;
+        return {
+          isError: false,
+          text: JSON.stringify(
+            {
+              host: host.name,
+              sshTarget: host.sshTarget,
+              job: finalJob,
+              notifyOnCompletion,
+            },
+            null,
+            2,
+          ),
+        };
       } finally {
-        handle.release();
+        if (notifyOnCompletion && !handled) {
+          await manager.promoteToBackground(initialJob.jobId).catch(() => undefined);
+        }
       }
     },
   });
@@ -852,125 +305,102 @@ export function createRemoteExecTools(deps: {
   const remoteJobTool = defineAgentTool({
     name: "remote_job",
     description:
-      'Inspect status, fetch bounded logs, or cancel/kill a remote job on a connected Paseo host by jobId or submitId.',
+      "Inspect, read bounded logs, kill, list, or clear quarantined slots for remote SSH jobs.",
     input: z.object({
-      host: z.string().min(1).max(256).describe("Target host serverId or unique label."),
-      jobId: z.string().min(1).max(64).optional().describe("Remote jobId (required for logs and kill)."),
-      submitId: z.string().min(1).max(64).optional().describe("Remote submitId (supported for status lookup)."),
-      action: z.enum(["status", "logs", "kill"]),
-      tail: z.boolean().optional().describe("Read from end of log when action is logs (default true)."),
-      maxBytes: z.number().int().min(256).max(51200).optional().describe("Max log bytes to return (default 16384)."),
-      offset: z.number().int().min(0).optional().describe("Byte offset for forward log pagination."),
+      action: z.enum(["status", "logs", "kill", "list", "clear-quarantine"]),
+      jobId: z.string().min(1).optional().describe("Job ID (required for status, logs, kill)."),
+      host: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional host name filter (used with list and clear-quarantine)."),
+      offset: z.number().int().min(0).optional().describe("Byte offset for logs."),
+      maxBytes: z
+        .number()
+        .int()
+        .min(1)
+        .max(262_144)
+        .optional()
+        .describe("Maximum log bytes to return (default 65536)."),
+      tail: z.boolean().optional().describe("Read from the end of the log."),
+      force: z
+        .boolean()
+        .optional()
+        .describe("For clear-quarantine: clear quarantine even if remote process termination could not be verified."),
     }),
-    async execute(input) {
-      const resolvedHost = await resolveTargetHost(paseo, pool, input.host);
-      if (!resolvedHost.ok) {
-        return { isError: true, text: JSON.stringify({ error: "host_resolution_failed", message: resolvedHost.message }) };
-      }
+    execute: async (input, ctx) => {
+      manager.bindPaseo(ctx.paseo as NotificationPaseoApi | undefined);
 
-      const handle = await pool.acquirePooled(resolvedHost.serverId).catch((err) => {
-        const classified = classifyRemoteError(err);
-        return { error: classified };
-      });
-      if ("error" in handle) {
+      if (input.action === "list") {
+        const list = await manager.listJobs({ hostName: input.host });
         return {
-          isError: true,
-          text: JSON.stringify({ error: handle.error.runnerStatus, message: handle.error.error }),
+          isError: false,
+          text: JSON.stringify(list, null, 2),
         };
       }
 
-      try {
-        if (input.action === "status") {
-          const res = (await handle.client.plugins.invokeRpc(
-            REMOTE_EXEC_PLUGIN_ID,
-            "job.status",
-            {
-              ...(input.jobId ? { jobId: input.jobId } : {}),
-              ...(input.submitId ? { submitId: input.submitId } : {}),
-              includeRecent: !input.jobId && !input.submitId,
-            },
-            { timeout: 10_000 },
-          )) as { ok: true; jobs: RemoteJobSnapshot[] } | { ok: false; code: string; message: string };
-          if (!res.ok) {
-            return { isError: true, text: JSON.stringify({ error: res.code, message: res.message }) };
-          }
-          return {
-            isError: false,
-            text: JSON.stringify({
-              host: resolvedHost.label,
-              serverId: resolvedHost.serverId,
-              jobs: res.jobs,
-            }, null, 2),
-          };
-        }
-
-        if (!input.jobId) {
+      if (input.action === "clear-quarantine") {
+        const res = await manager.clearQuarantine({
+          hostName: input.host,
+          force: input.force === true,
+        });
+        if (!res.ok) {
           return {
             isError: true,
-            text: JSON.stringify({ error: "invalid_input", message: `action="${input.action}" requires jobId` }),
+            text: JSON.stringify({ error: res.code, message: res.message }),
           };
-        }
-
-        if (input.action === "logs") {
-          const res = (await handle.client.plugins.invokeRpc(
-            REMOTE_EXEC_PLUGIN_ID,
-            "job.logs",
-            {
-              jobId: input.jobId,
-              ...(input.tail !== undefined ? { tail: input.tail } : {}),
-              ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
-              ...(input.offset !== undefined ? { offset: input.offset } : {}),
-            },
-            { timeout: 15_000 },
-          )) as
-            | {
-                ok: true;
-                job: RemoteJobSnapshot;
-                content: string;
-                offset: number;
-                totalBytes: number;
-                truncated: boolean;
-              }
-            | { ok: false; code: string; message: string };
-          if (!res.ok) {
-            return { isError: true, text: JSON.stringify({ error: res.code, message: res.message }) };
-          }
-          return {
-            isError: false,
-            text: JSON.stringify({
-              host: resolvedHost.label,
-              serverId: resolvedHost.serverId,
-              ...res,
-            }, null, 2),
-          };
-        }
-
-        const res = (await handle.client.plugins.invokeRpc(
-          REMOTE_EXEC_PLUGIN_ID,
-          "job.kill",
-          { jobId: input.jobId },
-          { timeout: 15_000 },
-        )) as { ok: true; job: RemoteJobSnapshot } | { ok: false; code: string; message: string };
-        if (!res.ok) {
-          return { isError: true, text: JSON.stringify({ error: res.code, message: res.message }) };
         }
         return {
           isError: false,
-          text: JSON.stringify({
-            host: resolvedHost.label,
-            serverId: resolvedHost.serverId,
-            job: res.job,
-          }, null, 2),
+          text: JSON.stringify(res, null, 2),
         };
-      } catch (err) {
-        const classified = classifyRemoteError(err);
+      }
+
+      if (!input.jobId) {
         return {
           isError: true,
-          text: JSON.stringify({ error: classified.runnerStatus, message: classified.error }),
+          text: JSON.stringify({
+            error: "invalid_input",
+            message: `action='${input.action}' requires jobId`,
+          }),
         };
-      } finally {
-        handle.release();
       }
+
+      if (input.action === "status") {
+        const res = await manager.getJobStatus(input.jobId);
+        if (!res.ok) {
+          return {
+            isError: true,
+            text: JSON.stringify({ error: res.code, message: res.message }),
+          };
+        }
+        return { isError: false, text: JSON.stringify(res.job, null, 2) };
+      }
+
+      if (input.action === "logs") {
+        const res = await manager.getJobLogs({
+          jobId: input.jobId,
+          offset: input.offset,
+          maxBytes: input.maxBytes,
+          tail: input.tail,
+        });
+        if (!res.ok) {
+          return {
+            isError: true,
+            text: JSON.stringify({ error: res.code, message: res.message }),
+          };
+        }
+        return { isError: false, text: JSON.stringify(res, null, 2) };
+      }
+
+      const res = await manager.killJob(input.jobId);
+      if (!res.ok) {
+        return {
+          isError: true,
+          text: JSON.stringify({ error: res.code, message: res.message }),
+        };
+      }
+      return { isError: false, text: JSON.stringify(res.job, null, 2) };
     },
   });
 

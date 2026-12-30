@@ -1,81 +1,131 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import test from "node:test";
+import { z } from "zod";
 import {
-  canonicalJson,
-  decodePatchChunk,
   deriveRepoName,
-  encodePatchChunk,
+  isSafeEnvKey,
   isSafeGitRefInput,
-  MAX_PATCH_CHUNK_BYTES,
+  isSafeRemoteCacheDir,
+  isSafeRemoteCwd,
+  isSafeSshTarget,
+  migrateRemoteExecSettings,
+  normalizeRemoteCwd,
+  remoteExecSettingsSchema,
   sanitizeRemoteUrl,
 } from "./contracts.ts";
+import { deriveRepoKey } from "../server/git-sync.ts";
 
-test("patch chunk binary framing round-trips and validates bounds", () => {
-  const payload = new Uint8Array([10, 20, 30, 40, 50]);
-  const sha256 = createHash("sha256").update(payload).digest("hex");
-  const frame = encodePatchChunk(
-    { uploadId: "upl_12345678", sha256, index: 0, total: 2 },
-    payload,
-  );
-  const decoded = decodePatchChunk(frame);
-  assert.equal(decoded.ok, true);
-  if (!decoded.ok) return;
-  assert.equal(decoded.header.uploadId, "upl_12345678");
-  assert.equal(decoded.header.sha256, sha256);
-  assert.equal(decoded.header.index, 0);
-  assert.equal(decoded.header.total, 2);
-  assert.deepEqual(Array.from(decoded.chunk), [10, 20, 30, 40, 50]);
+test("SSH target, remote cache dir, cwd, env key, and git ref validators fail closed", () => {
+  assert.equal(isSafeSshTarget("dev-linux-1"), true);
+  assert.equal(isSafeSshTarget("alice@10.0.0.5"), true);
+  assert.equal(isSafeSshTarget("user@2001:db8::1"), true);
+  assert.equal(isSafeSshTarget("-oProxyCommand=evil"), false);
+  assert.equal(isSafeSshTarget("host name"), false);
+  assert.equal(isSafeSshTarget("host;id"), false);
 
-  // Truncated frame rejected
-  const trunc = decodePatchChunk(new Uint8Array([0]));
-  assert.equal(trunc.ok, false);
+  assert.equal(isSafeRemoteCacheDir("~/.cache/paseo-remote-exec"), true);
+  assert.equal(isSafeRemoteCacheDir("/var/tmp/remote-exec"), true);
+  assert.equal(isSafeRemoteCacheDir("/"), false);
+  assert.equal(isSafeRemoteCacheDir("///"), false);
+  assert.equal(isSafeRemoteCacheDir("~"), false);
+  assert.equal(isSafeRemoteCacheDir("~/"), false);
+  assert.equal(isSafeRemoteCacheDir("relative/cache"), false);
+  assert.equal(isSafeRemoteCacheDir("/tmp/../etc"), false);
+  assert.equal(isSafeRemoteCacheDir("-bad"), false);
 
-  // Oversized chunk rejected
-  assert.throws(() =>
-    encodePatchChunk(
-      { uploadId: "upl_12345678", sha256, index: 0, total: 1 },
-      new Uint8Array(MAX_PATCH_CHUNK_BYTES + 1),
-    ),
-  );
-});
+  assert.equal(isSafeRemoteCwd("/srv/app"), true);
+  assert.equal(isSafeRemoteCwd("~/app"), false);
+  assert.equal(isSafeRemoteCwd("relative/dir"), false);
+  assert.equal(isSafeRemoteCwd("/srv/../etc"), false);
+  assert.equal(normalizeRemoteCwd("/srv/app/"), "/srv/app");
+  assert.equal(normalizeRemoteCwd("/srv//app/./"), "/srv/app");
+  assert.equal(normalizeRemoteCwd("/"), "/");
 
-test("sanitizeRemoteUrl strips embedded credentials while preserving scp-style SSH", () => {
-  assert.equal(
-    sanitizeRemoteUrl("https://user:supersecret@github.com/org/repo.git?token=abc#frag"),
-    "https://github.com/org/repo.git",
-  );
-  assert.equal(
-    sanitizeRemoteUrl("http://token@internal.git/team/app.git"),
-    "http://internal.git/team/app.git",
-  );
-  assert.equal(
-    sanitizeRemoteUrl("ssh://git:pass123@git.example.com/team/app.git"),
-    "ssh://git@git.example.com/team/app.git",
-  );
-  assert.equal(
-    sanitizeRemoteUrl("git@github.com:org/repo.git"),
-    "git@github.com:org/repo.git",
-  );
-  assert.equal(deriveRepoName("git@github.com:org/my-service.git"), "my-service");
-  assert.equal(deriveRepoName("https://user:secret@example.com/org/app/"), "app");
-});
+  assert.equal(isSafeEnvKey("GOFLAGS"), true);
+  assert.equal(isSafeEnvKey("CGO_ENABLED"), true);
+  assert.equal(isSafeEnvKey("PATH"), false);
+  assert.equal(isSafeEnvKey("LD_PRELOAD"), false);
+  assert.equal(isSafeEnvKey("_PASEO_RE_ROOT"), false);
+  assert.equal(isSafeEnvKey("GIT_CONFIG_GLOBAL"), false);
+  assert.equal(isSafeEnvKey("SSH_AUTH_SOCK"), false);
+  assert.equal(isSafeEnvKey("ELECTRON_RUN_AS_NODE"), false);
 
-test("isSafeGitRefInput rejects option injection and malformed refs", () => {
   assert.equal(isSafeGitRefInput("main"), true);
-  assert.equal(isSafeGitRefInput("feature/remote-exec_v1.2"), true);
-  assert.equal(isSafeGitRefInput("refs/heads/main"), true);
+  assert.equal(isSafeGitRefInput("feat/foo-bar_1.2"), true);
   assert.equal(isSafeGitRefInput("--upload-pack=evil"), false);
-  assert.equal(isSafeGitRefInput("-n"), false);
-  assert.equal(isSafeGitRefInput("a..b"), false);
-  assert.equal(isSafeGitRefInput("main@{0}"), false);
-  assert.equal(isSafeGitRefInput("bad.lock"), false);
-  assert.equal(isSafeGitRefInput("has space"), false);
-  assert.equal(isSafeGitRefInput(""), false);
+  assert.equal(isSafeGitRefInput("main..dev"), false);
+  assert.equal(isSafeGitRefInput("refs/heads/a@{0}"), false);
 });
 
-test("canonicalJson produces identical strings regardless of key ordering", () => {
-  const a = canonicalJson({ z: 1, a: { c: 3, b: 2 }, u: undefined });
-  const b = canonicalJson({ a: { b: 2, c: 3 }, z: 1 });
-  assert.equal(a, b);
+test("sanitizeRemoteUrl, deriveRepoName, and deriveRepoKey behave deterministically", () => {
+  assert.equal(
+    sanitizeRemoteUrl("https://alice:secret123@git.example.com/org/app.git"),
+    "https://git.example.com/org/app.git",
+  );
+  assert.equal(
+    sanitizeRemoteUrl("git@git.example.com:org/app.git"),
+    "git@git.example.com:org/app.git",
+  );
+  assert.equal(deriveRepoName("git@git.example.com:org/my-service.git"), "my-service");
+
+  const k1 = deriveRepoKey("https://git.example.com/org/app.git", "sha1");
+  const k2 = deriveRepoKey("https://git.example.com/org/app.git", "sha256");
+  assert.equal(k1.length, 16);
+  assert.notEqual(k1, k2);
+});
+
+test("remoteExecSettingsSchema enforces unique hosts & timeout invariants, and v1->v2 migrate satisfies z.json()", () => {
+  const valid = remoteExecSettingsSchema.safeParse({
+    hosts: [
+      { name: "linux-1", sshTarget: "dev-linux-1", extraPath: ["/usr/local/go/bin", "~/go/bin"] },
+    ],
+  });
+  assert.equal(valid.success, true);
+
+  const dup = remoteExecSettingsSchema.safeParse({
+    hosts: [
+      { name: "box", sshTarget: "a" },
+      { name: "box", sshTarget: "b" },
+    ],
+  });
+  assert.equal(dup.success, false);
+
+  const badTimeout = remoteExecSettingsSchema.safeParse({
+    defaultTimeoutSeconds: 1000,
+    maxTimeoutSeconds: 500,
+  });
+  assert.equal(badTimeout.success, false);
+
+  const migrated = migrateRemoteExecSettings(
+    {
+      maxHostConcurrency: 4,
+      maxRepoConcurrency: 3,
+      maxRepoCacheRepos: 100, // old v1 allowed up to 100; v2 clamps to 64
+      gitUrlRewrites: [
+        { prefix: "https://a/", replacement: "ssh://b/" },
+        { prefix: "https://bad/", replacement: "" }, // dropped cleanly
+      ],
+      env: { GOFLAGS: "-v", PATH: "/evil", _PASEO_RE_D: "/evil" },
+      unknownLegacyField: true,
+    },
+    1,
+  );
+  // Must satisfy Paseo PluginSettingsStore's z.json().parse() (zero undefined keys!)
+  assert.equal(z.json().safeParse(migrated).success, true);
+  const parsed = remoteExecSettingsSchema.parse(migrated);
+  assert.deepEqual(parsed.hosts, []);
+  assert.equal(parsed.defaultMaxConcurrency, 4);
+  assert.equal(parsed.maxRepoCacheRepos, 64);
+  assert.deepEqual(parsed.gitUrlRewrites, [{ prefix: "https://a/", replacement: "ssh://b/" }]);
+  assert.deepEqual(parsed.env, { GOFLAGS: "-v" });
+
+  // Legacy config setting only maxTimeoutSeconds < 600 must clamp defaultTimeoutSeconds to remain valid
+  const lowMaxMigrated = migrateRemoteExecSettings({ maxTimeoutSeconds: 300 }, 1);
+  assert.equal(z.json().safeParse(lowMaxMigrated).success, true);
+  const lowMaxParsed = remoteExecSettingsSchema.safeParse(lowMaxMigrated);
+  assert.equal(lowMaxParsed.success, true);
+  if (lowMaxParsed.success) {
+    assert.equal(lowMaxParsed.data.maxTimeoutSeconds, 300);
+    assert.equal(lowMaxParsed.data.defaultTimeoutSeconds, 300);
+  }
 });

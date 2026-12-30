@@ -1,7 +1,7 @@
 {
   "id": "paseo-remote-exec",
   "name": "Paseo Remote Exec",
-  "description": "Offload command execution to connected Paseo hosts with zero-push Git working-tree sync, concurrency queuing, and distributed host inventory.",
+  "description": "Offload command execution to authorized SSH hosts with zero remote installation, zero-push Git working-tree sync, concurrency queuing, and host toolchain inventory.",
   "requirements": {
     "paseo": ">=0.19.0"
   },

@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -87,45 +86,6 @@ export function isEsrch(err: unknown): boolean {
   return typeof err === "object" && err !== null && "code" in err && err.code === "ESRCH";
 }
 
-export async function resolveCanonicalStateDir(override?: string): Promise<string> {
-  const raw =
-    override ||
-    process.env.PASEO_REMOTE_EXEC_STATE_DIR ||
-    (process.env.PASEO_HOME
-      ? path.join(process.env.PASEO_HOME, "remote-exec")
-      : path.join(os.homedir(), ".local", "state", "paseo-remote-exec"));
-  await mkdir(raw, { recursive: true });
-  return realpath(raw);
-}
-
-/**
- * Immutable OS boot epoch identifier. Never falls back to wall-clock arithmetic.
- * Returns null if unsupported or unreadable (callers must fail closed on null).
- */
-export async function getBootEpoch(): Promise<string | null> {
-  if (process.platform === "linux") {
-    try {
-      const bootId = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
-      return bootId ? `linux:${bootId}` : null;
-    } catch {
-      return null;
-    }
-  }
-  if (process.platform === "darwin") {
-    try {
-      const { stdout } = await execFileAsync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
-        timeout: 2_000,
-        env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-      });
-      const uuid = stdout.trim();
-      return uuid ? `darwin:${uuid}` : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 /**
  * Returns a stable OS-level start-time token for a PID, or null if unavailable / dead.
  * Linux: field 22 (starttime in clock ticks) of /proc/<pid>/stat.
@@ -172,16 +132,6 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-export function isProcessGroupAlive(pgid: number): boolean {
-  if (!Number.isInteger(pgid) || pgid <= 0) return false;
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (err) {
-    return !isEsrch(err);
-  }
-}
-
 export type ProcessIdentity = "same" | "dead" | "different" | "unknown";
 
 export async function checkProcessIdentity(
@@ -195,45 +145,6 @@ export async function checkProcessIdentity(
     return isPidAlive(pid) ? "unknown" : "dead";
   }
   return current === expectedStartTime ? "same" : "different";
-}
-
-export async function isSameLiveProcess(
-  pid: number,
-  expectedStartTime: string | null,
-): Promise<boolean> {
-  return (await checkProcessIdentity(pid, expectedStartTime)) === "same";
-}
-
-export async function terminateProcessGroupUntilEsrch(
-  pgid: number,
-  options?: { escalateMs?: number; maxWaitMs?: number; pollMs?: number },
-): Promise<boolean> {
-  const escalateMs = options?.escalateMs ?? 5_000;
-  const maxWaitMs = options?.maxWaitMs ?? 10_000;
-  const pollMs = options?.pollMs ?? 50;
-
-  if (!isProcessGroupAlive(pgid)) return true;
-  try {
-    process.kill(-pgid, "SIGTERM");
-  } catch (err) {
-    if (isEsrch(err)) return true;
-  }
-
-  const start = Date.now();
-  let escalated = false;
-  while (Date.now() - start < maxWaitMs) {
-    if (!isProcessGroupAlive(pgid)) return true;
-    if (!escalated && Date.now() - start >= escalateMs) {
-      escalated = true;
-      try {
-        process.kill(-pgid, "SIGKILL");
-      } catch (err) {
-        if (isEsrch(err)) return true;
-      }
-    }
-    await sleep(pollMs);
-  }
-  return !isProcessGroupAlive(pgid);
 }
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -375,13 +286,4 @@ export class RunnerLock {
     const identity = await checkProcessIdentity(record.pid, record.processStartTime);
     return identity === "same" || identity === "unknown";
   }
-}
-
-export function isPathEqualOrInside(candidateRealPath: string, rootRealPath: string): boolean {
-  const rel = path.relative(rootRealPath, candidateRealPath);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-export function isPathOverlapping(aRealPath: string, bRealPath: string): boolean {
-  return isPathEqualOrInside(aRealPath, bRealPath) || isPathEqualOrInside(bRealPath, aRealPath);
 }

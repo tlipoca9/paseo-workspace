@@ -17,6 +17,13 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export function deriveRepoKey(cloneUrl: string, objectFormat: "sha1" | "sha256"): string {
+  return createHash("sha256")
+    .update(`${cloneUrl}\0${objectFormat}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
 export class GitSyncError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
