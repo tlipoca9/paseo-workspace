@@ -14,6 +14,7 @@ export const MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_UNTRACKED_TOTAL_BYTES = 25 * 1024 * 1024;
 export const MAX_JOB_LOG_BYTES = 10 * 1024 * 1024;
 export const MAX_TERMINAL_LOG_TOTAL_BYTES = 100 * 1024 * 1024;
+export const MAX_REMOTE_CACHE_BYTES = 500_000_000_000;
 export const MAX_QUEUED_JOBS = 100;
 export const MAX_HISTORY_JOBS = 100;
 export const PROBE_CACHE_TTL_MS = 5 * 60 * 1_000;
@@ -209,6 +210,18 @@ export function deriveRepoName(remoteUrl: string): string {
   return last.replace(/\.git$/i, "") || "repo";
 }
 
+/**
+ * Extract the 7-char short commit hash from any official Go module pseudo-version
+ * (`vX.0.0-YYYYMMDDHHMMSS-12hex`, `vX.Y.Z-0.YYYYMMDDHHMMSS-12hex`, or
+ * `vX.Y.Z-pre.0.YYYYMMDDHHMMSS-12hex`), or null when not a pseudo-version.
+ */
+export function extractGoPseudoVersionShortHash(rawVersion: string): string | null {
+  const m = /\bv?(?:\d+\.0\.0-|\d+\.\d+\.\d+-(?:[A-Za-z0-9.-]+\.)?0\.)\d{14}-([0-9a-f]{12})\b/.exec(
+    rawVersion,
+  );
+  return m?.[1] ? m[1].slice(0, 7) : null;
+}
+
 // ---------- Zod Schemas ----------
 
 export const safeEnvKeySchema = z.string().refine(isSafeEnvKey, {
@@ -326,7 +339,7 @@ export const remoteExecSettingsSchema = z
     defaultTimeoutSeconds: z.number().int().min(10).max(14400).default(600),
     maxTimeoutSeconds: z.number().int().min(10).max(14400).default(3600),
     maxRepoCacheRepos: z.number().int().min(1).max(64).default(8),
-    maxCacheBytes: z.number().int().min(100_000_000).max(50_000_000_000).default(10_000_000_000),
+    maxCacheBytes: z.number().int().min(100_000_000).max(MAX_REMOTE_CACHE_BYTES).default(10_000_000_000),
     gitUrlRewrites: z.array(gitUrlRewriteSchema).max(32).default([]),
     extraToolchains: z.array(toolchainSpecSchema).max(16).default([]),
     env: safeEnvMapSchema.default({}),
@@ -393,7 +406,7 @@ export function migrateRemoteExecSettings(
   const maxRepos = clampInt(input.maxRepoCacheRepos, 1, 64);
   if (maxRepos !== null) out.maxRepoCacheRepos = maxRepos;
 
-  const maxCache = clampInt(input.maxCacheBytes, 100_000_000, 50_000_000_000);
+  const maxCache = clampInt(input.maxCacheBytes, 100_000_000, MAX_REMOTE_CACHE_BYTES);
   if (maxCache !== null) out.maxCacheBytes = maxCache;
 
   if (Array.isArray(input.gitUrlRewrites)) {

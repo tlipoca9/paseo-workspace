@@ -233,10 +233,37 @@ test("filterJobs, formatCommandPreview, computeJobDurationMs, and filterLogLines
   assert.equal(
     sortToolchains([
       { name: "docker", path: "/usr/bin/docker", version: "29" },
+      { name: "kroos", path: "/root/go/bin/kroos", version: "kroos v0.0.0-20261216194951-6ab06d9d4b0d linux/amd64" },
       { name: "go", path: "/data/toolchains/go/bin/go", version: "go1.25.7" },
     ])[0]!.name,
     "go",
   );
+  assert.equal(
+    extractShortVersion("kroos", "kroos v0.0.0-20261216194951-6ab06d9d4b0d linux/amd64"),
+    "6ab06d9",
+  );
+  assert.equal(
+    extractShortVersion("kroos", "kroos v2.0.0-20261216194951-6ab06d9d4b0d linux/amd64"),
+    "6ab06d9",
+  );
+  assert.equal(
+    extractShortVersion("kroos", "kroos v1.2.4-0.20261216194951-6ab06d9d4b0d linux/amd64"),
+    "6ab06d9",
+  );
+  assert.equal(
+    extractShortVersion("kroos", "kroos v1.2.4-rc.1.0.20261216194951-6ab06d9d4b0d linux/amd64"),
+    "6ab06d9",
+  );
+  // Non-pseudo-versions (missing .0. or non-X.0.0 base without 0.) must NOT be misclassified as pseudo-versions
+  assert.notEqual(
+    extractShortVersion("tool", "v1.2.3-nightly.20261216194951-6ab06d9d4b0d"),
+    "6ab06d9",
+  );
+  assert.notEqual(
+    extractShortVersion("tool", "v1.2.3-20261216194951-6ab06d9d4b0d"),
+    "6ab06d9",
+  );
+  assert.equal(extractShortVersion("task", "Task version: v3.45.5 (h1:abc)"), "3.45.5");
 
   assert.equal(clampSplitRatio(Number.NaN), DEFAULT_JOBS_PANE_RATIO);
   assert.equal(clampSplitRatio(0.05), MIN_SPLIT_RATIO);

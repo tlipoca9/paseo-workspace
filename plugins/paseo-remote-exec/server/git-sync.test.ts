@@ -583,6 +583,73 @@ test("git-sync handles SHA-256, branch + annotated tag peeling, partial repo.git
         assert.equal(oldRepoExists, false, "unlocked excess repo must be pruned when idle");
         assert.equal(lockedRepoExists, true, "excess repo with active bare.lock must NOT be pruned");
         assert.equal(modCacheExists, false, "read-only 0555/0444 GOMODCACHE must be deleted cleanly");
+
+        // 9. Staged cache pruning: when gocache pushes total over budget, prune gocache first and preserve gomodcache!
+        const stagedGoCache = path.join(remoteCacheDir, "cache", "gocache", "big.bin");
+        const stagedModCache = path.join(remoteCacheDir, "cache", "gomodcache", "keep.mod");
+        await mkdir(path.dirname(stagedGoCache), { recursive: true });
+        await mkdir(path.dirname(stagedModCache), { recursive: true });
+        await writeFile(stagedGoCache, Buffer.alloc(128 * 1024, 66));
+        await writeFile(stagedModCache, Buffer.alloc(4 * 1024, 67));
+        const stagedTar = buildUstarTar([
+          { name: "lib.sh", data: REMOTE_LIB_SCRIPT, mode: 0o600 },
+          { name: "run.sh", data: REMOTE_PRUNE_SCRIPT, mode: 0o700 },
+          { name: "do_prune.sh", data: REMOTE_DO_PRUNE_SCRIPT, mode: 0o700 },
+          { name: "m_marker", data: "__PRUNE_STAGED__" },
+          { name: "m_remote_root", data: remoteCacheDir },
+          { name: "m_max_repo_cache", data: "8" },
+          { name: "m_max_cache_bytes", data: String(64 * 1024) },
+        ]);
+        const stagedChild = spawn("/bin/sh", ["-c", SSH_TAR_BOOTSTRAP_CMD], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        stagedChild.stdin.end(stagedTar);
+        await new Promise<void>((resolve) => stagedChild.once("close", () => resolve()));
+        const goCacheAfter = await stat(stagedGoCache).then(() => true, () => false);
+        const modCacheAfter = await stat(stagedModCache).then(() => true, () => false);
+        assert.equal(goCacheAfter, false, "ephemeral gocache must be pruned first when over budget");
+        assert.equal(modCacheAfter, true, "gomodcache must be preserved once pruning gocache brings cache under budget");
+
+        // 10. Mid-loop .meta arrival aborts remaining cache prune stages immediately
+        const liveGoCache = path.join(remoteCacheDir, "cache", "gocache", "big1.bin");
+        const liveLintCache = path.join(remoteCacheDir, "cache", "golangci-lint", "big2.bin");
+        const liveKroosCache = path.join(remoteCacheDir, "cache", "kroos", "big3.bin");
+        await mkdir(path.dirname(liveGoCache), { recursive: true });
+        await mkdir(path.dirname(liveLintCache), { recursive: true });
+        await mkdir(path.dirname(liveKroosCache), { recursive: true });
+        await mkdir(path.join(remoteCacheDir, "jobs"), { recursive: true });
+        await writeFile(liveGoCache, Buffer.alloc(64 * 1024, 68));
+        await writeFile(liveLintCache, Buffer.alloc(64 * 1024, 69));
+        await writeFile(liveKroosCache, Buffer.alloc(64 * 1024, 70));
+
+        // Wrapper rm that simulates a new job creating jobs/live.meta right after gocache is deleted
+        const wrapBin = path.join(root, "prune-wrap-bin");
+        await mkdir(wrapBin, { recursive: true });
+        const realRm = "/bin/rm";
+        await writeFile(
+          path.join(wrapBin, "rm"),
+          `#!/bin/sh\n"${realRm}" "$@"\n_rc=$?\ncase "$*" in *"/cache/gocache"*) : > "${path.join(remoteCacheDir, "jobs", "live.meta")}" ;; esac\nexit $_rc\n`,
+          { mode: 0o755 },
+        );
+        const midMetaTar = buildUstarTar([
+          { name: "lib.sh", data: REMOTE_LIB_SCRIPT, mode: 0o600 },
+          { name: "run.sh", data: REMOTE_PRUNE_SCRIPT, mode: 0o700 },
+          { name: "do_prune.sh", data: REMOTE_DO_PRUNE_SCRIPT, mode: 0o700 },
+          { name: "m_marker", data: "__PRUNE_MID_META__" },
+          { name: "m_remote_root", data: remoteCacheDir },
+          { name: "m_max_repo_cache", data: "8" },
+          { name: "m_max_cache_bytes", data: String(16 * 1024) },
+        ]);
+        const midMetaChild = spawn("/bin/sh", ["-c", SSH_TAR_BOOTSTRAP_CMD], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, PATH: `${wrapBin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        });
+        midMetaChild.stdin.end(midMetaTar);
+        await new Promise<void>((resolve) => midMetaChild.once("close", () => resolve()));
+
+        assert.equal(await stat(liveGoCache).then(() => true, () => false), false, "first stage (gocache) deleted before live job arrived");
+        assert.equal(await stat(liveLintCache).then(() => true, () => false), true, "golangci-lint must NOT be deleted once live.meta appears");
+        assert.equal(await stat(liveKroosCache).then(() => true, () => false), true, "kroos cache must NOT be deleted once live.meta appears");
       } finally {
         lockHolder.kill("SIGKILL");
         await new Promise<void>((resolve) => lockHolder.once("close", () => resolve()));

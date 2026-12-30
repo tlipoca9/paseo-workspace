@@ -1,6 +1,7 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  extractGoPseudoVersionShortHash,
   isTerminalJobStatus,
   safeEnvMapSchema,
   type HostInventoryEntry,
@@ -37,6 +38,8 @@ function formatGb(bytes: number): string {
 }
 
 function shortToolchainVersion(tc: ToolchainInfo): string {
+  const pseudoHash = extractGoPseudoVersionShortHash(tc.version);
+  if (pseudoHash) return `${tc.name} ${pseudoHash}`;
   const m = /(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+)?)/.exec(tc.version);
   if (m?.[1]) return `${tc.name} ${m[1]}`;
   const compact = tc.version.replace(/\s+/g, " ").trim();

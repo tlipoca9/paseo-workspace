@@ -295,13 +295,14 @@ test("parseProbeLines parses container CPU_USED cleanly and launcher scales GOMA
       }
       await writeFile(
         path.join(jobDir, "cmd.sh"),
-        'printf "GOMAX=%s\\nCARGO=%s\\n" "${GOMAXPROCS-__UNSET__}" "${CARGO_BUILD_JOBS-__UNSET__}"\n',
+        'printf "GOMAX=%s\\nCARGO=%s\\nKROOS_CACHE=%s\\n" "${GOMAXPROCS-__UNSET__}" "${CARGO_BUILD_JOBS-__UNSET__}" "${KROOS_CACHE_DIR-__UNSET__}"\n',
         { mode: 0o600 },
       );
 
       const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
       delete cleanEnv.GOMAXPROCS;
       delete cleanEnv.CARGO_BUILD_JOBS;
+      delete cleanEnv.KROOS_CACHE_DIR;
       const res = spawnSync("/bin/sh", [path.join(jobDir, "cmd_launcher.sh"), jobDir], {
         env: cleanEnv,
         encoding: "utf8",
@@ -309,6 +310,8 @@ test("parseProbeLines parses container CPU_USED cleanly and launcher scales GOMA
       assert.equal(res.status, 0, res.stderr);
       const gomax = /GOMAX=(.*)/.exec(res.stdout)?.[1] ?? "";
       const cargo = /CARGO=(.*)/.exec(res.stdout)?.[1] ?? "";
+      const kroosCache = /KROOS_CACHE=(.*)/.exec(res.stdout)?.[1] ?? "";
+      assert.equal(kroosCache, path.join(rootDir, "cache", "kroos"));
       return { gomax, cargo };
     };
 

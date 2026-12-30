@@ -1,10 +1,11 @@
-import type {
-  DashboardHostEntry,
-  HostDisplayStatus,
-  JobStatus,
-  RemoteDashboardSnapshot,
-  RemoteJobSnapshot,
-  ToolchainInfo,
+import {
+  extractGoPseudoVersionShortHash,
+  type DashboardHostEntry,
+  type HostDisplayStatus,
+  type JobStatus,
+  type RemoteDashboardSnapshot,
+  type RemoteJobSnapshot,
+  type ToolchainInfo,
 } from "../shared/contracts.ts";
 
 export type HostFilter = "all" | "busy" | "issues";
@@ -39,6 +40,8 @@ export interface ToolchainChip {
 const TOOLCHAIN_PRIORITY = [
   "go",
   "golangci-lint",
+  "kroos",
+  "task",
   "cargo",
   "rustc",
   "git",
@@ -61,6 +64,8 @@ export function extractShortVersion(name: string, rawVersion: string): string {
     const m = trimmed.match(/\bgo(\d+\.\d+(?:\.\d+)?)/);
     if (m) return m[1]!;
   }
+  const pseudoHash = extractGoPseudoVersionShortHash(trimmed);
+  if (pseudoHash) return pseudoHash;
   const semver = trimmed.match(/\bv?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)\b/);
   if (semver) return semver[1]!;
   return trimmed.length > 18 ? `${trimmed.slice(0, 17)}…` : trimmed;

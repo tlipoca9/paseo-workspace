@@ -76,11 +76,15 @@ test("sanitizeRemoteUrl, deriveRepoName, and deriveRepoKey behave deterministica
 
 test("remoteExecSettingsSchema enforces unique hosts & timeout invariants, and v1->v2 migrate satisfies z.json()", () => {
   const valid = remoteExecSettingsSchema.safeParse({
+    maxCacheBytes: 200_000_000_000,
     hosts: [
       { name: "linux-1", sshTarget: "dev-linux-1", extraPath: ["/usr/local/go/bin", "~/go/bin"] },
     ],
   });
   assert.equal(valid.success, true);
+  if (valid.success) {
+    assert.equal(valid.data.maxCacheBytes, 200_000_000_000);
+  }
 
   const dup = remoteExecSettingsSchema.safeParse({
     hosts: [
