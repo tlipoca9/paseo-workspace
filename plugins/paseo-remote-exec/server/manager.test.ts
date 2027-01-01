@@ -3015,3 +3015,466 @@ test("Dynamic m_cpu_divisor scales across concurrent jobs and container-aware au
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test("MarkerLineScanner & detached/live execution strip control frames without synthetic newlines or cross-stream corruption, and getJobLogs preserves UTF-8 boundaries", async () => {
+  const marker = "__PASEO_RE_NL_TEST__";
+  const scan = (chunks: Array<{ stream: "stdout" | "stderr"; data: string }>) => {
+    const controls: string[] = [];
+    const out: Buffer[] = [];
+    const scanner = new MarkerLineScanner(marker, {
+      onControlLine: (line) => controls.push(line),
+      onData: (chunk) => out.push(Buffer.from(chunk)),
+    });
+    for (const c of chunks) {
+      if (c.stream === "stdout") {
+        out.push(Buffer.from(c.data, "utf8"));
+      } else {
+        scanner.push(Buffer.from(c.data, "utf8"));
+      }
+    }
+    scanner.flush();
+    return { controls, text: Buffer.concat(out).toString("utf8") };
+  };
+
+  // 1. Silent command (4 control frames without leading \n, zero user output) -> strictly 0 bytes
+  const silent = scan([
+    { stream: "stderr", data: `${marker} PHASE=syncing WRAPPER_PID=10\n` },
+    { stream: "stderr", data: `${marker} PHASE=syncing CMD_PGID=11\n` },
+    { stream: "stderr", data: `${marker} PHASE=running CMD_PGID=12\n` },
+    { stream: "stderr", data: `${marker} EXIT=0 TIMED_OUT=0 CANCELED=0 OWNERSHIP_UNCERTAIN=0 ERROR_B64=\n` },
+  ]);
+  assert.equal(silent.controls.length, 4);
+  assert.equal(silent.text, "");
+
+  // 2. Cross-stream prefix-overlap regression: stderr `ERROR\n_` -> stdout `OK\n` -> stderr `foo\n`
+  const crossStream = scan([
+    { stream: "stderr", data: `${marker} PHASE=running CMD_PGID=12\n` },
+    { stream: "stderr", data: "ERROR\n_" },
+    { stream: "stdout", data: "OK\n" },
+    { stream: "stderr", data: "foo\n" },
+    { stream: "stderr", data: `${marker} EXIT=0\n` },
+  ]);
+  assert.equal(crossStream.text, "ERROR\nOK\n_foo\n");
+
+  // 3. Overlapping prefix underscore immediately before control marker (`foo_` + `__PASEO_RE_...__`)
+  const overlap = scan(
+    Array.from(`foo_${marker} EXIT=0\n`).map((ch) => ({ stream: "stderr" as const, data: ch })),
+  );
+  assert.equal(overlap.controls.length, 1);
+  assert.equal(overlap.text, "foo_");
+
+  // 4. Real user blank lines & partial-line stderr without trailing newline (1-byte chunks)
+  const partialStream = `a\n\npartial-no-nl${marker} EXIT=0\n`;
+  const partial = scan(
+    Array.from(partialStream).map((ch) => ({ stream: "stderr" as const, data: ch })),
+  );
+  assert.equal(partial.controls.length, 1);
+  assert.equal(partial.text, "a\n\npartial-no-nl");
+
+  // 4b. Dense prefix-byte storm (256 KiB of `_`): must coalesce into bounded writes (not 262,145 1-byte writes!)
+  {
+    const controls: string[] = [];
+    let writeCalls = 0;
+    const chunksOut: Buffer[] = [];
+    const denseScanner = new MarkerLineScanner(marker, {
+      onControlLine: (line) => controls.push(line),
+      onData: (chunk) => {
+        writeCalls += 1;
+        chunksOut.push(Buffer.from(chunk));
+      },
+    });
+    const denseBlock = Buffer.alloc(65_536, 0x5f); // 64 KiB of '_'
+    for (let k = 0; k < 4; k++) denseScanner.push(denseBlock);
+    denseScanner.push(Buffer.from(`${marker} EXIT=0\n`, "utf8"));
+    denseScanner.flush();
+    assert.equal(controls.length, 1);
+    const combined = Buffer.concat(chunksOut);
+    assert.equal(combined.byteLength, 262_144);
+    assert.ok(combined.every((b) => b === 0x5f));
+    assert.ok(writeCalls <= 16, `expected <= 16 coalesced writes for 256 KiB of '_', got ${writeCalls}`);
+  }
+
+  // 5. End-to-end silent, stdout, cross-stream prefix overlap, dense '_' throughput, and exhaustive UTF-8 slicing across BOTH live and detached drivers
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-logclean-")));
+  const stateDirLive = path.join(root, "state-live");
+  const stateDirDetached = path.join(root, "state-detached");
+  const remoteCacheDir = path.join(root, "rcache");
+  const workDir = path.join(root, "work");
+  await mkdir(workDir, { recursive: true });
+
+  const host: HostConfig = {
+    name: "log-box",
+    sshTarget: "log-box",
+    forwardAgent: false,
+    remoteCacheDir,
+    allowedCwdRoots: [workDir],
+    maxConcurrency: 2,
+    maxRepoConcurrency: 2,
+    maxTimeoutSeconds: 60,
+    extraPath: [],
+    extraToolchains: [],
+    env: {},
+  };
+
+  const runSuite = async (stateDir: string, useDetachedDriver: boolean) => {
+    const td = new AbortController();
+    const { settings } = makeSettingsController({ hosts: [host] });
+    const mgr = new RemoteExecManager({
+      stateDir,
+      settings,
+      teardownSignal: td.signal,
+      transport: useDetachedDriver ? makeDetachedLocalShTransport() : makeLocalShTransport(),
+    });
+    try {
+      // Silent job -> output.log is strictly 0 bytes!
+      const sSub = await mgr.submitJob({
+        host: "log-box",
+        name: "silent-cmd",
+        command: "true",
+        sync: { mode: "none", cwd: workDir },
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(sSub.ok, true);
+      if (sSub.ok) {
+        const done = await waitTerminal(mgr, sSub.job.jobId, 5_000);
+        assert.equal(done.status, "succeeded");
+        assert.equal(done.logBytes, 0);
+        const logs = await mgr.getJobLogs({ jobId: sSub.job.jobId, tail: true });
+        assert.equal(logs.ok, true);
+        if (logs.ok) {
+          assert.equal(logs.totalBytes, 0);
+          assert.equal(logs.content, "");
+        }
+      }
+
+      // Single-line JSON stdout -> zero leading/trailing synthetic newlines
+      const jSub = await mgr.submitJob({
+        host: "log-box",
+        name: "json-cmd",
+        command: `printf '{"ok":true}\\n'`,
+        sync: { mode: "none", cwd: workDir },
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(jSub.ok, true);
+      if (jSub.ok) {
+        const done = await waitTerminal(mgr, jSub.job.jobId, 5_000);
+        assert.equal(done.status, "succeeded");
+        const logs = await mgr.getJobLogs({ jobId: jSub.job.jobId, tail: true });
+        assert.equal(logs.ok, true);
+        if (logs.ok) {
+          assert.equal(logs.content, '{"ok":true}\n');
+          assert.equal(logs.totalBytes, 12);
+        }
+      }
+
+      // Cross-stream stderr `ERROR\n_` + stdout `OK\n` + stderr `foo\n` + trailing `_` before EXIT marker
+      const xSub = await mgr.submitJob({
+        host: "log-box",
+        name: "cross-stream-cmd",
+        command: `printf 'ERROR\\n_' >&2; sleep 0.15; printf 'OK\\n'; sleep 0.15; printf 'foo_' >&2`,
+        sync: { mode: "none", cwd: workDir },
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(xSub.ok, true);
+      if (xSub.ok) {
+        const done = await waitTerminal(mgr, xSub.job.jobId, 5_000);
+        assert.equal(done.status, "succeeded");
+        const logs = await mgr.getJobLogs({ jobId: xSub.job.jobId, tail: true });
+        assert.equal(logs.ok, true);
+        if (logs.ok) {
+          assert.equal(logs.content, "ERROR\nOK\n_foo_");
+        }
+      }
+
+      // 4 MiB of repeated '_' on stderr completes fast without timing out or truncating
+      const dSub = await mgr.submitJob({
+        host: "log-box",
+        name: "dense-underscore-stderr",
+        command: `node -e 'const b = Buffer.alloc(65536, 95); for (let i = 0; i < 64; i++) process.stderr.write(b);'`,
+        sync: { mode: "none", cwd: workDir },
+        timeoutSeconds: 4,
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(dSub.ok, true);
+      if (dSub.ok) {
+        const done = await waitTerminal(mgr, dSub.job.jobId, 6_000);
+        assert.equal(done.status, "succeeded");
+        assert.equal(done.logBytes, 4 * 1024 * 1024);
+      }
+
+      // Truncated physical EOF ending mid-UTF-8 character (simulating 10 MiB storage cap) returns zero U+FFFD
+      const capSub = await mgr.submitJob({
+        host: "log-box",
+        name: "cap-mid-utf8",
+        command: `node -e 'const chunk = Buffer.alloc(65536, 97); let left = ${MAX_JOB_LOG_BYTES} - 2; while (left > 0) { const n = Math.min(left, chunk.length); process.stdout.write(chunk.subarray(0, n)); left -= n; } process.stdout.write("中");'`,
+        sync: { mode: "none", cwd: workDir },
+        timeoutSeconds: 10,
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(capSub.ok, true);
+      if (capSub.ok) {
+        const done = await waitTerminal(mgr, capSub.job.jobId, 12_000);
+        assert.equal(done.status, "succeeded");
+        assert.equal(done.logTruncated, true);
+        assert.equal(done.logBytes, MAX_JOB_LOG_BYTES);
+        const capTail = await mgr.getJobLogs({ jobId: capSub.job.jobId, maxBytes: 64, tail: true });
+        assert.equal(capTail.ok, true);
+        if (capTail.ok) {
+          assert.equal(capTail.content.includes("\uFFFD"), false);
+          assert.equal(capTail.content, "a".repeat(62));
+        }
+      }
+
+      // Exhaustive UTF-8 slicing across 1..4 byte codepoints (including 1..3 byte slices of 4-byte emoji) -> ZERO U+FFFD
+      const sampleUtf8 = "中😅aé人🚀";
+      const totalUtf8Bytes = Buffer.byteLength(sampleUtf8, "utf8");
+      const uSub = await mgr.submitJob({
+        host: "log-box",
+        name: "utf8-cmd",
+        command: `printf '%s' '${sampleUtf8}'`,
+        sync: { mode: "none", cwd: workDir },
+        notifyOnCompletion: false,
+        owner: EMPTY_OWNER,
+      });
+      assert.equal(uSub.ok, true);
+      if (uSub.ok) {
+        const done = await waitTerminal(mgr, uSub.job.jobId, 5_000);
+        assert.equal(done.status, "succeeded");
+        assert.equal(done.logBytes, totalUtf8Bytes);
+        for (let off = 0; off < totalUtf8Bytes; off++) {
+          for (let maxB = 1; maxB <= totalUtf8Bytes - off; maxB++) {
+            const slice = await mgr.getJobLogs({
+              jobId: uSub.job.jobId,
+              offset: off,
+              maxBytes: maxB,
+              tail: false,
+            });
+            assert.equal(slice.ok, true);
+            if (slice.ok) {
+              assert.equal(
+                slice.content.includes("\uFFFD"),
+                false,
+                `U+FFFD found at offset=${off} maxBytes=${maxB}: ${JSON.stringify(slice.content)}`,
+              );
+              assert.equal(slice.offset, off);
+              assert.equal(slice.windowBytes, maxB);
+            }
+          }
+        }
+        const tailSlice = await mgr.getJobLogs({
+          jobId: uSub.job.jobId,
+          maxBytes: 3,
+          tail: true,
+        });
+        assert.equal(tailSlice.ok, true);
+        if (tailSlice.ok) {
+          assert.equal(tailSlice.content.includes("\uFFFD"), false);
+          assert.equal(tailSlice.truncated, true);
+        }
+      }
+    } finally {
+      td.abort();
+      await mgr.dispose();
+    }
+  };
+
+  try {
+    await runSuite(stateDirLive, false);
+    await runSuite(stateDirDetached, true);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("Agent-UX upgrades: non-zero exit isError=false, bare jobId prefix, full-log pattern + clamped maxBytes + logFile, and event-driven remote_job wait", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paseo-re-ux-")));
+  const stateDir = path.join(root, "state");
+  const remoteCacheDir = path.join(root, "rcache");
+  const workDir = path.join(root, "work");
+  await mkdir(workDir, { recursive: true });
+
+  const td = new AbortController();
+  const host: HostConfig = {
+    name: "ux-box",
+    sshTarget: "local-ux",
+    forwardAgent: false,
+    remoteCacheDir,
+    allowedCwdRoots: [workDir],
+    maxConcurrency: 4,
+    maxRepoConcurrency: 4,
+    maxTimeoutSeconds: 60,
+    extraPath: [],
+    extraToolchains: [],
+    env: {},
+  };
+  const manager = new RemoteExecManager({
+    stateDir,
+    settings: makeSettingsController({ hosts: [host] }).settings,
+    transport: makeLocalShTransport(),
+    teardownSignal: td.signal,
+  });
+
+  await manager.startupPromise;
+  const tools = createRemoteExecTools({ manager });
+  const runTool = tools.find((t) => t.name === "remote_run")!;
+  const jobTool = tools.find((t) => t.name === "remote_job")!;
+  const ctx = {
+    agent: { id: "agent-ux", title: "UX Test Agent", cwd: workDir, workspaceId: "ws-ux" } as never,
+    paseo: undefined as never,
+    signal: new AbortController().signal,
+  };
+
+  try {
+    // 1. Normal non-zero remote exit (exit 3) is NOT an MCP tool error, while timeout IS isError=true
+    const nonZeroRes = await runTool.execute(
+      {
+        host: "ux-box",
+        name: "compile-fail",
+        command: "printf 'build error on line 42\\n' >&2; exit 3",
+        sync: "none",
+        cwd: workDir,
+        waitSeconds: 5,
+        notifyOnCompletion: false,
+      },
+      ctx,
+    );
+    assert.equal(nonZeroRes.isError, false);
+    assert.match(nonZeroRes.text ?? "", /failed \(exit 3,/);
+    assert.match(nonZeroRes.text ?? "", /build error on line 42/);
+
+    const timeoutRes = await runTool.execute(
+      {
+        host: "ux-box",
+        name: "hang-timeout",
+        command: "sleep 5",
+        sync: "none",
+        cwd: workDir,
+        timeoutSeconds: 1,
+        waitSeconds: 5,
+        notifyOnCompletion: false,
+      },
+      ctx,
+    );
+    assert.equal(timeoutRes.isError, true);
+    assert.match(timeoutRes.text ?? "", /timed_out/);
+
+    // 2. Large log (>120 KB): early match found by full-file pattern search, bare prefix works,
+    //    maxBytes > 262144 clamps without Zod error, and logFile points to the real local file
+    const bigRes = await runTool.execute(
+      {
+        host: "ux-box",
+        name: "big-log-job",
+        command: `node -e 'process.stdout.write("FAIL_MARKER_EARLY: root cause\\n"); const line = "x".repeat(100) + "\\n"; for (let i = 0; i < 1400; i++) process.stdout.write(line); process.stdout.write("TAIL_END_OK\\n");'`,
+        sync: "none",
+        cwd: workDir,
+        waitSeconds: 10,
+        notifyOnCompletion: false,
+      },
+      ctx,
+    );
+    assert.equal(bigRes.isError, false);
+    assert.match(bigRes.text ?? "", /local log: .*output\.log/);
+    const bigJobId = /^\[(rjob_[a-f0-9]+)\]/.exec(bigRes.text ?? "")?.[1];
+    assert.ok(bigJobId);
+    const barePrefix = bigJobId.slice(5, 13); // strip "rjob_"
+
+    // Status via bare prefix exposes logFile
+    const bareStatus = await jobTool.execute({ action: "status", jobId: barePrefix }, ctx);
+    assert.equal(bareStatus.isError, false);
+    assert.match(bareStatus.text ?? "", new RegExp(`\\[${bigJobId}\\]`));
+    const logFileMatch = /^logFile: (.+)$/m.exec(bareStatus.text ?? "");
+    assert.ok(logFileMatch, `expected logFile line in status:\n${bareStatus.text}`);
+    assert.equal(logFileMatch[1], manager.getJobLogFilePath(bigJobId));
+
+    // Full-file pattern search finds line 1 even though log is >140 KB (far outside 16 KB tail)
+    const patRes = await jobTool.execute(
+      { action: "logs", jobId: barePrefix, pattern: "fail_marker_early" },
+      ctx,
+    );
+    assert.equal(patRes.isError, false);
+    assert.match(patRes.text ?? "", /pattern="fail_marker_early": 1 match\(es\)/);
+    assert.match(patRes.text ?? "", /L1: FAIL_MARKER_EARLY: root cause/);
+    assert.match(patRes.text ?? "", /^logFile: /m);
+
+    // Oversized maxBytes (600_000) is accepted by schema and clamped cleanly instead of throwing
+    const parsedOver = jobTool.input.safeParse({
+      action: "logs",
+      jobId: barePrefix,
+      maxBytes: 600_000,
+    });
+    assert.equal(parsedOver.success, true);
+    const overLogs = await jobTool.execute(
+      { action: "logs", jobId: barePrefix, maxBytes: 600_000 },
+      ctx,
+    );
+    assert.equal(overLogs.isError, false);
+    assert.match(overLogs.text ?? "", /TAIL_END_OK/);
+
+    // 3. Event-driven remote_job(action="wait") with mode="any" then mode="all" using bare prefixes
+    const [fastSub, slowSub] = await Promise.all([
+      runTool.execute(
+        {
+          host: "ux-box",
+          name: "wait-fast",
+          command: "sleep 0.15; printf 'FAST_DONE\\n'",
+          sync: "none",
+          cwd: workDir,
+          waitSeconds: 0,
+          notifyOnCompletion: true,
+        },
+        ctx,
+      ),
+      runTool.execute(
+        {
+          host: "ux-box",
+          name: "wait-slow",
+          command: "sleep 0.6; printf 'SLOW_DONE\\n'",
+          sync: "none",
+          cwd: workDir,
+          waitSeconds: 0,
+          notifyOnCompletion: true,
+        },
+        ctx,
+      ),
+    ]);
+    const fastId = /^\[(rjob_[a-f0-9]+)\]/.exec(fastSub.text ?? "")?.[1];
+    const slowId = /^\[(rjob_[a-f0-9]+)\]/.exec(slowSub.text ?? "")?.[1];
+    assert.ok(fastId && slowId);
+
+    const waitAny = await jobTool.execute(
+      {
+        action: "wait",
+        jobIds: [fastId.slice(5, 13), slowId.slice(5, 13)],
+        waitMode: "any",
+        waitSeconds: 5,
+      },
+      ctx,
+    );
+    assert.equal(waitAny.isError, false);
+    assert.match(waitAny.text ?? "", /mode=any, settled=[12]\/2/);
+    assert.match(waitAny.text ?? "", /FAST_DONE/);
+
+    const waitAll = await jobTool.execute(
+      {
+        action: "wait",
+        jobIds: [fastId.slice(5, 13), slowId.slice(5, 13)],
+        waitMode: "all",
+        waitSeconds: 5,
+      },
+      ctx,
+    );
+    assert.equal(waitAll.isError, false);
+    assert.match(waitAll.text ?? "", /mode=all, settled=2\/2/);
+    assert.match(waitAll.text ?? "", /FAST_DONE/);
+    assert.match(waitAll.text ?? "", /SLOW_DONE/);
+  } finally {
+    td.abort();
+    await manager.dispose();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});

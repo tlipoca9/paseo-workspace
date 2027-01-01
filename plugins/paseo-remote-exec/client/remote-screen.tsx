@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -57,7 +59,6 @@ import {
   computeSplitRatioFromDelta,
   filterHosts,
   filterJobs,
-  filterLogLines,
   formatCommandPreview,
   formatJobNameTag,
   formatToolchainChips,
@@ -65,17 +66,23 @@ import {
   isActiveJobStatus,
   isHostIssue,
   jobStatusLabel,
+  prepareLogView,
   shortAgentFallback,
+  shouldAllowCommandExpand,
   sortToolchains,
+  splitLogHighlightSegments,
   summarizeFleet,
   type HostFilter,
   type JobFilter,
+  type PreparedLogLine,
+  type PrettyJsonPref,
 } from "./remote-model.ts";
 
 type DashboardStore = ReturnType<typeof createSubscriptionStore<RemoteDashboardSnapshot | null>>;
 
 const MODAL_CONTENT_STYLE = { padding: 0, gap: 0, flex: 1 };
 const LOG_PAGE_BYTES = 65_536;
+const MAX_LOG_PAGE_BYTES = 262_144;
 const SPLIT_RATIO_STORAGE_KEY = "paseo-remote-exec:jobs-pane-ratio";
 
 function readStoredSplitRatio(): number {
@@ -882,6 +889,55 @@ function HostDetailModal({
   );
 }
 
+const LogLinesView = memo(function LogLinesView({
+  lines,
+  pattern,
+  digits,
+  linePrefix,
+  wrapLines,
+}: {
+  lines: readonly PreparedLogLine[];
+  pattern: RegExp | null;
+  digits: number;
+  linePrefix: string;
+  wrapLines: boolean;
+}) {
+  const gutterWidth = `${digits + (linePrefix ? 1 : 0)}ch`;
+  return (
+    <div className="re-log-lines" data-wrap={wrapLines ? "true" : "false"}>
+      {lines.map((line) => (
+        <div
+          key={line.num}
+          className="re-log-line"
+          data-tone={line.tone ?? undefined}
+        >
+          <span
+            className="re-log-ln"
+            style={{ minWidth: gutterWidth }}
+            title={linePrefix ? "当前末尾窗口内的相对行号" : undefined}
+          >
+            {linePrefix}
+            {line.num}
+          </span>
+          <span className="re-log-txt">
+            {pattern && line.text
+              ? splitLogHighlightSegments(line.text, pattern).map((seg, idx) =>
+                  seg.match ? (
+                    <mark key={idx} className="re-log-mark">
+                      {seg.text}
+                    </mark>
+                  ) : (
+                    seg.text
+                  ),
+                )
+              : line.text || " "}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
 function LogInspectorModal({
   open,
   job,
@@ -899,56 +955,194 @@ function LogInspectorModal({
 }) {
   const readLogs = useRpc(remoteExecLogsRpc);
   const [mode, setMode] = useState<"tail" | "head">("tail");
+  const [windowMaxBytes, setWindowMaxBytes] = useState(LOG_PAGE_BYTES);
   const [query, setQuery] = useState("");
+  const [follow, setFollow] = useState(true);
+  const [atBottom, setAtBottom] = useState(true);
+  const [wrapLines, setWrapLines] = useState(true);
+  const [prettyJsonPref, setPrettyJsonPref] = useState<PrettyJsonPref>("auto");
+  const [cmdExpanded, setCmdExpanded] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(false);
   const [logState, setLogState] = useState<{
     content: string;
+    offset: number;
+    windowBytes: number;
     totalBytes: number;
     truncated: boolean;
     error: string | null;
-  }>({ content: "", totalBytes: 0, truncated: false, error: null });
+    loadedJobId: string | null;
+    loadedMode: "tail" | "head";
+  }>({
+    content: "",
+    offset: 0,
+    windowBytes: 0,
+    totalBytes: 0,
+    truncated: false,
+    error: null,
+    loadedJobId: null,
+    loadedMode: "tail",
+  });
+
   const viewportRef = useRef<HTMLDivElement>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+  const lastFetchedRevisionRef = useRef(-1);
+  const pendingHeadScrollRef = useRef(false);
+  const expandAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const programmaticScrollRef = useRef(false);
+  const rafScrollRef = useRef<number | null>(null);
 
   const jobId = job?.jobId ?? null;
   const active = job ? isActiveJobStatus(job.status) : false;
 
+  const scrollToBottom = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    setAtBottom(true);
+    if (rafScrollRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafScrollRef.current);
+    }
+    if (typeof requestAnimationFrame === "function") {
+      rafScrollRef.current = requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+        rafScrollRef.current = null;
+      });
+    } else {
+      programmaticScrollRef.current = false;
+    }
+  }, []);
+
+  const scrollToTop = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = 0;
+    setAtBottom(el.scrollHeight - el.clientHeight <= 28);
+    if (rafScrollRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafScrollRef.current);
+    }
+    if (typeof requestAnimationFrame === "function") {
+      rafScrollRef.current = requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+        rafScrollRef.current = null;
+      });
+    } else {
+      programmaticScrollRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafScrollRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafScrollRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     setQuery("");
     setMode("tail");
-    setLogState({ content: "", totalBytes: 0, truncated: false, error: null });
+    setWindowMaxBytes(LOG_PAGE_BYTES);
+    setFollow(true);
+    setAtBottom(true);
+    setPrettyJsonPref("auto");
+    setCmdExpanded(false);
+    loadedKeyRef.current = null;
+    loadedJobIdRef.current = null;
+    lastFetchedRevisionRef.current = -1;
+    pendingHeadScrollRef.current = false;
+    expandAnchorRef.current = null;
+    setLogState({
+      content: "",
+      offset: 0,
+      windowBytes: 0,
+      totalBytes: 0,
+      truncated: false,
+      error: null,
+      loadedJobId: null,
+      loadedMode: "tail",
+    });
   }, [jobId]);
+
+  const shouldPoll = active && mode === "tail" && follow;
+  const loadedJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open || !jobId) return;
+    const fetchKey = `${jobId}:${mode}:${windowMaxBytes}`;
+    // When user pauses auto-follow while staying on the same loaded tail window, freeze polling
+    // (including across job completion) so the sliding tail window never shifts their reading position.
+    if (
+      mode === "tail" &&
+      !follow &&
+      loadedKeyRef.current === fetchKey &&
+      loadedJobIdRef.current === jobId &&
+      revision === lastFetchedRevisionRef.current
+    ) {
+      return;
+    }
+
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    if (loadedKeyRef.current !== fetchKey) {
+      setLoading(true);
+    }
+
     async function fetchLogs() {
       try {
         const res = await readLogs({
           jobId: jobId!,
           tail: mode === "tail",
-          maxBytes: LOG_PAGE_BYTES,
+          maxBytes: windowMaxBytes,
         });
         if (cancelled) return;
+        loadedKeyRef.current = fetchKey;
+        loadedJobIdRef.current = jobId;
+        lastFetchedRevisionRef.current = revision;
+        setLoading(false);
         if (res.ok) {
-          setLogState({
-            content: res.content,
-            totalBytes: res.totalBytes,
-            truncated: res.truncated,
-            error: null,
+          const nextWindowBytes = res.windowBytes ?? res.content.length;
+          setLogState((prev) => {
+            if (
+              prev.loadedJobId === jobId &&
+              prev.loadedMode === mode &&
+              prev.content === res.content &&
+              prev.offset === res.offset &&
+              prev.windowBytes === nextWindowBytes &&
+              prev.totalBytes === res.totalBytes &&
+              prev.truncated === res.truncated &&
+              prev.error === null
+            ) {
+              return prev;
+            }
+            return {
+              content: res.content,
+              offset: res.offset,
+              windowBytes: nextWindowBytes,
+              totalBytes: res.totalBytes,
+              truncated: res.truncated,
+              error: null,
+              loadedJobId: jobId,
+              loadedMode: mode,
+            };
           });
         } else {
+          expandAnchorRef.current = null;
           setLogState((prev) => ({ ...prev, error: res.message }));
         }
       } catch (err) {
         if (!cancelled) {
+          expandAnchorRef.current = null;
+          setLoading(false);
           setLogState((prev) => ({
             ...prev,
             error: err instanceof Error ? err.message : String(err),
           }));
         }
       }
-      if (!cancelled && active) {
+      if (!cancelled && shouldPoll) {
         timer = setTimeout(() => void fetchLogs(), 1_500);
       }
     }
@@ -957,21 +1151,209 @@ function LogInspectorModal({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [open, jobId, mode, active, revision, readLogs]);
+  }, [open, jobId, mode, windowMaxBytes, active, follow, shouldPoll, revision, readLogs]);
 
-  const { lines, totalLines, hasFilter } = useMemo(
-    () => filterLogLines(logState.content, query),
-    [logState.content, query],
+  const view = useMemo(
+    () =>
+      prepareLogView({
+        raw: logState.content,
+        offset: logState.offset,
+        truncated: logState.truncated,
+        query,
+        prettyJsonPref,
+      }),
+    [logState.content, logState.offset, logState.truncated, query, prettyJsonPref],
   );
 
-  useEffect(() => {
-    if (open && mode === "tail" && !hasFilter && viewportRef.current) {
-      viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
-    }
-  }, [open, mode, hasFilter, logState.content]);
+  const displayMode = logState.loadedMode;
 
-  const digits = Math.max(2, String(totalLines).length);
+  useEffect(() => {
+    if (!open || view.isEmpty || view.hasFilter) return;
+    if (expandAnchorRef.current && viewportRef.current) {
+      const anchor = expandAnchorRef.current;
+      expandAnchorRef.current = null;
+      const el = viewportRef.current;
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      programmaticScrollRef.current = true;
+      el.scrollTop = anchor.prevScrollTop + Math.max(0, delta);
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setAtBottom(distFromBottom <= 28);
+      if (rafScrollRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafScrollRef.current);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        rafScrollRef.current = requestAnimationFrame(() => {
+          programmaticScrollRef.current = false;
+          rafScrollRef.current = null;
+        });
+      } else {
+        programmaticScrollRef.current = false;
+      }
+      return;
+    }
+    if (displayMode === "tail" && follow) {
+      scrollToBottom();
+    } else if (displayMode === "head" && pendingHeadScrollRef.current && logState.offset === 0) {
+      pendingHeadScrollRef.current = false;
+      scrollToTop();
+    }
+  }, [
+    open,
+    displayMode,
+    follow,
+    view.hasFilter,
+    view.isEmpty,
+    view.copyText,
+    wrapLines,
+    logState.offset,
+    scrollToBottom,
+    scrollToTop,
+  ]);
+
+  function handleViewportScroll() {
+    const el = viewportRef.current;
+    if (!el || programmaticScrollRef.current) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom <= 28;
+    setAtBottom(nearBottom);
+    if (mode === "tail") {
+      if (!nearBottom && follow) setFollow(false);
+      else if (nearBottom && !follow) setFollow(true);
+    }
+  }
+
+  function expandWindow() {
+    if (displayMode === "tail" && !follow && viewportRef.current) {
+      expandAnchorRef.current = {
+        prevScrollHeight: viewportRef.current.scrollHeight,
+        prevScrollTop: viewportRef.current.scrollTop,
+      };
+    } else {
+      expandAnchorRef.current = null;
+    }
+    setWindowMaxBytes(MAX_LOG_PAGE_BYTES);
+  }
+
+  function switchMode(next: "tail" | "head") {
+    if (next === mode) return;
+    expandAnchorRef.current = null;
+    setMode(next);
+    if (next === "tail") {
+      pendingHeadScrollRef.current = false;
+      setFollow(true);
+    } else {
+      pendingHeadScrollRef.current = true;
+      setFollow(false);
+    }
+  }
+
+  function toggleFollow() {
+    if (mode === "tail" && follow) {
+      setFollow(false);
+    } else {
+      pendingHeadScrollRef.current = false;
+      setMode("tail");
+      setFollow(true);
+      scrollToBottom();
+    }
+  }
+
+  const digits = Math.max(2, String(view.totalLines).length);
+  const linePrefix = logState.offset > 0 ? "+" : "";
   const jobDot = job ? statusDotForJob(job.status) : null;
+  const cmdPreview = useMemo(
+    () => (job ? formatCommandPreview(job.command) : { firstLine: "", extraLines: 0 }),
+    [job],
+  );
+  const canExpandCmd = job ? shouldAllowCommandExpand(job.command) : false;
+  const shownBytes = logState.windowBytes > 0 ? logState.windowBytes : logState.content.length;
+  const remainingAfter = Math.max(0, logState.totalBytes - (logState.offset + shownBytes));
+  const canExpandWindow = logState.truncated && windowMaxBytes < MAX_LOG_PAGE_BYTES;
+  const syncMeta = job
+    ? job.repoName
+      ? `${job.repoName}${job.slotId !== null ? ` · slot-${job.slotId}` : ""}`
+      : job.cwd
+        ? job.cwd
+        : null
+    : null;
+
+  const emptyInfo = useMemo(() => {
+    if (loading && logState.loadedJobId !== jobId) {
+      return {
+        icon: "Clock" as const,
+        title: "正在加载日志…",
+        hint: "读取远端任务输出缓存",
+      };
+    }
+    if (job?.logEvicted) {
+      return {
+        icon: "Inbox" as const,
+        title: "日志已过期清理",
+        hint: "该历史任务的日志已超出本地保留配额并被自动回收。",
+      };
+    }
+    if (job?.status === "queued") {
+      return {
+        icon: "Clock" as const,
+        title: job.queuePosition ? `任务排队中（队列 #${job.queuePosition}）` : "任务排队中",
+        hint: "等待当前节点空闲槽位，就绪后自动同步代码并执行。",
+      };
+    }
+    if (job?.status === "syncing") {
+      return {
+        icon: "GitBranch" as const,
+        title: `正在同步代码到 ${job.hostName}…`,
+        hint: "应用增量补丁并准备隔离工作树，同步完成后自动执行命令。",
+      };
+    }
+    if (job?.status === "running") {
+      return {
+        icon: "Terminal" as const,
+        title: "命令执行中，等待标准输出…",
+        hint: "部分命令（如 kroos --format agent 或非 TTY 缓冲工具）执行期间不会实时刷出进度，完成后会一次性输出完整结果。",
+      };
+    }
+    return {
+      icon: "FileText" as const,
+      title: "暂无日志输出",
+      hint:
+        job && job.exitCode !== null
+          ? `进程已结束（exit ${job.exitCode}），stdout / stderr 均为空。`
+          : "该任务未产生标准输出。",
+    };
+  }, [loading, logState.loadedJobId, jobId, job]);
+
+  const footerSummary = useMemo(() => {
+    if (job?.logEvicted) return "日志已回收";
+    if (view.isEmpty) return active ? "0 B · 等待输出" : "0 B · 无输出";
+    const parts: string[] = [];
+    if (logState.truncated) {
+      parts.push(
+        `${displayMode === "tail" ? "末尾" : "头部"} ${formatBytes(shownBytes)} / 共 ${formatBytes(logState.totalBytes)}`,
+      );
+    } else {
+      parts.push(formatBytes(logState.totalBytes));
+    }
+    parts.push(
+      view.hasFilter ? `${view.matchedLines}/${view.totalLines} 行` : `${view.totalLines} 行`,
+    );
+    if (view.isPrettyJson) parts.push("JSON 已美化");
+    if (active && displayMode === "tail" && !follow) parts.push("已暂停跟随");
+    return parts.join(" · ");
+  }, [
+    job?.logEvicted,
+    view.isEmpty,
+    view.hasFilter,
+    view.matchedLines,
+    view.totalLines,
+    view.isPrettyJson,
+    active,
+    logState.truncated,
+    logState.totalBytes,
+    displayMode,
+    shownBytes,
+    follow,
+  ]);
 
   return (
     <Modal
@@ -983,7 +1365,7 @@ function LogInspectorModal({
       <Modal.Content scrollable={false} contentContainerStyle={MODAL_CONTENT_STYLE}>
         <div className="re-log-sheet">
           {job && (
-            <>
+            <header className="re-log-head">
               <div className="re-log-meta-bar">
                 <div className="re-log-meta-left">
                   {jobDot && (
@@ -1009,80 +1391,218 @@ function LogInspectorModal({
                     navigation={navigation}
                     onNavigate={() => onOpenChange(false)}
                   />
+                  {syncMeta && (
+                    <span className="re-log-meta-chip" title={syncMeta}>
+                      {syncMeta}
+                    </span>
+                  )}
                 </div>
                 <div className="re-log-meta-right">
                   <ElapsedTime job={job} />
-                  <CopyButton text={job.command} accessibilityLabel="复制命令" />
                 </div>
               </div>
-              <div className="re-log-cmd-banner" title={job.command}>
-                $ {job.command}
+
+              <div className="re-log-cmd-bar">
+                <span className="re-log-cmd-prompt" aria-hidden>
+                  $
+                </span>
+                <pre
+                  className="re-log-cmd-text"
+                  data-expanded={cmdExpanded ? "true" : undefined}
+                  title={cmdExpanded ? undefined : job.command}
+                >
+                  {cmdExpanded ? job.command : cmdPreview.firstLine}
+                </pre>
+                <div className="re-log-cmd-actions">
+                  {canExpandCmd && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={cmdExpanded ? "ChevronUp" : "ChevronDown"}
+                      onPress={() => setCmdExpanded((v) => !v)}
+                    >
+                      {cmdExpanded
+                        ? "收起"
+                        : cmdPreview.extraLines > 0
+                          ? `展开 (+${cmdPreview.extraLines} 行)`
+                          : "展开"}
+                    </Button>
+                  )}
+                  <CopyButton size="sm" text={job.command} accessibilityLabel="复制命令" />
+                </div>
               </div>
-            </>
+            </header>
           )}
 
-          <div className="re-log-controls">
-            <div className="re-log-search">
-              <SearchField
-                size="sm"
-                fullWidth
-                value={query}
-                onChangeText={setQuery}
-                placeholder="筛选日志关键字…"
-                accessibilityLabel="筛选日志关键字"
-                clearAccessibilityLabel="清除筛选"
-                clearOnEscape
-              />
-              {hasFilter && <Badge size="xs" label={`${lines.length}/${totalLines}`} />}
-            </div>
-            <SegmentedControl
-              size="sm"
-              value={mode}
-              options={[
-                { value: "tail", label: "尾部" },
-                { value: "head", label: "头部" },
-              ]}
-              onValueChange={(v) => setMode(v as "tail" | "head")}
-            />
-            <IconButton
-              icon="RefreshCw"
-              size="sm"
-              label="刷新日志"
-              onPress={() => setRevision((r) => r + 1)}
-            />
-          </div>
+          <div className="re-log-body">
+            {job?.error && <Alert tone="error" title={job.error} />}
+            {logState.error && <Alert tone="error" title={logState.error} />}
 
-          <div className="re-log-viewport" ref={viewportRef}>
-            {logState.error ? (
-              <Alert tone="error" title={logState.error} />
-            ) : lines.length === 0 ? (
-              <div className="re-log-empty">
-                {hasFilter ? "没有匹配的日志行" : active ? "等待远端输出…" : "暂无日志输出"}
-              </div>
-            ) : (
-              lines.map((line) => (
-                <div key={line.num} className="re-log-line">
-                  <span className="re-log-ln" style={{ width: `${digits}ch` }}>
-                    {line.num}
-                  </span>
-                  <span className="re-log-txt">{line.text || " "}</span>
+            <div className="re-log-well">
+              <div className="re-log-controls">
+                <div className="re-log-search">
+                  <SearchField
+                    size="sm"
+                    fullWidth
+                    value={query}
+                    onChangeText={setQuery}
+                    placeholder="筛选日志关键字…"
+                    accessibilityLabel="筛选日志关键字"
+                    clearAccessibilityLabel="清除筛选"
+                    clearOnEscape
+                  />
+                  {view.hasFilter && (
+                    <Badge size="xs" label={`${view.matchedLines}/${view.totalLines}`} />
+                  )}
                 </div>
-              ))
-            )}
+
+                <div className="re-log-tools">
+                  {(logState.truncated || mode === "head") && (
+                    <SegmentedControl
+                      size="sm"
+                      value={mode}
+                      options={[
+                        { value: "tail", label: "尾部" },
+                        { value: "head", label: "头部" },
+                      ]}
+                      onValueChange={(v) => switchMode(v as "tail" | "head")}
+                    />
+                  )}
+                  {view.canPrettyJson && (
+                    <IconButton
+                      icon="Braces"
+                      size="sm"
+                      label={view.isPrettyJson ? "切回原始日志" : "格式化 JSON"}
+                      active={view.isPrettyJson}
+                      onPress={() =>
+                        setPrettyJsonPref(view.isPrettyJson ? "raw" : "pretty")
+                      }
+                    />
+                  )}
+                  <IconButton
+                    icon="WrapText"
+                    size="sm"
+                    label={wrapLines ? "关闭自动换行" : "开启自动换行"}
+                    active={wrapLines}
+                    onPress={() => setWrapLines((w) => !w)}
+                  />
+                  {(active || !view.isEmpty) && (
+                    <IconButton
+                      icon="ArrowDownToLine"
+                      size="sm"
+                      label={
+                        mode === "tail" && follow
+                          ? "暂停自动跟随底部"
+                          : "切至尾部并跟随底部"
+                      }
+                      active={mode === "tail" && follow}
+                      onPress={toggleFollow}
+                    />
+                  )}
+                  <IconButton
+                    icon="RefreshCw"
+                    size="sm"
+                    label="刷新日志"
+                    onPress={() => setRevision((r) => r + 1)}
+                  />
+                  {!view.isEmpty && (
+                    <CopyButton
+                      size="sm"
+                      text={view.copyText}
+                      accessibilityLabel="复制日志"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {logState.truncated && !view.isEmpty && (logState.offset > 0 || remainingAfter > 0) && (
+                <div className="re-log-slice-banner">
+                  <span className="re-log-slice-text">
+                    {displayMode === "tail" && logState.offset > 0
+                      ? `已省略前 ${formatBytes(logState.offset)}（展示末尾 ${formatBytes(shownBytes)} / 共 ${formatBytes(logState.totalBytes)}）`
+                      : `后续还有 ${formatBytes(remainingAfter)} 未展示（展示头部 ${formatBytes(shownBytes)} / 共 ${formatBytes(logState.totalBytes)}）`}
+                  </span>
+                  <div className="re-log-slice-actions">
+                    {canExpandWindow && (
+                      <Button size="sm" variant="ghost" onPress={expandWindow}>
+                        扩展至 256 KB
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => switchMode(displayMode === "tail" ? "head" : "tail")}
+                    >
+                      {displayMode === "tail" ? "查看头部" : "切到尾部"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              <div className="re-log-viewport-wrap">
+                <div
+                  className="re-log-viewport"
+                  ref={viewportRef}
+                  onScroll={handleViewportScroll}
+                >
+                  {view.isEmpty ? (
+                    !logState.error && (
+                      <div className="re-log-empty-card">
+                        <span className="re-log-empty-icon">
+                          <Icon name={emptyInfo.icon} size={18} />
+                        </span>
+                        <div className="re-log-empty-title">{emptyInfo.title}</div>
+                        <div className="re-log-empty-hint">{emptyInfo.hint}</div>
+                      </div>
+                    )
+                  ) : view.lines.length === 0 && view.hasFilter ? (
+                    <div className="re-log-empty-card">
+                      <span className="re-log-empty-icon">
+                        <Icon name="Search" size={18} />
+                      </span>
+                      <div className="re-log-empty-title">没有匹配的日志行</div>
+                      <div className="re-log-empty-hint">
+                        当前窗口共 {view.totalLines} 行，未匹配到 “{query.trim()}”
+                      </div>
+                      <Button size="sm" variant="ghost" onPress={() => setQuery("")}>
+                        清除筛选
+                      </Button>
+                    </div>
+                  ) : (
+                    <LogLinesView
+                      lines={view.lines}
+                      pattern={view.pattern}
+                      digits={digits}
+                      linePrefix={linePrefix}
+                      wrapLines={wrapLines}
+                    />
+                  )}
+                </div>
+
+                {displayMode === "tail" &&
+                  !atBottom &&
+                  !view.isEmpty &&
+                  view.lines.length > 0 &&
+                  !view.hasFilter && (
+                    <button
+                      type="button"
+                      className="re-log-jump-btn"
+                      onClick={() => {
+                        setFollow(true);
+                        scrollToBottom();
+                      }}
+                    >
+                      <Icon name="ArrowDown" size={13} />
+                      <span>{active ? "回到底部并跟随" : "回到底部"}</span>
+                    </button>
+                  )}
+              </div>
+            </div>
           </div>
 
           <footer className="re-log-footer">
-            <span className="re-fleet-meta">
-              {logState.totalBytes > 0
-                ? `${formatBytes(logState.totalBytes)}${logState.truncated ? "（已截断展示）" : ""}`
-                : job?.error
-                  ? job.error
-                  : "0 B"}
-            </span>
+            <span className="re-log-footer-meta">{footerSummary}</span>
             <div className="re-job-actions">
-              {logState.content && (
-                <CopyButton text={logState.content} accessibilityLabel="复制日志" />
-              )}
               {job && active && (
                 <Button
                   size="sm"

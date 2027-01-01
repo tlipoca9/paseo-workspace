@@ -593,3 +593,308 @@ test("cgroup v1 separate/combined and v2 root/nested resolution, locale-safe CPU
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("REMOTE_PROBE_SCRIPT falls back to `go version -m`, enforces a single 4s pgroup deadline across sh/dash, and cleans up descendants on timeout and early leader exit", async () => {
+  const { BUILTIN_TOOLCHAIN_PROBES, REMOTE_LIB_SCRIPT, REMOTE_PROBE_SCRIPT, parseProbeLines } =
+    await import("./remote-scripts.ts");
+  const { extractDevelRevShortHash } = await import("../shared/contracts.ts");
+  const { spawnSync } = await import("node:child_process");
+  const { existsSync } = await import("node:fs");
+  const { readFile } = await import("node:fs/promises");
+
+  assert.ok(BUILTIN_TOOLCHAIN_PROBES.some((p) => p.name === "rossi"));
+  assert.equal(extractDevelRevShortHash("git.woa.com/finofliu/rossi rev-beeffac"), "beeffac");
+  assert.equal(extractDevelRevShortHash("git.woa.com/finofliu/rossi v0.8.1"), null);
+
+  const isLiveNonZombie = (pid: number): boolean => {
+    const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+    if (ps.status !== 0) return false;
+    const stat = ps.stdout.trim();
+    return stat.length > 0 && !stat.startsWith("Z");
+  };
+
+  const shells = ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])];
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "paseo-re-rossi-probe-"));
+  const fakeBin = path.join(tmp, "bin");
+  try {
+    await mkdir(fakeBin, { recursive: true });
+
+    // 1. Standard rossi@v0.8.1 (Usage + non-zero exit), (devel) VCS revision fallback,
+    // and early-exiting leader spawning a TERM-ignoring background descendant.
+    const earlyChildPidFile = path.join(tmp, "early_child.pid");
+    await writeFile(
+      path.join(fakeBin, "rossi"),
+      "#!/bin/sh\necho 'Usage: rossi run|build|list|plan|lint' >&2\nexit 2\n",
+      { mode: 0o755 },
+    );
+    await writeFile(
+      path.join(fakeBin, "devtool"),
+      "#!/bin/sh\necho 'Usage: devtool ...'\nexit 0\n",
+      { mode: 0o755 },
+    );
+    await writeFile(
+      path.join(fakeBin, "earlytool"),
+      `#!/bin/sh\n(trap '' TERM; sleep 30) </dev/null >/dev/null 2>&1 &\necho $! > "${earlyChildPidFile}"\necho "earlytool 1.2.3"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      path.join(fakeBin, "go"),
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "version" ] && [ "$2" = "-m" ]; then',
+        '  case "$3" in',
+        '    */devtool)',
+        '      printf "%s: go1.25.7\\n\\tpath\\tgit.woa.com/finofliu/devtool\\n\\tmod\\tgit.woa.com/finofliu/devtool\\t(devel)\\n\\tbuild\\tvcs.revision=beeffac123456789\\n" "$3"',
+        "      exit 0",
+        "      ;;",
+        "    *)",
+        '      printf "%s: go1.25.7\\n\\tpath\\tgit.woa.com/finofliu/rossi/cmd/rossi\\n\\tmod\\tgit.woa.com/finofliu/rossi\\tv0.8.1\\th1:abc\\n" "$3"',
+        "      exit 0",
+        "      ;;",
+        "  esac",
+        "fi",
+        'echo "go version go1.25.7 linux/amd64"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    for (const sh of shells) {
+      const jobDir1 = path.join(tmp, `job1-${path.basename(sh)}`);
+      await mkdir(jobDir1, { recursive: true });
+      await writeFile(path.join(jobDir1, "lib.sh"), REMOTE_LIB_SCRIPT, { mode: 0o700 });
+      await writeFile(path.join(jobDir1, "run.sh"), REMOTE_PROBE_SCRIPT, { mode: 0o700 });
+      await writeFile(path.join(jobDir1, "m_marker"), "__M__");
+      await writeFile(path.join(jobDir1, "m_remote_root"), path.join(tmp, "cache"));
+      await writeFile(path.join(jobDir1, "tc_count"), "3");
+      await writeFile(path.join(jobDir1, "tc_000_name"), "rossi");
+      await writeFile(path.join(jobDir1, "tc_000_cmd"), "rossi");
+      await writeFile(path.join(jobDir1, "tc_000_argc"), "1");
+      await writeFile(path.join(jobDir1, "tc_000_arg_0"), "version");
+      await writeFile(path.join(jobDir1, "tc_001_name"), "devtool");
+      await writeFile(path.join(jobDir1, "tc_001_cmd"), "devtool");
+      await writeFile(path.join(jobDir1, "tc_001_argc"), "1");
+      await writeFile(path.join(jobDir1, "tc_001_arg_0"), "version");
+      await writeFile(path.join(jobDir1, "tc_002_name"), "earlytool");
+      await writeFile(path.join(jobDir1, "tc_002_cmd"), "earlytool");
+      await writeFile(path.join(jobDir1, "tc_002_argc"), "1");
+      await writeFile(path.join(jobDir1, "tc_002_arg_0"), "version");
+
+      const res1 = spawnSync(sh, [path.join(jobDir1, "run.sh"), jobDir1], {
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        encoding: "utf8",
+      });
+      assert.equal(res1.status, 0, `${sh}: ${res1.stderr}`);
+      const lines1 = res1.stderr
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("__M__ "))
+        .map((l) => l.slice("__M__ ".length));
+      const parsed1 = parseProbeLines(lines1, "2026-12-31T00:00:00.000Z");
+      assert.ok(parsed1);
+      assert.equal(
+        parsed1.toolchains.find((t) => t.name === "rossi")?.version,
+        "git.woa.com/finofliu/rossi v0.8.1",
+      );
+      assert.equal(
+        parsed1.toolchains.find((t) => t.name === "devtool")?.version,
+        "git.woa.com/finofliu/devtool rev-beeffac",
+      );
+      assert.equal(parsed1.toolchains.find((t) => t.name === "earlytool")?.version, "earlytool 1.2.3");
+
+      // Background descendant of early-exiting leader must be cleaned up with its pgroup
+      const earlyPid = Number.parseInt((await readFile(earlyChildPidFile, "utf8")).trim(), 10);
+      assert.ok(Number.isFinite(earlyPid) && earlyPid > 1);
+      const earlyAlive = isLiveNonZombie(earlyPid);
+      if (earlyAlive) {
+        try {
+          process.kill(earlyPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      assert.equal(earlyAlive, false, `${sh}: leaked earlytool descendant pid ${earlyPid}`);
+    }
+
+    // 2. Shared single 4s pgroup deadline:
+    //    - hangtool (primary hangs, TERM-ignoring + grandchild sleep) killed at 4s, go fallback skipped
+    //    - splittool (primary fails after 2.5s, fallback takes 3s) killed at shared 4s deadline (no over-budget version)
+    for (const sh of shells) {
+      const jobDir2 = path.join(tmp, `job2-${path.basename(sh)}`);
+      const childPidFile = path.join(tmp, `grandchild-${path.basename(sh)}.pid`);
+      const splitChildPidFile = path.join(tmp, `split_grandchild-${path.basename(sh)}.pid`);
+      const goCalledFile = path.join(tmp, `go_called-${path.basename(sh)}`);
+      await mkdir(jobDir2, { recursive: true });
+      await writeFile(path.join(jobDir2, "lib.sh"), REMOTE_LIB_SCRIPT, { mode: 0o700 });
+      await writeFile(path.join(jobDir2, "run.sh"), REMOTE_PROBE_SCRIPT, { mode: 0o700 });
+      await writeFile(path.join(jobDir2, "m_marker"), "__M__");
+      await writeFile(path.join(jobDir2, "m_remote_root"), path.join(tmp, "cache"));
+      await writeFile(path.join(jobDir2, "tc_count"), "2");
+      await writeFile(path.join(jobDir2, "tc_000_name"), "hangtool");
+      await writeFile(path.join(jobDir2, "tc_000_cmd"), "hangtool");
+      await writeFile(path.join(jobDir2, "tc_000_argc"), "1");
+      await writeFile(path.join(jobDir2, "tc_000_arg_0"), "version");
+      await writeFile(path.join(jobDir2, "tc_001_name"), "splittool");
+      await writeFile(path.join(jobDir2, "tc_001_cmd"), "splittool");
+      await writeFile(path.join(jobDir2, "tc_001_argc"), "1");
+      await writeFile(path.join(jobDir2, "tc_001_arg_0"), "version");
+
+      await writeFile(
+        path.join(fakeBin, "hangtool"),
+        `#!/bin/sh\ntrap '' TERM\nsleep 30 &\necho $! > "${childPidFile}"\nwait\n`,
+        { mode: 0o755 },
+      );
+      await writeFile(
+        path.join(fakeBin, "splittool"),
+        "#!/bin/sh\nsleep 2.5\necho 'Usage: splittool' >&2\nexit 2\n",
+        { mode: 0o755 },
+      );
+      await writeFile(
+        path.join(fakeBin, "go"),
+        [
+          "#!/bin/sh",
+          'case "$3" in',
+          "  */hangtool)",
+          `    echo called > "${goCalledFile}"`,
+          "    sleep 10",
+          "    ;;",
+          "  */splittool)",
+          "    trap '' TERM",
+          "    sleep 3 &",
+          `    echo $! > "${splitChildPidFile}"`,
+          "    wait",
+          '    printf "%s: go1.25.7\\n\\tmod\\texample.com/split\\tv9.9.9\\n" "$3"',
+          "    exit 0",
+          "    ;;",
+          "esac",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const res2 = spawnSync(sh, [path.join(jobDir2, "run.sh"), jobDir2], {
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      assert.equal(res2.status, 0, `${sh}: ${res2.stderr}`);
+
+      const lines2 = res2.stderr
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("__M__ "))
+        .map((l) => l.slice("__M__ ".length));
+      const parsed2 = parseProbeLines(lines2, "2026-12-31T00:00:00.000Z");
+      assert.ok(parsed2);
+      // splittool's over-budget fallback (2.5s + 3s > 4s) must be cut off before emitting v9.9.9
+      const splitTc = parsed2.toolchains.find((t) => t.name === "splittool");
+      assert.ok(splitTc);
+      assert.notEqual(splitTc.version, "example.com/split v9.9.9");
+
+      // hangtool timed out at 4s so its `go version -m` fallback must never run
+      let goCalled = false;
+      try {
+        await readFile(goCalledFile, "utf8");
+        goCalled = true;
+      } catch {
+        goCalled = false;
+      }
+      assert.equal(goCalled, false, `${sh}: go fallback must be skipped after hangtool timeout`);
+
+      for (const pidFile of [childPidFile, splitChildPidFile]) {
+        const pid = Number.parseInt((await readFile(pidFile, "utf8")).trim(), 10);
+        assert.ok(Number.isFinite(pid) && pid > 1);
+        const alive = isLiveNonZombie(pid);
+        if (alive) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        assert.equal(alive, false, `${sh}: leaked grandchild pid ${pid} from ${path.basename(pidFile)}`);
+      }
+
+      // 3. When setsid, perl, and python3 are all unavailable (no pgroup isolation helper),
+      // _probe_one must still report the discovered path without executing the binary or leaking processes.
+      const shName = path.basename(sh);
+      const jobDir3 = path.join(tmp, `job3-${shName}`);
+      const isolatedBin = path.join(tmp, `iso-bin-${shName}`);
+      const sentinelFile = path.join(tmp, `no-iso-ran-${shName}`);
+      await mkdir(jobDir3, { recursive: true });
+      await mkdir(isolatedBin, { recursive: true });
+      const { symlink } = await import("node:fs/promises");
+      for (const util of [
+        "sh",
+        "cat",
+        "awk",
+        "tr",
+        "cut",
+        "uname",
+        "hostname",
+        "df",
+        "sysctl",
+        "mkdir",
+        "chmod",
+        "rm",
+        "dirname",
+        "sleep",
+        "kill",
+        "mv",
+        "grep",
+        "sed",
+        "head",
+        "tail",
+        "wc",
+        "id",
+        "env",
+        "pwd",
+        "vm_stat",
+        "pagesize",
+      ]) {
+        const which = spawnSync("/bin/sh", ["-c", `command -v "${util}"`], { encoding: "utf8" });
+        const target = which.stdout.trim();
+        if (target && target.startsWith("/")) {
+          await symlink(target, path.join(isolatedBin, util)).catch(() => undefined);
+        }
+      }
+      await writeFile(
+        path.join(isolatedBin, "slowtool"),
+        `#!/bin/sh\necho ran > "${sentinelFile}"\nsleep 30\n`,
+        { mode: 0o755 },
+      );
+      // Override _paseo_re_augment_path in lib.sh so macOS /usr/bin (perl) is not appended back into PATH
+      const libNoAug = REMOTE_LIB_SCRIPT.replace(
+        "_paseo_re_augment_path() {",
+        "_paseo_re_augment_path() {\n  return 0\n}\n_paseo_re_augment_path_orig() {",
+      );
+      await writeFile(path.join(jobDir3, "lib.sh"), libNoAug, { mode: 0o700 });
+      await writeFile(path.join(jobDir3, "run.sh"), REMOTE_PROBE_SCRIPT, { mode: 0o700 });
+      await writeFile(path.join(jobDir3, "m_marker"), "__M__");
+      await writeFile(path.join(jobDir3, "m_remote_root"), path.join(tmp, "cache"));
+      await writeFile(path.join(jobDir3, "tc_count"), "1");
+      await writeFile(path.join(jobDir3, "tc_000_name"), "slowtool");
+      await writeFile(path.join(jobDir3, "tc_000_cmd"), "slowtool");
+      await writeFile(path.join(jobDir3, "tc_000_argc"), "1");
+      await writeFile(path.join(jobDir3, "tc_000_arg_0"), "--version");
+
+      const res3 = spawnSync(sh, [path.join(jobDir3, "run.sh"), jobDir3], {
+        env: { HOME: tmp, PATH: isolatedBin },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(res3.status, 0, `${sh}: ${res3.stderr}`);
+      const lines3 = res3.stderr
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith("__M__ "))
+        .map((l) => l.slice("__M__ ".length));
+      const parsed3 = parseProbeLines(lines3, "2026-12-31T00:00:00.000Z");
+      assert.ok(parsed3);
+      const slowTc = parsed3.toolchains.find((t) => t.name === "slowtool");
+      assert.ok(slowTc, `${sh}: expected slowtool path to still be reported without pgroup helper`);
+      assert.equal(slowTc.path, path.join(isolatedBin, "slowtool"));
+      assert.equal(slowTc.version, "");
+      assert.equal(existsSync(sentinelFile), false, `${sh}: slowtool must not be spawned without pgroup isolation`);
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

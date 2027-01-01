@@ -223,16 +223,23 @@ function writeLogChunk(chunk) {
 
 const MAX_MARKER_LINE_BYTES = 4096;
 const prefixBuf = Buffer.from(\`\${marker} \`, "utf8");
-let lineBuf = Buffer.alloc(0);
-let skippingNonMarkerLine = false;
-
-function canStillMatchPrefix(buf) {
-  const cmpLen = Math.min(buf.byteLength, prefixBuf.byteLength);
-  for (let i = 0; i < cmpLen; i++) {
-    if (buf[i] !== prefixBuf[i]) return false;
+const prefixFirstByte = prefixBuf[0];
+const prefixLps = new Int32Array(prefixBuf.byteLength);
+{
+  let kmpLen = 0;
+  for (let i = 1; i < prefixBuf.byteLength; i++) {
+    while (kmpLen > 0 && prefixBuf[i] !== prefixBuf[kmpLen]) {
+      kmpLen = prefixLps[kmpLen - 1];
+    }
+    if (prefixBuf[i] === prefixBuf[kmpLen]) {
+      kmpLen += 1;
+      prefixLps[i] = kmpLen;
+    }
   }
-  return true;
 }
+let matchedPrefixLen = 0;
+let inControlLine = false;
+let controlBuf = Buffer.alloc(0);
 
 function parseControlLine(payload) {
   const out = {};
@@ -346,63 +353,140 @@ function onControlLine(payload) {
   }
 }
 
-function emitCompleteLine(hadNewline) {
-  const buf = lineBuf;
-  lineBuf = Buffer.alloc(0);
-  if (
-    buf.byteLength >= prefixBuf.byteLength &&
-    buf.subarray(0, prefixBuf.byteLength).equals(prefixBuf)
-  ) {
-    const payload = buf.subarray(prefixBuf.byteLength).toString("utf8").replace(/\\r$/, "");
-    onControlLine(payload);
-    return;
-  }
-  if (hadNewline) {
-    writeLogChunk(Buffer.concat([buf, Buffer.from([0x0a])]));
-  } else if (buf.byteLength > 0) {
-    writeLogChunk(buf);
-  }
-}
+const SCANNER_BATCH_FLUSH_BYTES = 65536;
 
 function pushStderrChunk(chunk) {
-  let offset = 0;
-  while (offset < chunk.byteLength) {
-    const nlIdx = chunk.indexOf(0x0a, offset);
-    if (skippingNonMarkerLine) {
-      if (nlIdx === -1) {
-        writeLogChunk(chunk.subarray(offset));
-        return;
-      }
-      writeLogChunk(chunk.subarray(offset, nlIdx + 1));
-      offset = nlIdx + 1;
-      skippingNonMarkerLine = false;
-      continue;
-    }
+  const len = chunk.byteLength;
+  if (len === 0) return;
+  const patLen = prefixBuf.byteLength;
 
-    const end = nlIdx === -1 ? chunk.byteLength : nlIdx;
-    const piece = chunk.subarray(offset, end);
-    lineBuf = lineBuf.byteLength === 0 ? Buffer.from(piece) : Buffer.concat([lineBuf, piece]);
-
-    if (nlIdx !== -1) {
-      emitCompleteLine(true);
-      offset = nlIdx + 1;
-      continue;
-    }
-
-    if (!canStillMatchPrefix(lineBuf) || lineBuf.byteLength > MAX_MARKER_LINE_BYTES) {
-      writeLogChunk(lineBuf);
-      lineBuf = Buffer.alloc(0);
-      skippingNonMarkerLine = true;
-    }
+  if (!inControlLine && matchedPrefixLen === 0 && chunk.indexOf(prefixFirstByte) === -1) {
+    writeLogChunk(chunk);
     return;
   }
+
+  let staging = null;
+  let stagingLen = 0;
+
+  function flushStaging() {
+    if (staging && stagingLen > 0) {
+      writeLogChunk(stagingLen === staging.byteLength ? staging : staging.subarray(0, stagingLen));
+      staging = null;
+      stagingLen = 0;
+    }
+  }
+
+  function appendData(src, start, end) {
+    let pos = start;
+    while (pos < end) {
+      const n = end - pos;
+      if (stagingLen === 0 && n >= SCANNER_BATCH_FLUSH_BYTES) {
+        writeLogChunk(pos === 0 && end === src.byteLength ? src : src.subarray(pos, end));
+        return;
+      }
+      if (!staging) {
+        staging = Buffer.allocUnsafe(
+          Math.min(SCANNER_BATCH_FLUSH_BYTES, Math.max(4096, len + patLen)),
+        );
+      }
+      const space = staging.byteLength - stagingLen;
+      const take = n <= space ? n : space;
+      if (take === 1) {
+        staging[stagingLen] = src[pos];
+      } else {
+        src.copy(staging, stagingLen, pos, pos + take);
+      }
+      stagingLen += take;
+      pos += take;
+      if (stagingLen === staging.byteLength) {
+        flushStaging();
+      }
+    }
+  }
+
+  let i = 0;
+  while (i < len) {
+    if (inControlLine) {
+      const nlIdx = chunk.indexOf(0x0a, i);
+      const end = nlIdx === -1 ? len : nlIdx;
+      const piece = chunk.subarray(i, end);
+      if (controlBuf.byteLength + piece.byteLength > MAX_MARKER_LINE_BYTES) {
+        appendData(prefixBuf, 0, patLen);
+        if (controlBuf.byteLength > 0) appendData(controlBuf, 0, controlBuf.byteLength);
+        controlBuf = Buffer.alloc(0);
+        inControlLine = false;
+        continue;
+      }
+      if (piece.byteLength > 0) {
+        controlBuf = controlBuf.byteLength === 0 ? Buffer.from(piece) : Buffer.concat([controlBuf, piece]);
+      }
+      if (nlIdx !== -1) {
+        flushStaging();
+        const payload = controlBuf.toString("utf8").replace(/\\r$/, "");
+        controlBuf = Buffer.alloc(0);
+        inControlLine = false;
+        onControlLine(payload);
+        i = nlIdx + 1;
+        continue;
+      }
+      flushStaging();
+      return;
+    }
+
+    if (matchedPrefixLen === 0) {
+      const hit = chunk.indexOf(prefixFirstByte, i);
+      if (hit === -1) {
+        appendData(chunk, i, len);
+        flushStaging();
+        return;
+      }
+      if (hit > i) {
+        appendData(chunk, i, hit);
+      }
+      matchedPrefixLen = 1;
+      i = hit + 1;
+      if (matchedPrefixLen === patLen) {
+        matchedPrefixLen = 0;
+        inControlLine = true;
+      }
+      continue;
+    }
+
+    const byte = chunk[i];
+    if (byte === prefixBuf[matchedPrefixLen]) {
+      matchedPrefixLen += 1;
+      i += 1;
+      if (matchedPrefixLen === patLen) {
+        matchedPrefixLen = 0;
+        inControlLine = true;
+      }
+      continue;
+    }
+
+    const prevMatched = matchedPrefixLen;
+    const nextMatched = prefixLps[prevMatched - 1];
+    const spillLen = prevMatched - nextMatched;
+    if (spillLen > 0) {
+      appendData(prefixBuf, 0, spillLen);
+    }
+    matchedPrefixLen = nextMatched;
+  }
+
+  flushStaging();
 }
 
 function flushStderrScanner() {
-  if (lineBuf.byteLength > 0) {
-    emitCompleteLine(false);
+  if (inControlLine) {
+    const payload = controlBuf.toString("utf8").replace(/\\r$/, "");
+    controlBuf = Buffer.alloc(0);
+    inControlLine = false;
+    onControlLine(payload);
+    return;
   }
-  skippingNonMarkerLine = false;
+  if (matchedPrefixLen > 0) {
+    writeLogChunk(prefixBuf.subarray(0, matchedPrefixLen));
+    matchedPrefixLen = 0;
+  }
 }
 
 function finalize(sshExitCode) {

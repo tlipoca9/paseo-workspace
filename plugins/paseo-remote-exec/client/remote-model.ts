@@ -1,4 +1,5 @@
 import {
+  extractDevelRevShortHash,
   extractGoPseudoVersionShortHash,
   type DashboardHostEntry,
   type HostDisplayStatus,
@@ -41,6 +42,7 @@ const TOOLCHAIN_PRIORITY = [
   "go",
   "golangci-lint",
   "kroos",
+  "rossi",
   "task",
   "cargo",
   "rustc",
@@ -66,6 +68,8 @@ export function extractShortVersion(name: string, rawVersion: string): string {
   }
   const pseudoHash = extractGoPseudoVersionShortHash(trimmed);
   if (pseudoHash) return pseudoHash;
+  const develRev = extractDevelRevShortHash(trimmed);
+  if (develRev) return develRev;
   const semver = trimmed.match(/\bv?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)\b/);
   if (semver) return semver[1]!;
   return trimmed.length > 18 ? `${trimmed.slice(0, 17)}…` : trimmed;
@@ -378,11 +382,329 @@ export function shortAgentFallback(agentId: string | null, agentTitle: string | 
   return agentId.length > 10 ? `Agent ${agentId.slice(0, 8)}` : agentId;
 }
 
+// Matches OSC, CSI, and 2-byte ANSI escape sequences common in CLI tool output.
+const ANSI_ESCAPE_RE =
+  /\x1B(?:\][^\x07\x1B]*(?:\x07|\x1B\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+
 export function stripAnsi(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  if (!text) return "";
+  return text.replace(ANSI_ESCAPE_RE, "").replace(/\r\n/g, "\n");
+}
+
+/**
+ * Resolve standalone `\r` terminal progress overwrites line-by-line by keeping the latest
+ * non-empty frame on each line (so `10%\r50%\r100%` displays as `100%`, and `done\r` stays `done`).
+ */
+export function resolveCarriageReturns(text: string): string {
+  if (!text || !text.includes("\r")) return text;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.includes("\r")) continue;
+    const frames = line.split("\r");
+    let resolved = "";
+    for (let j = frames.length - 1; j >= 0; j--) {
+      if (frames[j]!.length > 0) {
+        resolved = frames[j]!;
+        break;
+      }
+    }
+    lines[i] = resolved;
+  }
+  return lines.join("\n");
+}
+
+export function normalizeLogText(raw: string): string {
+  return resolveCarriageReturns(stripAnsi(raw));
+}
+
+export function shouldAllowCommandExpand(command: string): boolean {
+  const trimmed = command.trim();
+  return trimmed.includes("\n") || trimmed.length > 80;
+}
+
+export type PrettyJsonPref = "auto" | "pretty" | "raw";
+export type LogLineTone = "error" | "warn" | null;
+
+export interface PreparedLogLine {
+  num: number;
+  text: string;
+  tone: LogLineTone;
+}
+
+export interface PreparedLogView {
+  isEmpty: boolean;
+  canPrettyJson: boolean;
+  isPrettyJson: boolean;
+  copyText: string;
+  lines: PreparedLogLine[];
+  totalLines: number;
+  matchedLines: number;
+  pattern: RegExp | null;
+  hasFilter: boolean;
+}
+
+const MAX_PRETTY_JSON_INPUT_CHARS = 131_072;
+const MAX_PRETTY_JSON_OUTPUT_CHARS = 327_680;
+const MAX_PRETTY_JSON_LINES = 64;
+const MAX_SEARCH_QUERY_CHARS = 256;
+
+const ERROR_LINE_RE =
+  /^\s*(?:---\s*FAIL:|FAIL(?:\s|$)|panic:|fatal error:|ERROR(?:\s|:|$)|make:\s*\*\*\*|error\[E\d+\]:|Error:)/;
+const JSON_ERROR_LINE_RE = /^\s*"(?:ok":\s*false|kind":\s*"test_failure"|level":\s*"error")/;
+const WARN_LINE_RE = /^\s*(?:WARN(?:ING)?(?:\s|:|$)|level=warning\b)/;
+
+export function classifyLogLineTone(text: string): LogLineTone {
+  if (!text) return null;
+  if (ERROR_LINE_RE.test(text) || JSON_ERROR_LINE_RE.test(text)) return "error";
+  if (WARN_LINE_RE.test(text)) return "warn";
+  return null;
+}
+
+export function createLogSearchPattern(query: string): RegExp | null {
+  const trimmed = query.trim().slice(0, MAX_SEARCH_QUERY_CHARS);
+  if (!trimmed) return null;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(${escaped})`, "iu");
+}
+
+export function splitLogHighlightSegments(
+  text: string,
+  pattern: RegExp | null,
+  maxMarks = 40,
+): Array<{ text: string; match: boolean }> {
+  if (!pattern || !text) return [{ text, match: false }];
+  const re = new RegExp(pattern.source, "giu");
+  const segments: Array<{ text: string; match: boolean }> = [];
+  let lastIndex = 0;
+  let marks = 0;
+  let match: RegExpExecArray | null;
+  while (marks < maxMarks && (match = re.exec(text)) !== null) {
+    if (match[0].length === 0) break;
+    if (match.index > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, match.index), match: false });
+    }
+    segments.push({ text: match[0], match: true });
+    lastIndex = match.index + match[0].length;
+    marks += 1;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), match: false });
+  }
+  return segments.length > 0 ? segments : [{ text, match: false }];
+}
+
+/**
+ * Lossless RFC 8259 JSON pretty-printer: validates via `JSON.parse` then reformats tokens directly
+ * from source text so 64-bit integers (`9007199254740993`), huge exponents (`1e400`), and duplicate
+ * object keys are never silently altered or dropped.
+ */
+function prettyPrintJsonLossless(src: string, maxOutChars: number): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(src);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object") return null;
+
+  const out: string[] = [];
+  let outLen = 0;
+  let depth = 0;
+  let i = 0;
+  const n = src.length;
+
+  const push = (piece: string): boolean => {
+    outLen += piece.length;
+    if (outLen > maxOutChars) return false;
+    out.push(piece);
+    return true;
+  };
+
+  const skipWs = () => {
+    while (i < n) {
+      const c = src.charCodeAt(i);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i += 1;
+      else break;
+    }
+  };
+
+  while (i < n) {
+    skipWs();
+    if (i >= n) break;
+    const ch = src[i]!;
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        const c = src[i]!;
+        if (c === "\\") {
+          i += 2;
+        } else if (c === '"') {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      if (!push(src.slice(start, i))) return null;
+    } else if (ch === "{" || ch === "[") {
+      const closeCh = ch === "{" ? "}" : "]";
+      i += 1;
+      skipWs();
+      if (i < n && src[i] === closeCh) {
+        i += 1;
+        if (!push(ch + closeCh)) return null;
+      } else {
+        depth += 1;
+        if (!push(`${ch}\n${"  ".repeat(depth)}`)) return null;
+      }
+    } else if (ch === "}" || ch === "]") {
+      i += 1;
+      depth = Math.max(0, depth - 1);
+      if (!push(`\n${"  ".repeat(depth)}${ch}`)) return null;
+    } else if (ch === ":") {
+      i += 1;
+      if (!push(": ")) return null;
+    } else if (ch === ",") {
+      i += 1;
+      if (!push(`,\n${"  ".repeat(depth)}`)) return null;
+    } else {
+      const start = i;
+      while (i < n) {
+        const c = src[i]!;
+        if (
+          c === "," ||
+          c === "}" ||
+          c === "]" ||
+          c === ":" ||
+          c === " " ||
+          c === "\t" ||
+          c === "\n" ||
+          c === "\r"
+        ) {
+          break;
+        }
+        i += 1;
+      }
+      if (!push(src.slice(start, i))) return null;
+    }
+  }
+  return out.join("");
+}
+
+export function formatPrettyJsonLines(normalized: string): {
+  canPrettyJson: boolean;
+  formatted: string;
+} {
+  if (!normalized || normalized.length > MAX_PRETTY_JSON_INPUT_CHARS) {
+    return { canPrettyJson: false, formatted: normalized };
+  }
+  const split = normalized.split("\n");
+  if (split.length > 1 && split[split.length - 1] === "") split.pop();
+
+  const outLines: string[] = [];
+  let formattedCount = 0;
+  let outChars = 0;
+
+  for (const line of split) {
+    const trimmed = line.trim();
+    const looksJson =
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]")));
+    if (looksJson && formattedCount < MAX_PRETTY_JSON_LINES) {
+      const remainingBudget = MAX_PRETTY_JSON_OUTPUT_CHARS - outChars - 1;
+      if (remainingBudget > 0) {
+        const pretty = prettyPrintJsonLossless(trimmed, remainingBudget);
+        if (pretty !== null && pretty !== trimmed) {
+          outChars += pretty.length + 1;
+          formattedCount += 1;
+          for (const pl of pretty.split("\n")) outLines.push(pl);
+          continue;
+        }
+      }
+    }
+    outChars += line.length + 1;
+    if (outChars > MAX_PRETTY_JSON_OUTPUT_CHARS) {
+      return { canPrettyJson: false, formatted: normalized };
+    }
+    outLines.push(line);
+  }
+
+  if (formattedCount === 0) {
+    return { canPrettyJson: false, formatted: normalized };
+  }
+
+  // Trim blank padding lines around formatted JSON documents (including legacy pre-marker newlines).
+  let start = 0;
+  while (start < outLines.length && outLines[start]!.trim() === "") start += 1;
+  let end = outLines.length;
+  while (end > start && outLines[end - 1]!.trim() === "") end -= 1;
+
+  return {
+    canPrettyJson: true,
+    formatted: outLines.slice(start, end).join("\n"),
+  };
+}
+
+export function prepareLogView(input: {
+  raw: string;
+  offset: number;
+  truncated?: boolean;
+  query: string;
+  prettyJsonPref: PrettyJsonPref;
+}): PreparedLogView {
+  const normalized = normalizeLogText(input.raw);
+  const pattern = createLogSearchPattern(input.query);
+  const hasFilter = pattern !== null;
+
+  if (
+    normalized.length === 0 ||
+    (input.offset === 0 && !input.truncated && normalized.trim().length === 0)
+  ) {
+    return {
+      isEmpty: true,
+      canPrettyJson: false,
+      isPrettyJson: false,
+      copyText: "",
+      lines: [],
+      totalLines: 0,
+      matchedLines: 0,
+      pattern,
+      hasFilter,
+    };
+  }
+
+  const pretty = formatPrettyJsonLines(normalized);
+  const isPrettyJson = pretty.canPrettyJson && input.prettyJsonPref !== "raw";
+  const displayText = isPrettyJson ? pretty.formatted : normalized;
+
+  const split = displayText.split("\n");
+  if (split.length > 1 && split[split.length - 1] === "") split.pop();
+
+  const lines: PreparedLogLine[] = [];
+  for (let i = 0; i < split.length; i++) {
+    const text = split[i]!;
+    if (pattern && !pattern.test(text)) continue;
+    lines.push({
+      num: i + 1,
+      text,
+      tone: classifyLogLineTone(text),
+    });
+  }
+
+  return {
+    isEmpty: false,
+    canPrettyJson: pretty.canPrettyJson,
+    isPrettyJson,
+    copyText: displayText,
+    lines,
+    totalLines: split.length,
+    matchedLines: lines.length,
+    pattern,
+    hasFilter,
+  };
 }
 
 export interface AgentComposerPillJobItem {
@@ -482,7 +804,7 @@ export function filterLogLines(raw: string, query: string): {
   totalLines: number;
   hasFilter: boolean;
 } {
-  const clean = stripAnsi(raw);
+  const clean = normalizeLogText(raw);
   if (!clean) return { lines: [], totalLines: 0, hasFilter: Boolean(query.trim()) };
   const split = clean.split("\n");
   if (split.length > 1 && split[split.length - 1] === "") split.pop();

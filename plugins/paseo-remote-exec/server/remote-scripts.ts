@@ -10,6 +10,7 @@ export const BUILTIN_TOOLCHAIN_PROBES: readonly BuiltinToolchainProbe[] = [
   { name: "go", command: "go", args: ["version"] },
   { name: "golangci-lint", command: "golangci-lint", args: ["--version"] },
   { name: "kroos", command: "kroos", args: ["version"] },
+  { name: "rossi", command: "rossi", args: ["version"] },
   { name: "task", command: "task", args: ["--version"] },
   { name: "git", command: "git", args: ["--version"] },
   { name: "node", command: "node", args: ["--version"] },
@@ -46,18 +47,39 @@ export function mergeToolchainSpecs(
 }
 
 const MAX_MARKER_LINE_BYTES = 4096;
+const SCANNER_BATCH_FLUSH_BYTES = 65_536;
+
+function buildKmpTable(pattern: Buffer): Int32Array {
+  const lps = new Int32Array(pattern.byteLength);
+  let len = 0;
+  for (let i = 1; i < pattern.byteLength; i++) {
+    while (len > 0 && pattern[i] !== pattern[len]) {
+      len = lps[len - 1]!;
+    }
+    if (pattern[i] === pattern[len]) {
+      len += 1;
+      lps[i] = len;
+    }
+  }
+  return lps;
+}
 
 /**
- * O(1)-memory stderr scanner that strips exact `${marker} <payload>` control lines while
- * streaming non-marker bytes (including long `\r` progress bars without newlines) straight through.
+ * O(1)-memory KMP stderr scanner that strips exact `${marker} <payload>\n` control frames
+ * anywhere in the stream (column 0 or immediately following partial-line user stderr) while
+ * streaming non-marker bytes in coalesced bounded chunks (never 1-byte-at-a-time on repeated
+ * prefix bytes such as `____...`).
  */
 export class MarkerLineScanner {
   private readonly prefixBuf: Buffer;
+  private readonly lps: Int32Array;
+  private readonly firstByte: number;
   private readonly onControlLine: (payload: string) => void;
   private readonly onData: (chunk: Buffer) => void;
 
-  private lineBuf: Buffer = Buffer.alloc(0);
-  private skippingNonMarkerLine = false;
+  private matched = 0;
+  private inControlLine = false;
+  private controlBuf: Buffer = Buffer.alloc(0);
 
   constructor(
     marker: string,
@@ -67,75 +89,149 @@ export class MarkerLineScanner {
     },
   ) {
     this.prefixBuf = Buffer.from(`${marker} `, "utf8");
+    this.lps = buildKmpTable(this.prefixBuf);
+    this.firstByte = this.prefixBuf[0]!;
     this.onControlLine = callbacks.onControlLine;
     this.onData = callbacks.onData;
   }
 
   push(chunk: Buffer): void {
-    let offset = 0;
-    while (offset < chunk.byteLength) {
-      const nlIdx = chunk.indexOf(0x0a, offset);
-      if (this.skippingNonMarkerLine) {
-        if (nlIdx === -1) {
-          this.onData(chunk.subarray(offset));
-          return;
-        }
-        this.onData(chunk.subarray(offset, nlIdx + 1));
-        offset = nlIdx + 1;
-        this.skippingNonMarkerLine = false;
-        continue;
-      }
+    const len = chunk.byteLength;
+    if (len === 0) return;
+    const patLen = this.prefixBuf.byteLength;
 
-      const end = nlIdx === -1 ? chunk.byteLength : nlIdx;
-      const piece = chunk.subarray(offset, end);
-      this.lineBuf =
-        this.lineBuf.byteLength === 0 ? Buffer.from(piece) : Buffer.concat([this.lineBuf, piece]);
-
-      if (nlIdx !== -1) {
-        this.emitCompleteLine(true);
-        offset = nlIdx + 1;
-        continue;
-      }
-
-      if (!this.canStillMatchPrefix(this.lineBuf) || this.lineBuf.byteLength > MAX_MARKER_LINE_BYTES) {
-        this.onData(this.lineBuf);
-        this.lineBuf = Buffer.alloc(0);
-        this.skippingNonMarkerLine = true;
-      }
+    // Zero-copy fast path when not in a control line or partial match and no marker lead byte exists.
+    if (!this.inControlLine && this.matched === 0 && chunk.indexOf(this.firstByte) === -1) {
+      this.onData(chunk);
       return;
     }
+
+    let staging: Buffer | null = null;
+    let stagingLen = 0;
+
+    const flushStaging = () => {
+      if (staging && stagingLen > 0) {
+        this.onData(stagingLen === staging.byteLength ? staging : staging.subarray(0, stagingLen));
+        staging = null;
+        stagingLen = 0;
+      }
+    };
+
+    const appendData = (src: Buffer, start: number, end: number) => {
+      let pos = start;
+      while (pos < end) {
+        const n = end - pos;
+        if (stagingLen === 0 && n >= SCANNER_BATCH_FLUSH_BYTES) {
+          this.onData(pos === 0 && end === src.byteLength ? src : src.subarray(pos, end));
+          return;
+        }
+        if (!staging) {
+          staging = Buffer.allocUnsafe(
+            Math.min(SCANNER_BATCH_FLUSH_BYTES, Math.max(4096, len + patLen)),
+          );
+        }
+        const space = staging.byteLength - stagingLen;
+        const take = n <= space ? n : space;
+        if (take === 1) {
+          staging[stagingLen] = src[pos]!;
+        } else {
+          src.copy(staging, stagingLen, pos, pos + take);
+        }
+        stagingLen += take;
+        pos += take;
+        if (stagingLen === staging.byteLength) {
+          flushStaging();
+        }
+      }
+    };
+
+    let i = 0;
+    while (i < len) {
+      if (this.inControlLine) {
+        const nlIdx = chunk.indexOf(0x0a, i);
+        const end = nlIdx === -1 ? len : nlIdx;
+        const piece = chunk.subarray(i, end);
+        if (this.controlBuf.byteLength + piece.byteLength > MAX_MARKER_LINE_BYTES) {
+          appendData(this.prefixBuf, 0, patLen);
+          if (this.controlBuf.byteLength > 0) {
+            appendData(this.controlBuf, 0, this.controlBuf.byteLength);
+          }
+          this.controlBuf = Buffer.alloc(0);
+          this.inControlLine = false;
+          continue;
+        }
+        if (piece.byteLength > 0) {
+          this.controlBuf =
+            this.controlBuf.byteLength === 0
+              ? Buffer.from(piece)
+              : Buffer.concat([this.controlBuf, piece]);
+        }
+        if (nlIdx !== -1) {
+          flushStaging();
+          const payload = this.controlBuf.toString("utf8").replace(/\r$/, "");
+          this.controlBuf = Buffer.alloc(0);
+          this.inControlLine = false;
+          this.onControlLine(payload);
+          i = nlIdx + 1;
+          continue;
+        }
+        flushStaging();
+        return;
+      }
+
+      if (this.matched === 0) {
+        const hit = chunk.indexOf(this.firstByte, i);
+        if (hit === -1) {
+          appendData(chunk, i, len);
+          flushStaging();
+          return;
+        }
+        if (hit > i) {
+          appendData(chunk, i, hit);
+        }
+        this.matched = 1;
+        i = hit + 1;
+        if (this.matched === patLen) {
+          this.matched = 0;
+          this.inControlLine = true;
+        }
+        continue;
+      }
+
+      const byte = chunk[i]!;
+      if (byte === this.prefixBuf[this.matched]) {
+        this.matched += 1;
+        i += 1;
+        if (this.matched === patLen) {
+          this.matched = 0;
+          this.inControlLine = true;
+        }
+        continue;
+      }
+
+      const prevMatched = this.matched;
+      const nextMatched = this.lps[prevMatched - 1]!;
+      const spillLen = prevMatched - nextMatched;
+      if (spillLen > 0) {
+        appendData(this.prefixBuf, 0, spillLen);
+      }
+      this.matched = nextMatched;
+    }
+
+    flushStaging();
   }
 
   flush(): void {
-    if (this.lineBuf.byteLength > 0) {
-      this.emitCompleteLine(false);
-    }
-    this.skippingNonMarkerLine = false;
-  }
-
-  private canStillMatchPrefix(buf: Buffer): boolean {
-    const cmpLen = Math.min(buf.byteLength, this.prefixBuf.byteLength);
-    for (let i = 0; i < cmpLen; i++) {
-      if (buf[i] !== this.prefixBuf[i]) return false;
-    }
-    return true;
-  }
-
-  private emitCompleteLine(hadNewline: boolean): void {
-    const buf = this.lineBuf;
-    this.lineBuf = Buffer.alloc(0);
-    if (
-      buf.byteLength >= this.prefixBuf.byteLength &&
-      buf.subarray(0, this.prefixBuf.byteLength).equals(this.prefixBuf)
-    ) {
-      const payload = buf.subarray(this.prefixBuf.byteLength).toString("utf8").replace(/\r$/, "");
+    if (this.inControlLine) {
+      const payload = this.controlBuf.toString("utf8").replace(/\r$/, "");
+      this.controlBuf = Buffer.alloc(0);
+      this.inControlLine = false;
       this.onControlLine(payload);
       return;
     }
-    if (hadNewline) {
-      this.onData(Buffer.concat([buf, Buffer.from([0x0a])]));
-    } else if (buf.byteLength > 0) {
-      this.onData(buf);
+    if (this.matched > 0) {
+      this.onData(this.prefixBuf.subarray(0, this.matched));
+      this.matched = 0;
     }
   }
 }
@@ -773,7 +869,7 @@ export const REMOTE_PROBE_SCRIPT = [
   '_paseo_re_augment_path "$_PASEO_RE_D"',
   '',
   '_emit() {',
-  '  printf \'\\n%s %s\\n\' "$_PASEO_RE_MARKER" "$1" >&2',
+  '  printf \'%s %s\\n\' "$_PASEO_RE_MARKER" "$1" >&2',
   '}',
   '',
   '_host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf \'unknown\')',
@@ -862,49 +958,102 @@ export const REMOTE_PROBE_SCRIPT = [
   '  _emit "DISK_FREE=$_disk_free"',
   'fi',
   '',
+  'cat <<\'__PASEO_RE_PROBE_ONE_EOF__\' > "$_PASEO_RE_D/probe_one.sh"',
+  '#!/bin/sh',
+  'set -u',
+  '_PASEO_RE_D="$1"',
+  '_idx="$2"',
+  '. "$_PASEO_RE_D/lib.sh"',
+  '_paseo_re_augment_path "$_PASEO_RE_D"',
+  '_name=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_name")',
+  '_cmd=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_cmd")',
+  '_argc=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_argc")',
+  '[ -n "$_argc" ] || _argc=0',
+  '_resolved=$(command -v "$_cmd" 2>/dev/null || true)',
+  '[ -n "$_resolved" ] || exit 0',
+  'printf \'%s\\n\' "$_resolved" > "$_PASEO_RE_D/tc_path_${_idx}"',
+  '',
+  '_out_file="$_PASEO_RE_D/tc_raw_${_idx}"',
+  'set --',
+  '_ai=0',
+  'while [ "$_ai" -lt "$_argc" ]; do',
+  '  _af="$_PASEO_RE_D/tc_${_idx}_arg_${_ai}"',
+  '  if [ -f "$_af" ]; then',
+  '    _av=$(cat "$_af"; printf x)',
+  '    _av=${_av%x}',
+  '    set -- "$@" "$_av"',
+  '  fi',
+  '  _ai=$((_ai + 1))',
+  'done',
+  '',
+  '_rc=0',
+  '"$_resolved" "$@" </dev/null >"$_out_file" 2>&1 || _rc=$?',
+  '_ver=$(LC_ALL=C awk \'NF { print; exit }\' "$_out_file" 2>/dev/null | tr \'\\t\\r\\n\' \'   \' | cut -c1-160 || true)',
+  'printf \'%s\\t%s\\t%s\\n\' "$_name" "$_resolved" "$_ver" > "$_PASEO_RE_D/tc_res_${_idx}"',
+  '',
+  '_need_go_mod=0',
+  'if [ "$_rc" -ne 0 ]; then',
+  '  _need_go_mod=1',
+  'else',
+  '  case "$_ver" in \'\'|Usage:*|usage:*) _need_go_mod=1 ;; esac',
+  'fi',
+  'if [ "$_need_go_mod" = "1" ] && [ "$_name" != "go" ]; then',
+  '  _go_bin=$(command -v go 2>/dev/null || true)',
+  '  if [ -n "$_go_bin" ]; then',
+  '    _mod_file="$_PASEO_RE_D/tc_mod_${_idx}"',
+  '    if "$_go_bin" version -m "$_resolved" </dev/null >"$_mod_file" 2>&1; then',
+  '      _mod_ver=$(LC_ALL=C awk \'',
+  '        $1 == "mod" && $3 != "" { mod = $2; ver = $3 }',
+  '        $1 == "build" && $2 ~ /^vcs\\.revision=/ { rev = substr($2, 14, 7) }',
+  '        END { if (mod != "") { if (ver == "(devel)" && rev != "") print mod, "rev-" rev; else print mod, ver } }',
+  '      \' "$_mod_file" 2>/dev/null | tr \'\\t\\r\\n\' \'   \' | cut -c1-160 || true)',
+  '      if [ -n "$_mod_ver" ]; then',
+  '        printf \'%s\\t%s\\t%s\\n\' "$_name" "$_resolved" "$_mod_ver" > "$_PASEO_RE_D/tc_res_${_idx}.tmp"',
+  '        mv -f "$_PASEO_RE_D/tc_res_${_idx}.tmp" "$_PASEO_RE_D/tc_res_${_idx}"',
+  '      fi',
+  '    fi',
+  '  fi',
+  'fi',
+  '__PASEO_RE_PROBE_ONE_EOF__',
+  'chmod 700 "$_PASEO_RE_D/probe_one.sh" 2>/dev/null || true',
+  '',
   '_probe_one() {',
   '  _idx="$1"',
-  '  _name=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_name")',
-  '  _cmd=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_cmd")',
-  '  _argc=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_argc")',
-  '  [ -n "$_argc" ] || _argc=0',
-  '  _resolved=$(command -v "$_cmd" 2>/dev/null || true)',
-  '  [ -n "$_resolved" ] || return 0',
-  '',
-  '  _out_file="$_PASEO_RE_D/tc_raw_${_idx}"',
-  '  set --',
-  '  _ai=0',
-  '  while [ "$_ai" -lt "$_argc" ]; do',
-  '    _af="$_PASEO_RE_D/tc_${_idx}_arg_${_ai}"',
-  '    if [ -f "$_af" ]; then',
-  '      _av=$(cat "$_af"; printf x)',
-  '      _av=${_av%x}',
-  '      set -- "$@" "$_av"',
-  '    fi',
-  '    _ai=$((_ai + 1))',
-  '  done',
-  '',
-  '  if command -v timeout >/dev/null 2>&1; then',
-  '    timeout 4 "$_resolved" "$@" </dev/null >"$_out_file" 2>&1 || true',
+  '  if command -v setsid >/dev/null 2>&1; then',
+  '    setsid /bin/sh "$_PASEO_RE_D/probe_one.sh" "$_PASEO_RE_D" "$_idx" </dev/null >/dev/null 2>&1 &',
+  '  elif command -v perl >/dev/null 2>&1; then',
+  '    perl -MPOSIX=setsid -e \'setsid(); exec @ARGV or exit 127\' -- /bin/sh "$_PASEO_RE_D/probe_one.sh" "$_PASEO_RE_D" "$_idx" </dev/null >/dev/null 2>&1 &',
+  '  elif command -v python3 >/dev/null 2>&1; then',
+  '    python3 -c \'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])\' /bin/sh "$_PASEO_RE_D/probe_one.sh" "$_PASEO_RE_D" "$_idx" </dev/null >/dev/null 2>&1 &',
   '  else',
-  '    "$_resolved" "$@" </dev/null >"$_out_file" 2>&1 &',
-  '    _tp=$!',
-  '    (',
-  '      _sp=""',
-  '      trap \'[ -n "$_sp" ] && kill "$_sp" 2>/dev/null; exit 0\' TERM INT',
-  '      sleep 4 &',
-  '      _sp=$!',
-  '      wait "$_sp" 2>/dev/null || true',
-  '      kill -KILL "$_tp" 2>/dev/null || true',
-  '    ) </dev/null >/dev/null 2>&1 &',
-  '    _kp=$!',
-  '    wait "$_tp" 2>/dev/null || true',
-  '    kill "$_kp" 2>/dev/null || true',
-  '    wait "$_kp" 2>/dev/null || true',
+  '    _name=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_name")',
+  '    _cmd=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_cmd")',
+  '    _resolved=$(command -v "$_cmd" 2>/dev/null || true)',
+  '    if [ -n "$_resolved" ]; then',
+  '      printf \'%s\\t%s\\t\\n\' "$_name" "$_resolved" > "$_PASEO_RE_D/tc_res_${_idx}"',
+  '    fi',
+  '    return 0',
   '  fi',
-  '',
-  '  _ver=$(awk \'NF { print; exit }\' "$_out_file" 2>/dev/null | tr \'\\t\\r\\n\' \'   \' | cut -c1-160 || true)',
-  '  printf \'%s\\t%s\\t%s\\n\' "$_name" "$_resolved" "$_ver" > "$_PASEO_RE_D/tc_res_${_idx}"',
+  '  _tp=$!',
+  '  (',
+  '    _sp=""',
+  '    trap \'[ -n "$_sp" ] && kill "$_sp" 2>/dev/null; exit 0\' TERM INT',
+  '    sleep 4 &',
+  '    _sp=$!',
+  '    wait "$_sp" 2>/dev/null || true',
+  '    kill -KILL "-$_tp" "$_tp" 2>/dev/null || kill -KILL "$_tp" 2>/dev/null || true',
+  '  ) </dev/null >/dev/null 2>&1 &',
+  '  _kp=$!',
+  '  wait "$_tp" 2>/dev/null || true',
+  '  kill "$_kp" 2>/dev/null || true',
+  '  wait "$_kp" 2>/dev/null || true',
+  '  kill -KILL "-$_tp" 2>/dev/null || true',
+  '  if [ ! -f "$_PASEO_RE_D/tc_res_${_idx}" ] && [ -f "$_PASEO_RE_D/tc_path_${_idx}" ]; then',
+  '    _name=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_${_idx}_name")',
+  '    _resolved=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_path_${_idx}")',
+  '    _ver=$(LC_ALL=C awk \'NF { print; exit }\' "$_PASEO_RE_D/tc_raw_${_idx}" 2>/dev/null | tr \'\\t\\r\\n\' \'   \' | cut -c1-160 || true)',
+  '    printf \'%s\\t%s\\t%s\\n\' "$_name" "$_resolved" "$_ver" > "$_PASEO_RE_D/tc_res_${_idx}"',
+  '  fi',
   '}',
   '',
   '_tc_cnt=$(_paseo_re_read_trim "$_PASEO_RE_D/tc_count")',
@@ -1304,7 +1453,7 @@ export const REMOTE_EXEC_SCRIPT = [
   '[ -n "$_PASEO_RE_TIMEOUT_SEC" ] || _PASEO_RE_TIMEOUT_SEC=600',
   '',
   '_paseo_re_emit() {',
-  '  printf \'\\n%s %s\\n\' "$_PASEO_RE_MARKER" "$1" >&2',
+  '  printf \'%s %s\\n\' "$_PASEO_RE_MARKER" "$1" >&2',
   '}',
   '',
   '_paseo_re_b64() {',
@@ -1666,7 +1815,7 @@ export const REMOTE_KILL_SCRIPT = [
   '[ -n "$_TERM_TICKS" ] || _TERM_TICKS=30',
   '[ -n "$_KILL_TICKS" ] || _KILL_TICKS=20',
   '',
-  '_emit() { printf \'\\n%s %s\\n\' "$_MARKER" "$1" >&2; }',
+  '_emit() { printf \'%s %s\\n\' "$_MARKER" "$1" >&2; }',
   '',
   '_JID_HEX=""',
   'case "$_JOB_ID" in',
@@ -1942,6 +2091,6 @@ export const REMOTE_PRUNE_SCRIPT = [
   '\' "$_LOCK" "$_PASEO_RE_D/do_prune.sh" "$_ROOT" "$_MAX_REPOS" "$_MAX_CACHE_BYTES" || true',
   'fi',
   '',
-  'printf \'\\n%s PRUNE=done\\n\' "$_MARKER" >&2',
+  'printf \'%s PRUNE=done\\n\' "$_MARKER" >&2',
   'exit 0',
 ].join("\n") + "\n";

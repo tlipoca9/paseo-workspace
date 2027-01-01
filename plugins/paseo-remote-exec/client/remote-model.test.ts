@@ -8,20 +8,28 @@ import {
   MIN_SPLIT_RATIO,
   clampJobsPaneHeight,
   clampSplitRatio,
+  classifyLogLineTone,
   collectAgentComposerPills,
   computeCpuUsedPct,
   computeJobDurationMs,
   computeMemoryUsedPct,
   computeSplitRatioFromDelta,
+  createLogSearchPattern,
   extractShortVersion,
   filterHosts,
   filterJobs,
   filterLogLines,
   formatCommandPreview,
   formatJobNameTag,
+  formatPrettyJsonLines,
   formatToolchainChips,
   getSidebarBadge,
+  normalizeLogText,
+  prepareLogView,
+  resolveCarriageReturns,
+  shouldAllowCommandExpand,
   sortToolchains,
+  splitLogHighlightSegments,
   summarizeFleet,
 } from "./remote-model.ts";
 
@@ -264,6 +272,16 @@ test("filterJobs, formatCommandPreview, computeJobDurationMs, and filterLogLines
     "6ab06d9",
   );
   assert.equal(extractShortVersion("task", "Task version: v3.45.5 (h1:abc)"), "3.45.5");
+  assert.equal(extractShortVersion("rossi", "git.woa.com/finofliu/rossi v0.8.1"), "0.8.1");
+  assert.equal(extractShortVersion("rossi", "git.woa.com/finofliu/rossi rev-beeffac"), "beeffac");
+  assert.deepEqual(
+    sortToolchains([
+      { name: "git", path: "/usr/bin/git", version: "2.41.0" },
+      { name: "rossi", path: "/root/go/bin/rossi", version: "git.woa.com/finofliu/rossi v0.8.1" },
+      { name: "kroos", path: "/root/go/bin/kroos", version: "v0.0.0-20261216194951-6ab06d9d4b0d" },
+    ]).map((t) => t.name),
+    ["kroos", "rossi", "git"],
+  );
 
   assert.equal(clampSplitRatio(Number.NaN), DEFAULT_JOBS_PANE_RATIO);
   assert.equal(clampSplitRatio(0.05), MIN_SPLIT_RATIO);
@@ -343,4 +361,130 @@ test("collectAgentComposerPills groups active jobs per agent/workspace and disti
   assert.ok(silentPill);
   assert.equal(silentPill.label, "远端任务运行中 · any67");
   assert.equal(silentPill.waitingNotifyCount, 0);
+});
+
+test("prepareLogView normalizes ANSI/CR, suppresses phantom blank logs, pretty-prints kroos JSON, and highlights matches", () => {
+  // 1. ANSI + \r progress overwrite handling
+  assert.equal(resolveCarriageReturns("downloading 10%\rdownloading 50%\rdownloading 100%"), "downloading 100%");
+  assert.equal(resolveCarriageReturns("done\r\nnext\r"), "done\nnext");
+  assert.equal(
+    normalizeLogText("\x1b]0;title\x07\x1b[32m10%\x1b[0m\r\x1b[32m100%\x1b[0m\n"),
+    "100%\n",
+  );
+
+  // 2. Phantom leading newlines (legacy 3 B `\n\n\n` output) treated as empty at offset 0 when NOT truncated
+  const blankView = prepareLogView({
+    raw: "\n\n\n",
+    offset: 0,
+    truncated: false,
+    query: "",
+    prettyJsonPref: "auto",
+  });
+  assert.equal(blankView.isEmpty, true);
+  assert.equal(blankView.lines.length, 0);
+  assert.equal(blankView.copyText, "");
+
+  // Whitespace-only HEAD window on a TRUNCATED log must NOT be treated as empty (preserves truncation banner)
+  const blankTruncatedHead = prepareLogView({
+    raw: " ".repeat(1024),
+    offset: 0,
+    truncated: true,
+    query: "",
+    prettyJsonPref: "auto",
+  });
+  assert.equal(blankTruncatedHead.isEmpty, false);
+  assert.equal(blankTruncatedHead.totalLines, 1);
+
+  // Empty raw at non-zero offset is also safely empty
+  const emptyMidView = prepareLogView({
+    raw: "",
+    offset: 4096,
+    query: "",
+    prettyJsonPref: "auto",
+  });
+  assert.equal(emptyMidView.isEmpty, true);
+  assert.equal(emptyMidView.lines.length, 0);
+
+  // 3. Real kroos --format agent single-line JSON + trailing make failure line
+  const kroosRaw =
+    '\n\n\n{"command":"test","exit_code":1,"ok":false,"summary":"1 failed","diagnostics":[{"kind":"test_failure","test":"TestVirtualIP"}]}\nmake: *** [Makefile:475: test] Error 1\n\n';
+  const prettyView = prepareLogView({
+    raw: kroosRaw,
+    offset: 0,
+    query: "",
+    prettyJsonPref: "auto",
+  });
+  assert.equal(prettyView.isEmpty, false);
+  assert.equal(prettyView.canPrettyJson, true);
+  assert.equal(prettyView.isPrettyJson, true);
+  assert.equal(prettyView.lines[0]?.text, "{");
+  assert.equal(prettyView.lines[prettyView.lines.length - 1]?.text, "make: *** [Makefile:475: test] Error 1");
+  assert.equal(prettyView.lines[prettyView.lines.length - 1]?.tone, "error");
+  assert.ok(prettyView.lines.some((l) => l.text.includes('"ok": false') && l.tone === "error"));
+
+  // Switching to raw disables formatting without losing ability to toggle back
+  const rawView = prepareLogView({
+    raw: kroosRaw,
+    offset: 0,
+    query: "",
+    prettyJsonPref: "raw",
+  });
+  assert.equal(rawView.canPrettyJson, true);
+  assert.equal(rawView.isPrettyJson, false);
+  assert.ok(rawView.lines.some((l) => l.text.startsWith('{"command":"test"')));
+
+  // Filtering on pretty-printed JSON isolates only matching fields with highlight segments
+  const filteredPretty = prepareLogView({
+    raw: kroosRaw,
+    offset: 0,
+    query: "virtualip",
+    prettyJsonPref: "auto",
+  });
+  assert.equal(filteredPretty.hasFilter, true);
+  assert.equal(filteredPretty.matchedLines, 1);
+  assert.ok(filteredPretty.lines[0]?.text.includes("TestVirtualIP"));
+  const segs = splitLogHighlightSegments(filteredPretty.lines[0]!.text, filteredPretty.pattern);
+  assert.deepEqual(
+    segs.filter((s) => s.match).map((s) => s.text),
+    ["VirtualIP"],
+  );
+
+  // Lossless JSON pretty-printing preserves 64-bit integers, huge exponents, duplicate keys, and compact empty containers
+  const lossless = formatPrettyJsonLines(
+    '{"id":9007199254740993,"huge":1e400,"dup":1,"dup":2,"empty":{},"arr":[]}',
+  );
+  assert.equal(lossless.canPrettyJson, true);
+  assert.ok(lossless.formatted.includes('"id": 9007199254740993'));
+  assert.ok(lossless.formatted.includes('"huge": 1e400'));
+  assert.ok(lossless.formatted.includes('"dup": 1,'));
+  assert.ok(lossless.formatted.includes('"dup": 2,'));
+  assert.ok(lossless.formatted.includes('"empty": {},'));
+  assert.ok(lossless.formatted.includes('"arr": []'));
+
+  // Deeply nested pathological JSON stays bounded within output char cap
+  const deepJson = `${"[".repeat(1200)}1${"]".repeat(1200)}`;
+  assert.equal(formatPrettyJsonLines(deepJson).canPrettyJson, false);
+
+  // Oversized >128KB compact JSON safely bypasses pretty formatting
+  const hugeJson = `{"pad":"${"x".repeat(140_000)}"}`;
+  assert.equal(formatPrettyJsonLines(hugeJson).canPrettyJson, false);
+
+  // Search highlight caps marks per line and escapes regex metacharacters
+  const pat = createLogSearchPattern("a.b[0]");
+  const escapedSegs = splitLogHighlightSegments("x aXb0 y a.b[0] z", pat);
+  assert.deepEqual(
+    escapedSegs.filter((s) => s.match).map((s) => s.text),
+    ["a.b[0]"],
+  );
+  const capped = splitLogHighlightSegments("a".repeat(100), createLogSearchPattern("a"), 5);
+  assert.equal(capped.filter((s) => s.match).length, 5);
+  assert.equal(capped.map((s) => s.text).join(""), "a".repeat(100));
+
+  // Line severity classification & command expand threshold
+  assert.equal(classifyLogLineTone("--- FAIL: TestFoo (0.01s)"), "error");
+  assert.equal(classifyLogLineTone("level=warning msg=\"skip\""), "warn");
+  assert.equal(classifyLogLineTone("ok  \tpkg/foo\t0.02s"), null);
+  assert.equal(shouldAllowCommandExpand("make lint"), false);
+  assert.equal(shouldAllowCommandExpand("set -e\nmake lint"), true);
+  assert.equal(shouldAllowCommandExpand(`kroos test ${"./pkg/".repeat(20)}`), true);
 });

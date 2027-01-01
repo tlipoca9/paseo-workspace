@@ -222,6 +222,15 @@ export function extractGoPseudoVersionShortHash(rawVersion: string): string | nu
   return m?.[1] ? m[1].slice(0, 7) : null;
 }
 
+/**
+ * Extract the 7-char short commit hash from a `go version -m` `(devel)` fallback
+ * marker (`<module> rev-<hex>`), or null when not present.
+ */
+export function extractDevelRevShortHash(rawVersion: string): string | null {
+  const m = /\brev-([0-9a-f]{7,12})\b/.exec(rawVersion);
+  return m?.[1] ? m[1].slice(0, 7) : null;
+}
+
 // ---------- Zod Schemas ----------
 
 export const safeEnvKeySchema = z.string().refine(isSafeEnvKey, {

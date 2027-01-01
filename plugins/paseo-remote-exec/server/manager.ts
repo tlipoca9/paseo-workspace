@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   PluginServerPaseoApi,
   PluginSettings,
@@ -446,17 +447,47 @@ function truncateUtf8BytesFromEnd(text: string, maxBytes: number): string {
 }
 
 /**
- * Decode a tail slice starting at `readOffset > 0` without turning a split leading multi-byte
- * UTF-8 sequence into 3-byte U+FFFD replacement characters.
+ * Decode a log byte slice cleanly on UTF-8 codepoint boundaries at both ends so partial reads
+ * (`readOffset > 0` or `hasMoreAfter`) never emit U+FFFD replacement characters for split CJK/emoji.
  */
-function decodeTailUtf8Slice(buf: Buffer, readOffset: number): string {
+function decodeLogUtf8Slice(
+  buf: Buffer,
+  readOffset: number,
+  hasMoreAfter: boolean,
+): { text: string; leadTrimBytes: number; tailTrimBytes: number } {
   let start = 0;
   if (readOffset > 0) {
     while (start < buf.byteLength && start < 3 && (buf[start]! & 0xc0) === 0x80) {
       start += 1;
     }
   }
-  return buf.subarray(start).toString("utf8");
+  let end = buf.byteLength;
+  if (hasMoreAfter && end > start) {
+    // Walk back past at most 3 trailing continuation bytes (10xxxxxx) to inspect the lead byte.
+    let leadIdx = end - 1;
+    let contCount = 0;
+    while (leadIdx > start && contCount < 3 && (buf[leadIdx]! & 0xc0) === 0x80) {
+      leadIdx -= 1;
+      contCount += 1;
+    }
+    const lead = buf[leadIdx]!;
+    let expectedLen = 1;
+    if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+    if (expectedLen > 1 && end - leadIdx < expectedLen) {
+      end = leadIdx;
+    }
+  }
+  return {
+    text: end > start ? buf.subarray(start, end).toString("utf8") : "",
+    leadTrimBytes: start,
+    tailTrimBytes: buf.byteLength - end,
+  };
+}
+
+function decodeTailUtf8Slice(buf: Buffer, readOffset: number): string {
+  return decodeLogUtf8Slice(buf, readOffset, false).text;
 }
 
 function escapeXmlAttr(value: string): string {
@@ -1313,10 +1344,12 @@ export class RemoteExecManager {
     const isTruncated = job.logTruncated || tailTruncated || job.logBytes > tailBytes;
     if (isTruncated) {
       lines.push(
-        `Truncated (${formatBytesCompact(job.logBytes)} total). Inspect with remote_job({ action: "logs", jobId: "${job.jobId}", tail: true }).`,
+        `Truncated (${formatBytesCompact(job.logBytes)} total). Local log: ${this.jobLogPath(job.jobId)} — inspect with remote_job({ action: "logs", jobId: "${job.jobId}", pattern: "..." }) or tail: true.`,
       );
     } else if (job.logBytes > 0) {
-      lines.push(`Inspect full logs with remote_job({ action: "logs", jobId: "${job.jobId}", tail: true }).`);
+      lines.push(
+        `Local log: ${this.jobLogPath(job.jobId)} — inspect with remote_job({ action: "logs", jobId: "${job.jobId}", tail: true }).`,
+      );
     }
     lines.push("</remote-job-notification>");
     return lines.join("\n");
@@ -3419,6 +3452,104 @@ export class RemoteExecManager {
     }
   }
 
+  getJobLogFilePath(canonicalJobId: string): string {
+    return this.jobLogPath(canonicalJobId);
+  }
+
+  async waitForJobs(input: {
+    jobIds: readonly string[];
+    waitMs: number;
+    waitMode?: "any" | "all";
+    signal?: AbortSignal;
+  }): Promise<
+    | {
+        ok: true;
+        jobs: RemoteJobSnapshot[];
+        settledCount: number;
+        pendingCount: number;
+        timedOut: boolean;
+      }
+    | { ok: false; code: ManagerErrorCode; message: string }
+  > {
+    await this.startupPromise;
+    const rawIds = input.jobIds.map((s) => s.trim()).filter(Boolean);
+    if (rawIds.length === 0) {
+      return { ok: false, code: "invalid_input", message: "wait requires at least one jobId" };
+    }
+
+    const canonicalIds: string[] = [];
+    const seen = new Set<string>();
+    const initialById = new Map<string, RemoteJobSnapshot>();
+
+    const resolvedRes = await this.mutex.run(() => {
+      for (const idOrPrefix of rawIds) {
+        const resolved = this.resolveJobLocked(idOrPrefix);
+        if (!resolved.ok) return resolved;
+        const cid = resolved.job.jobId;
+        if (!seen.has(cid)) {
+          seen.add(cid);
+          canonicalIds.push(cid);
+          initialById.set(cid, this.toSnapshot(resolved.job));
+        }
+      }
+      return { ok: true as const };
+    });
+    if (!resolvedRes.ok) return resolvedRes;
+
+    const mode = input.waitMode ?? "any";
+    const pendingIds = canonicalIds.filter((cid) => !isTerminalJobStatus(initialById.get(cid)!.status));
+    const alreadySatisfied =
+      pendingIds.length === 0 || (mode === "any" && pendingIds.length < canonicalIds.length);
+
+    if (!alreadySatisfied && input.waitMs > 0 && !input.signal?.aborted && !this.isStopped) {
+      const waitController = new AbortController();
+      const onOuterAbort = () => waitController.abort();
+      input.signal?.addEventListener("abort", onOuterAbort, { once: true });
+      try {
+        if (mode === "any") {
+          await Promise.race(
+            pendingIds.map((cid) =>
+              this.waitForShortSettlement(cid, input.waitMs, waitController.signal),
+            ),
+          );
+          // Cancel all losing waiters immediately so listeners and timers are cleaned up.
+          waitController.abort();
+        } else {
+          await Promise.all(
+            pendingIds.map((cid) =>
+              this.waitForShortSettlement(cid, input.waitMs, waitController.signal),
+            ),
+          );
+        }
+      } finally {
+        input.signal?.removeEventListener("abort", onOuterAbort);
+      }
+    }
+
+    const finalJobs: RemoteJobSnapshot[] = [];
+    await this.mutex.run(() => {
+      for (const cid of canonicalIds) {
+        const resolved = this.resolveJobLocked(cid);
+        if (resolved.ok) {
+          finalJobs.push(this.toSnapshot(resolved.job));
+        } else {
+          finalJobs.push(initialById.get(cid)!);
+        }
+      }
+    });
+
+    const settledCount = finalJobs.filter((j) => isTerminalJobStatus(j.status)).length;
+    const pendingCount = finalJobs.length - settledCount;
+    const satisfied = mode === "any" ? settledCount > 0 : pendingCount === 0;
+    return {
+      ok: true,
+      jobs: finalJobs,
+      settledCount,
+      pendingCount,
+      timedOut: !satisfied,
+    };
+  }
+
   private resolveJobLocked(idOrPrefix: string):
     | { ok: true; job: PersistedJob; isActive: boolean }
     | { ok: false; code: "job_not_found" | "ambiguous_job_id"; message: string } {
@@ -3426,21 +3557,28 @@ export class RemoteExecManager {
     if (!query) {
       return { ok: false, code: "job_not_found", message: `Unknown job: ${idOrPrefix}` };
     }
-    const exactActive = this.state.activeJobs.find((j) => j.jobId === query);
+    const altQuery = query.startsWith("rjob_") ? null : `rjob_${query}`;
+    const isExact = (jobId: string): boolean =>
+      jobId === query || (altQuery !== null && jobId === altQuery);
+
+    const exactActive = this.state.activeJobs.find((j) => isExact(j.jobId));
     if (exactActive) return { ok: true, job: exactActive, isActive: true };
-    const exactHist = this.state.historyJobs.find((j) => j.jobId === query);
+    const exactHist = this.state.historyJobs.find((j) => isExact(j.jobId));
     if (exactHist) return { ok: true, job: exactHist, isActive: false };
+
+    const isPrefix = (jobId: string): boolean =>
+      jobId.startsWith(query) || (altQuery !== null && jobId.startsWith(altQuery));
 
     const matches: Array<{ job: PersistedJob; isActive: boolean }> = [];
     const seen = new Set<string>();
     for (const j of this.state.activeJobs) {
-      if (j.jobId.startsWith(query) && !seen.has(j.jobId)) {
+      if (isPrefix(j.jobId) && !seen.has(j.jobId)) {
         seen.add(j.jobId);
         matches.push({ job: j, isActive: true });
       }
     }
     for (const j of this.state.historyJobs) {
-      if (j.jobId.startsWith(query) && !seen.has(j.jobId)) {
+      if (isPrefix(j.jobId) && !seen.has(j.jobId)) {
         seen.add(j.jobId);
         matches.push({ job: j, isActive: false });
       }
@@ -3572,6 +3710,99 @@ export class RemoteExecManager {
     }
 
     const totalBytes = st.size;
+
+    // Full-file streaming pattern scan when caller provides `pattern` without an explicit
+    // byte window (`offset` omitted and `tail` false), so matches anywhere in large logs are found.
+    if (input.pattern !== undefined && input.offset === undefined && !input.tail) {
+      const scanCap = Math.min(totalBytes, MAX_JOB_LOG_BYTES);
+      const needle = input.pattern.toLowerCase();
+      const matched: string[] = [];
+      let totalMatchedLines = 0;
+      let matchedBytes = 0;
+      let capped = false;
+      let scannedLines = 0;
+      let bytesScanned = 0;
+
+      const appendMatchLine = (lineNo: number, line: string) => {
+        if (!line.toLowerCase().includes(needle)) return;
+        totalMatchedLines += 1;
+        if (capped) return;
+        const formatted = `L${lineNo}: ${line}`;
+        const sepBytes = matched.length > 0 ? 1 : 0;
+        const remaining = maxBytes - matchedBytes - sepBytes;
+        if (remaining <= 0) {
+          capped = true;
+          return;
+        }
+        const formattedBytes = Buffer.byteLength(formatted, "utf8");
+        if (formattedBytes > remaining) {
+          const clipped = truncateUtf8Bytes(formatted, remaining);
+          if (clipped.length > 0) {
+            matched.push(clipped);
+            matchedBytes += sepBytes + Buffer.byteLength(clipped, "utf8");
+          }
+          capped = true;
+          return;
+        }
+        matched.push(formatted);
+        matchedBytes += sepBytes + formattedBytes;
+      };
+
+      const fh = await open(logPath, "r");
+      try {
+        const chunkSize = 65_536;
+        const chunkBuf = Buffer.allocUnsafe(chunkSize);
+        const decoder = new StringDecoder("utf8");
+        let carry = "";
+        let hasAnyText = false;
+        while (bytesScanned < scanCap) {
+          const toRead = Math.min(chunkSize, scanCap - bytesScanned);
+          const { bytesRead } = await fh.read(chunkBuf, 0, toRead, bytesScanned);
+          if (bytesRead <= 0) break;
+          bytesScanned += bytesRead;
+          const piece = decoder.write(chunkBuf.subarray(0, bytesRead));
+          if (piece.length === 0) continue;
+          hasAnyText = true;
+          const combined = carry + piece;
+          const parts = combined.split(/\r?\n/);
+          carry = parts.pop() ?? "";
+          for (const line of parts) {
+            scannedLines += 1;
+            appendMatchLine(scannedLines, line);
+          }
+        }
+        const tailDecoded = decoder.end();
+        if (tailDecoded.length > 0) {
+          hasAnyText = true;
+          const combined = carry + tailDecoded;
+          const parts = combined.split(/\r?\n/);
+          carry = parts.pop() ?? "";
+          for (const line of parts) {
+            scannedLines += 1;
+            appendMatchLine(scannedLines, line);
+          }
+        }
+        if (hasAnyText) {
+          scannedLines += 1;
+          appendMatchLine(scannedLines, carry);
+        }
+      } finally {
+        await fh.close();
+      }
+
+      return {
+        ok: true,
+        job,
+        content: matched.join("\n"),
+        offset: 0,
+        totalBytes,
+        truncated: job.logTruncated || bytesScanned < totalBytes || capped,
+        matchedLines: totalMatchedLines,
+        scannedLines,
+        windowBytes: bytesScanned,
+      };
+    }
+
     let readOffset = Math.max(0, input.offset ?? 0);
     if (input.tail) {
       readOffset = Math.max(0, totalBytes - maxBytes);
@@ -3594,7 +3825,9 @@ export class RemoteExecManager {
     try {
       const buf = Buffer.allocUnsafe(readLen);
       const { bytesRead } = await fh.read(buf, 0, readLen, readOffset);
-      const rawContent = buf.subarray(0, bytesRead).toString("utf8");
+      const hasMoreAfter = readOffset + bytesRead < totalBytes || job.logTruncated;
+      const decoded = decodeLogUtf8Slice(buf.subarray(0, bytesRead), readOffset, hasMoreAfter);
+      const rawContent = decoded.text;
       const truncated =
         job.logTruncated || readOffset > 0 || readOffset + bytesRead < totalBytes;
       if (input.pattern !== undefined) {

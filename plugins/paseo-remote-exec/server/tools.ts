@@ -1,6 +1,7 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  extractDevelRevShortHash,
   extractGoPseudoVersionShortHash,
   isTerminalJobStatus,
   safeEnvMapSchema,
@@ -40,6 +41,8 @@ function formatGb(bytes: number): string {
 function shortToolchainVersion(tc: ToolchainInfo): string {
   const pseudoHash = extractGoPseudoVersionShortHash(tc.version);
   if (pseudoHash) return `${tc.name} ${pseudoHash}`;
+  const develRev = extractDevelRevShortHash(tc.version);
+  if (develRev) return `${tc.name} ${develRev}`;
   const m = /(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+)?)/.exec(tc.version);
   if (m?.[1]) return `${tc.name} ${m[1]}`;
   const compact = tc.version.replace(/\s+/g, " ").trim();
@@ -189,7 +192,7 @@ function formatHostsVerbose(hosts: HostInventoryEntry[], hint?: string): string 
   return sections.join("\n\n");
 }
 
-function formatJobStatusText(job: RemoteJobSnapshot): string {
+function formatJobStatusText(job: RemoteJobSnapshot, logFilePath?: string | null): string {
   const details: string[] = [];
   if (job.exitCode !== null) details.push(`exit ${job.exitCode}`);
   if (job.slotId !== null) details.push(`slot ${job.slotId}`);
@@ -202,6 +205,9 @@ function formatJobStatusText(job: RemoteJobSnapshot): string {
     `sync: ${formatSyncTarget(job)} | notify: ${job.notifyOnCompletion ? "on" : "off"}${job.owner.agentTitle ? ` | owner: ${job.owner.agentTitle}` : ""}`,
     `cmd: ${formatCommandPreview(job.command, 120)}`,
   ];
+  if (logFilePath && job.logBytes > 0 && !job.logEvicted) {
+    lines.push(`logFile: ${logFilePath}`);
+  }
   if (job.error) lines.push(`error: ${job.error}`);
   return lines.join("\n");
 }
@@ -508,12 +514,19 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
           ];
           if (finalJob.error) headerLines.push(`error: ${finalJob.error}`);
           const body = logsRes.ok && logsRes.content ? logsRes.content.trimEnd() : "(no output)";
+          const logFilePath = manager.getJobLogFilePath(finalJob.jobId);
           const truncLine =
             logsRes.ok && logsRes.truncated
-              ? `\n[output truncated: showing tail of ${formatBytesCompact(logsRes.totalBytes)} — use remote_job({ action: "logs", jobId: "${finalJob.jobId}", tail: true })]`
+              ? `\n[output truncated: showing tail of ${formatBytesCompact(logsRes.totalBytes)} — local log: ${logFilePath} | remote_job({ action: "logs", jobId: "${finalJob.jobId}", pattern: "..." })]`
               : "";
+          // Non-zero command exit (e.g. failing tests or compiler error) is a normal command
+          // outcome, not an MCP tool failure; reserve isError=true for timeout, cancellation,
+          // or infra/sync errors.
+          const isNormalNonZeroExit =
+            finalJob.status === "failed" && finalJob.exitCode !== null && !finalJob.error;
+          const isToolError = finalJob.status !== "succeeded" && !isNormalNonZeroExit;
           return {
-            isError: finalJob.status !== "succeeded",
+            isError: isToolError,
             text: `${headerLines.join("\n")}\n\n${body}${truncLine}`,
           };
         }
@@ -550,37 +563,53 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
   const remoteJobTool = defineAgentTool({
     name: "remote_job",
     description:
-      "Inspect, read bounded logs (default tail 16 KB, optional substring pattern filter), kill, list, or clear quarantine for remote SSH jobs. Supports unambiguous jobId prefixes. Avoid polling in a loop while waiting for notifyOnCompletion=true jobs.",
+      "Inspect, wait on (event-driven, zero polling), read bounded logs (default tail 16 KB; full-log substring pattern search when offset is omitted), kill, list, or clear quarantine for remote SSH jobs. Supports unambiguous jobId prefixes with or without the 'rjob_' prefix.",
     input: z.object({
-      action: z.enum(["status", "logs", "kill", "list", "clear-quarantine"]),
+      action: z.enum(["status", "logs", "wait", "kill", "list", "clear-quarantine"]),
       jobId: z
         .string()
         .min(1)
         .optional()
-        .describe("Job ID or unambiguous prefix (required for status, logs, kill)."),
+        .describe("Job ID or unambiguous prefix (with or without 'rjob_'; required for status, logs, kill; optional for wait when jobIds is set)."),
+      jobIds: z
+        .array(z.string().min(1))
+        .min(1)
+        .max(16)
+        .optional()
+        .describe("For action='wait': list of 1..16 job IDs or unambiguous prefixes to wait on concurrently."),
+      waitSeconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(120)
+        .optional()
+        .describe("For action='wait': max seconds to block waiting for settlement (default 60, max 120)."),
+      waitMode: z
+        .enum(["any", "all"])
+        .optional()
+        .describe("For action='wait': 'any' (default, returns as soon as any target job finishes) or 'all' (waits until every target job finishes or timeout)."),
       host: z
         .string()
         .min(1)
         .optional()
         .describe("Optional host name filter (used with list and clear-quarantine)."),
-      offset: z.number().int().min(0).optional().describe("Byte offset for logs (disables default tail)."),
+      offset: z.number().int().min(0).optional().describe("Byte offset for logs (disables default tail / full-log pattern scan)."),
       maxBytes: z
         .number()
         .int()
         .min(1)
-        .max(262_144)
         .optional()
-        .describe("Maximum log bytes to read/return (default 16384, max 262144)."),
+        .describe("Maximum log bytes to return (default 16384; values above 262144 are clamped cleanly)."),
       tail: z
         .boolean()
         .optional()
-        .describe("Read from the end of the log (default true when offset is omitted; false when offset is provided)."),
+        .describe("Read from the end of the log (default true when offset and pattern are omitted; false when offset or pattern is provided)."),
       pattern: z
         .string()
         .min(1)
         .max(256)
         .optional()
-        .describe("Case-insensitive substring filter for action='logs' over the read byte window."),
+        .describe("Case-insensitive substring filter for action='logs'. Scans the entire log file by default (or the requested byte window when offset/tail=true is specified)."),
       scope: z
         .enum(["mine", "all"])
         .optional()
@@ -662,6 +691,62 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         return { isError: false, text: lines.join("\n") };
       }
 
+      if (input.action === "wait") {
+        const ids = [
+          ...(input.jobId ? [input.jobId] : []),
+          ...(input.jobIds ?? []),
+        ];
+        if (ids.length === 0) {
+          return {
+            isError: true,
+            text: formatError("invalid_input", "action='wait' requires jobId or jobIds"),
+          };
+        }
+        const waitSeconds = input.waitSeconds ?? 60;
+        const waitMode = input.waitMode ?? "any";
+        const waitRes = await manager.waitForJobs({
+          jobIds: ids,
+          waitMs: waitSeconds * 1_000,
+          waitMode,
+          signal: ctx.signal,
+        });
+        if (!waitRes.ok) {
+          return { isError: true, text: formatError(waitRes.code, waitRes.message) };
+        }
+
+        const perJobLogBudget = waitRes.jobs.length === 1 ? DEFAULT_LOGS_MAX_BYTES : 4_096;
+        const sections: string[] = [
+          `Wait result (mode=${waitMode}, settled=${waitRes.settledCount}/${waitRes.jobs.length}${waitRes.timedOut ? `, timed out after ${waitSeconds}s` : ""})`,
+        ];
+        for (const job of waitRes.jobs) {
+          const logFilePath = manager.getJobLogFilePath(job.jobId);
+          if (isTerminalJobStatus(job.status)) {
+            if (job.notifyOnCompletion && job.owner.agentId === ctx.agent.id) {
+              await manager.claimSynchronously(job.jobId);
+            }
+            const logsRes = await manager.getJobLogs({
+              jobId: job.jobId,
+              tail: true,
+              maxBytes: perJobLogBudget,
+            });
+            const body = logsRes.ok && logsRes.content ? logsRes.content.trimEnd() : "(no output)";
+            const trunc =
+              logsRes.ok && logsRes.truncated
+                ? `\n[output truncated: showing tail of ${formatBytesCompact(logsRes.totalBytes)} — local log: ${logFilePath}]`
+                : "";
+            sections.push(`${formatJobStatusText(job, logFilePath)}\n${body}${trunc}`);
+          } else {
+            sections.push(formatJobStatusText(job, logFilePath));
+          }
+        }
+        if (waitRes.pendingCount > 0) {
+          sections.push(
+            `${waitRes.pendingCount} job(s) still running in background; call remote_job({ action: "wait", ... }) again or end your turn to receive completion notifications.`,
+          );
+        }
+        return { isError: false, text: sections.join("\n\n") };
+      }
+
       if (!input.jobId) {
         return {
           isError: true,
@@ -674,11 +759,15 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         if (!res.ok) {
           return { isError: true, text: formatError(res.code, res.message) };
         }
-        return { isError: false, text: formatJobStatusText(res.job) };
+        return {
+          isError: false,
+          text: formatJobStatusText(res.job, manager.getJobLogFilePath(res.job.jobId)),
+        };
       }
 
       if (input.action === "logs") {
-        const tail = input.tail ?? (input.offset === undefined);
+        const tail =
+          input.tail ?? (input.offset === undefined && input.pattern === undefined);
         const maxBytes = input.maxBytes ?? DEFAULT_LOGS_MAX_BYTES;
         const res = await manager.getJobLogs({
           jobId: input.jobId,
@@ -692,14 +781,16 @@ export function createRemoteExecTools(options: CreateRemoteExecToolsOptions) {
         }
         const readWindowBytes = res.windowBytes ?? 0;
         const endByte = res.offset + readWindowBytes;
+        const logFilePath = manager.getJobLogFilePath(res.job.jobId);
+        const logFilePart = res.totalBytes > 0 && !res.job.logEvicted ? `\nlogFile: ${logFilePath}` : "";
         const header =
           input.pattern !== undefined
-            ? `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, pattern="${input.pattern}": ${res.matchedLines ?? 0} match(es) in ${res.scannedLines ?? 0} lines / ${formatBytesCompact(readWindowBytes)} window, bytes ${res.offset}..${endByte} of ${res.totalBytes}${res.truncated ? ", truncated" : ""})`
-            : `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, bytes ${res.offset}..${endByte} of ${res.totalBytes}${tail ? ", tail" : ""}${res.truncated ? ", truncated" : ""})`;
+            ? `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, pattern="${input.pattern}": ${res.matchedLines ?? 0} match(es) in ${res.scannedLines ?? 0} lines / ${formatBytesCompact(readWindowBytes)} scanned, bytes ${res.offset}..${endByte} of ${res.totalBytes}${res.truncated ? ", truncated" : ""})${logFilePart}`
+            : `[${res.job.jobId}] ${res.job.hostName} · ${res.job.name} (${res.job.status}, bytes ${res.offset}..${endByte} of ${res.totalBytes}${tail ? ", tail" : ""}${res.truncated ? ", truncated" : ""})${logFilePart}`;
         const body = res.content
           ? res.content.trimEnd()
           : input.pattern !== undefined
-            ? "(no matching lines in window)"
+            ? "(no matching lines in scanned range)"
             : "(empty log)";
         return { isError: false, text: `${header}\n\n${body}` };
       }
